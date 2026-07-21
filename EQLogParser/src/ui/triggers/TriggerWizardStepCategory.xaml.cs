@@ -62,15 +62,23 @@ namespace EQLogParser
 
     private void TypeChanged(object sender, RoutedEventArgs e)
     {
+      // castRadio's IsChecked="True" in XAML fires this Checked handler synchronously
+      // during InitializeComponent, before casterLabel/casterBox/casterHint (declared
+      // later in the same XAML) are connected to their fields — referencing them here
+      // NullReferenceExceptions and aborts the whole constructor, leaving step2Host's
+      // content unset. Bail out until Loaded; the XAML defaults (castRadio checked,
+      // caster fields visible) already match what this handler would set anyway.
+      if (!_loaded)
+      {
+        return;
+      }
+
       var isCast = castRadio.IsChecked == true;
       casterLabel.Visibility = isCast ? Visibility.Visible : Visibility.Collapsed;
       casterBox.Visibility = isCast ? Visibility.Visible : Visibility.Collapsed;
       casterHint.Visibility = isCast ? Visibility.Visible : Visibility.Collapsed;
 
-      if (_loaded)
-      {
-        ApplyFilter();
-      }
+      ApplyFilter();
     }
 
     private List<SpellData> FilteredSpells()
