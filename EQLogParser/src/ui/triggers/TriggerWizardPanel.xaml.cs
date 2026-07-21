@@ -36,19 +36,36 @@ namespace EQLogParser
         new string(' ', Depth * 3) + (Depth > 0 ? "└ " : string.Empty) + Name;
     }
 
+    private bool _previewsInitialized;
+
     public TriggerWizardPanel()
     {
       InitializeComponent();
+      Loaded += async (_, _) => await InitCardPreviews();
+    }
 
-      // Live previews using the app's real TimerBar control (same one used for the
-      // property grid's "Example Timer Bar" preview) so the card matches whatever
-      // overlay style/theme the user actually has, instead of a static screenshot.
-      // TimerBar.xaml defaults to Visibility="Collapsed" — ExampleTimerBar flips it
-      // to Visible after Init/Update, and it has to be done here too or nothing renders.
-      timerCardPreview.Init(null);
+    // Live previews using the app's real TimerBar control (same one used for the
+    // property grid's "Example Timer Bar" preview) so the card matches whatever
+    // overlay style/theme the user actually has, instead of a static screenshot.
+    //
+    // TimerBar.Init(overlayId) wires the bar's height/colors/fonts to dynamic resources
+    // keyed "TimerBar*-{overlayId}" — those only exist once TriggerUtil.LoadOverlayStyles()
+    // (run at app startup) has registered them for a REAL overlay id. Init(null) resolves
+    // to the literal key "TimerBar*-" (trailing dash, empty id), which nothing registers,
+    // so the bar rendered with no height/color — text only. Using the app's default timer
+    // overlay's id instead gives it real, already-registered styling.
+    private async System.Threading.Tasks.Task InitCardPreviews()
+    {
+      if (_previewsInitialized) return;
+      _previewsInitialized = true;
+
+      var defaultOverlayId = (await TriggerStateDB.Instance.GetDefaultTimerOverlay())?.Id;
+
+      timerCardPreview.Init(defaultOverlayId);
       timerCardPreview.Update("Enrage Timer", "0:45", 90.0, new TimerData());
       timerCardPreview.Visibility = Visibility.Visible;
-      spellCardPreview.Init(null);
+
+      spellCardPreview.Init(defaultOverlayId);
       spellCardPreview.Update("Fixation of Ro", "0:12", 20.0, new TimerData());
       spellCardPreview.Visibility = Visibility.Visible;
     }
