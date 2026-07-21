@@ -27,6 +27,7 @@
         <Border Grid.Row="0" Padding="2" Background="{DynamicResource ContentBackgroundAlt3}" BorderThickness="1">
           <DockPanel Background="{DynamicResource ContentBackgroundAlt2}">
             <TextBlock Text="Manage Triggers" Margin="8,1,20,0" FontSize="{DynamicResource EQTitleSize}" Height="{DynamicResource EQButtonHeight}" />
+            <Button x:Name="newTriggerButton" Content="+ New Trigger" Margin="0,0,12,4" Padding="10,0,10,0" Height="{DynamicResource EQButtonHeight}" ToolTip="Create a new trigger with a guided setup" Click="NewTriggerButtonClick" />
             <TextBox x:Name="findTrigger" DockPanel.Dock="Right" HorizontalAlignment="Right" Margin="0,0,8,4" Height="{DynamicResource EQButtonHeight}" ToolTip="Search Triggers by Name and Pattern" FontStyle="Italic" Width="140" LostFocus="FindLostFocus" GotFocus="FindGotFocus" PreviewKeyDown="FindKeyDown" TextChanged="FindTextChanged" />
           </DockPanel>
         </Border>

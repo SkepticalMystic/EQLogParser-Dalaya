@@ -114,6 +114,10 @@ namespace EQLogParser
       TriggerStateDB.Instance.TriggerImportEvent += TriggerImportEvent;
       AudioManager.Instance.DeviceListChanged += AudioDeviceListChanged;
       ThemeConfig.EventsThemeChanged += EventsThemeChanged;
+
+      // wizard panel is a permanent child control, not tied to the tree's session lifecycle
+      triggerWizardPanel.Completed += TriggerWizardCompleted;
+      triggerWizardPanel.Cancelled += TriggerWizardCancelled;
       return;
 
       ITypeEditor AddEditorInstance(ITypeEditor typeEditor, string propName)
@@ -971,6 +975,41 @@ namespace EQLogParser
       }
     }
 
+    private void NewTriggerRequestedEvent(string folderId) => StartTriggerWizard(folderId);
+
+    private void StartTriggerWizard(string initialFolderId)
+    {
+      propertyTabControl.Visibility = Visibility.Collapsed;
+      saveButton.Visibility = Visibility.Collapsed;
+      cancelButton.Visibility = Visibility.Collapsed;
+      editPropertiesTitle.Text = "New Trigger";
+      triggerWizardPanel.Visibility = Visibility.Visible;
+      triggerWizardPanel.Start(theTreeView.GetRootFolderNode(), initialFolderId);
+    }
+
+    private async void TriggerWizardCompleted(TriggerWizardPanel.TriggerCreationRequest request)
+    {
+      if (await TriggerStateDB.Instance.CreateTrigger(request.FolderId, request.Name, _currentCharacterId) is { } newNode)
+      {
+        request.Populate?.Invoke(newNode.SerializedData);
+        await TriggerStateDB.Instance.Update(newNode.SerializedData);
+        await theTreeView.AddAndSelectTrigger(request.FolderId, newNode);
+      }
+
+      EndTriggerWizard();
+    }
+
+    private void TriggerWizardCancelled() => EndTriggerWizard();
+
+    private void EndTriggerWizard()
+    {
+      triggerWizardPanel.Visibility = Visibility.Collapsed;
+      propertyTabControl.Visibility = Visibility.Visible;
+      saveButton.Visibility = Visibility.Visible;
+      cancelButton.Visibility = Visibility.Visible;
+      editPropertiesTitle.Text = "Edit Properties";
+    }
+
     private void DictionaryClick(object sender, RoutedEventArgs e)
     {
       var window = new TriggerDictionaryWindow(theTreeView);
@@ -995,6 +1034,7 @@ namespace EQLogParser
         characterView.SelectedCharacterEvent += CharacterSelectedCharacterEvent;
         theTreeView.TreeSelectionChangedEvent += TreeSelectionChangedEvent;
         theTreeView.ClosePreviewOverlaysEvent += ClosePreviewOverlaysEvent;
+        theTreeView.NewTriggerRequestedEvent += NewTriggerRequestedEvent;
         _ready = true;
       }
     }
@@ -1011,6 +1051,7 @@ namespace EQLogParser
       characterView.SelectedCharacterEvent -= CharacterSelectedCharacterEvent;
       theTreeView.TreeSelectionChangedEvent -= TreeSelectionChangedEvent;
       theTreeView.ClosePreviewOverlaysEvent -= ClosePreviewOverlaysEvent;
+      theTreeView.NewTriggerRequestedEvent -= NewTriggerRequestedEvent;
       _ready = false;
     }
   }

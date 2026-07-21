@@ -18,10 +18,10 @@ namespace EQLogParser
   {
     internal event Action<bool> ClosePreviewOverlaysEvent;
     internal event Action<Tuple<TriggerTreeViewNode, object>> TreeSelectionChangedEvent;
+    internal event Action<string> NewTriggerRequestedEvent;
     internal string CurrentCharacterId;
     private const string LabelNewTextOverlay = "New Text Overlay";
     private const string LabelNewTimerOverlay = "New Timer Overlay";
-    private const string LabelNewTrigger = "New Trigger";
     private const string LabelNewFolder = "New Folder";
     private readonly DispatcherTimer _findTimer;
     private TriggerTreeViewNode _triggerCopiedNode;
@@ -418,20 +418,75 @@ namespace EQLogParser
       }
     }
 
-    private async void CreateTriggerClick(object sender, RoutedEventArgs e)
+    // Right-click "New > Trigger" on a folder — same guided wizard as the toolbar
+    // button, just pre-filled with the folder that was right-clicked.
+    private void CreateTriggerClick(object sender, RoutedEventArgs e)
     {
-      if (triggerTreeView.SelectedItem is TriggerTreeViewNode parent)
+      if (triggerTreeView.SelectedItem is TriggerTreeViewNode { SerializedData.Id: { } id })
       {
-        if (await TriggerStateDB.Instance.CreateTrigger(parent.SerializedData.Id, LabelNewTrigger, CurrentCharacterId) is { } newNode)
+        NewTriggerRequestedEvent?.Invoke(id);
+      }
+    }
+
+    private void NewTriggerButtonClick(object sender, RoutedEventArgs e) =>
+      NewTriggerRequestedEvent?.Invoke(ResolveNewTriggerFolderId());
+
+    // No folder right-clicked (toolbar button) — default to the selected folder,
+    // the parent folder of a selected trigger, or the tree root.
+    private string ResolveNewTriggerFolderId()
+    {
+      if (triggerTreeView.SelectedItem is TriggerTreeViewNode node)
+      {
+        return node.IsDir() ? node.SerializedData?.Id : (node.ParentNode as TriggerTreeViewNode)?.SerializedData?.Id;
+      }
+
+      return GetRootFolderNode()?.SerializedData?.Id;
+    }
+
+    // The already-loaded tree root, reused by the creation wizard's folder picker
+    // instead of re-querying the DB.
+    internal TriggerTreeViewNode GetRootFolderNode() =>
+      triggerTreeView.Nodes.Count > 0 ? triggerTreeView.Nodes[0] as TriggerTreeViewNode : null;
+
+    // Wizard completion: the node was just created in the DB but doesn't exist yet
+    // in the in-memory tree. Select it directly (no id-search/ancestor-expand walk —
+    // see the scroll-jump fix) so creation never jumps the view around.
+    internal async Task AddAndSelectTrigger(string parentFolderId, TriggerTreeViewNode newNode)
+    {
+      if (FindFolderNode(GetRootFolderNode(), parentFolderId) is { } parent)
+      {
+        parent.ChildNodes.Add(newNode);
+        if (!parent.IsExpanded)
         {
-          await Dispatcher.InvokeAsync(async () =>
-          {
-            parent.ChildNodes.Add(newNode);
-            await SelectNodeAsync(triggerTreeView, newNode.SerializedData.Id);
-            triggerTreeView.BringIntoView(newNode);
-          });
+          triggerTreeView.ExpandNode(parent);
+        }
+
+        await SelectNodeAsync(triggerTreeView, newNode);
+        triggerTreeView.BringIntoView(newNode);
+      }
+    }
+
+    private static TriggerTreeViewNode FindFolderNode(TriggerTreeViewNode node, string id)
+    {
+      if (node == null)
+      {
+        return null;
+      }
+
+      if (node.SerializedData?.Id == id)
+      {
+        return node;
+      }
+
+      foreach (var child in node.ChildNodes.Cast<TriggerTreeViewNode>().Where(c => c.IsDir()))
+      {
+        if (FindFolderNode(child, id) is { } found)
+        {
+          return found;
         }
       }
+
+      return null;
     }
 
     private void CopyClick(object sender, RoutedEventArgs e)

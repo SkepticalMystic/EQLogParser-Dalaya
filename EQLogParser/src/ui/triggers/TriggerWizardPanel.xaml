@@ -1,0 +1,101 @@
+<UserControl x:Class="EQLogParser.TriggerWizardPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             mc:Ignorable="d"
+             d:DesignHeight="450" d:DesignWidth="500">
+  <Grid Margin="4">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <!-- Folder picker: always visible, pre-filled from the entry point, always changeable -->
+    <StackPanel x:Name="folderRow" Grid.Row="0" Orientation="Horizontal" Margin="4,0,4,12">
+      <TextBlock Text="Folder:" VerticalAlignment="Center" Margin="0,0,8,0"
+                 FontSize="{DynamicResource EQContentSize}"
+                 Foreground="{DynamicResource ContentForeground}" />
+      <ComboBox x:Name="folderCombo" MinWidth="240" />
+    </StackPanel>
+
+    <TextBlock x:Name="stepTitle" Grid.Row="1" Margin="4,0,4,10"
+               FontSize="{DynamicResource EQTitleSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+
+    <Grid Grid.Row="2" Margin="4,0,4,0">
+      <!-- Step 1: trigger-type cards -->
+      <UniformGrid x:Name="typeCardsPanel" Columns="2" Rows="2">
+        <Border x:Name="textCard" Tag="Text" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+                Background="{DynamicResource ContentBackgroundAlt2}"
+                MouseLeftButtonUp="CardClick">
+          <StackPanel>
+            <TextBlock Text="Text Trigger" FontWeight="Bold" Margin="0,0,0,6"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}" />
+            <TextBlock TextWrapping="Wrap"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}"
+                       Text="Match a line of log text and react to it — speak it, show it, send it to chat. No timer." />
+          </StackPanel>
+        </Border>
+        <Border x:Name="timerCard" Tag="Timer" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+                Background="{DynamicResource ContentBackgroundAlt2}"
+                MouseLeftButtonUp="CardClick">
+          <StackPanel>
+            <TextBlock Text="Timer Trigger" FontWeight="Bold" Margin="0,0,0,6"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}" />
+            <TextBlock TextWrapping="Wrap"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}"
+                       Text="Match a line of log text and start a countdown timer you configure yourself." />
+          </StackPanel>
+        </Border>
+        <Border x:Name="spellCard" Tag="SpellTimer" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+                Background="{DynamicResource ContentBackgroundAlt2}"
+                MouseLeftButtonUp="CardClick">
+          <StackPanel>
+            <TextBlock Text="Spell Timer" FontWeight="Bold" Margin="0,0,0,6"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}" />
+            <TextBlock TextWrapping="Wrap"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}"
+                       Text="Pick one spell and auto-build its full cast/duration/interrupt/wear-off timer." />
+          </StackPanel>
+        </Border>
+        <Border x:Name="categoryCard" Tag="Category" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+                Background="{DynamicResource ContentBackgroundAlt2}"
+                MouseLeftButtonUp="CardClick">
+          <StackPanel>
+            <TextBlock Text="Category Trigger" FontWeight="Bold" Margin="0,0,0,6"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}" />
+            <TextBlock TextWrapping="Wrap"
+                       FontSize="{DynamicResource EQContentSize}"
+                       Foreground="{DynamicResource ContentForeground}"
+                       Text="Pick a whole category (e.g. all Snares) and match any spell in it with one trigger." />
+          </StackPanel>
+        </Border>
+      </UniformGrid>
+
+      <!-- Step 2: type-specific form, swapped in by whichever wizard step is active -->
+      <ContentControl x:Name="step2Host" Visibility="Collapsed" />
+    </Grid>
+
+    <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="4,10,4,0">
+      <Button x:Name="backButton" Content="Back" Visibility="Collapsed"
+              Height="{DynamicResource EQButtonHeight}" MinWidth="80" Padding="15,0,15,0"
+              Margin="0,0,10,0" Foreground="{DynamicResource PrimaryDarken}" Click="BackClick" />
+      <Button x:Name="cancelWizardButton" Content="Cancel"
+              Height="{DynamicResource EQButtonHeight}" MinWidth="80" Padding="15,0,15,0"
+              Margin="0,0,10,0" Foreground="{DynamicResource PrimaryDarken}" Click="CancelClick" />
+      <Button x:Name="nextButton" Content="Next" IsEnabled="False" IsDefault="True"
+              Height="{DynamicResource EQButtonHeight}" MinWidth="110" Padding="15,0,15,0"
+              Foreground="{DynamicResource PrimaryDarken}" Click="NextClick" />
+    </StackPanel>
+  </Grid>
+</UserControl>
