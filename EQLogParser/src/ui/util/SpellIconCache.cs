@@ -45,5 +45,15 @@ namespace EQLogParser
         return null;
       }
     }
+
+    // Same resolution as Get(), but returns the file path itself rather than a loaded
+    // bitmap — for consumers like Trigger.IconSource, which is a path/URI string
+    // consumed by UiElementUtil.CreateBitmap, not an in-memory BitmapSource.
+    internal static string GetIconPath(int iconId)
+    {
+      if (iconId <= 0) return null;
+      var path = Path.Combine(_iconsDir, $"gemicon{iconId}.jpg");
+      return File.Exists(path) ? Path.GetFullPath(path) : null;
+    }
   }
 }

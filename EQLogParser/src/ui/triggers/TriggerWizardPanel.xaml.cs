@@ -43,10 +43,14 @@ namespace EQLogParser
       // Live previews using the app's real TimerBar control (same one used for the
       // property grid's "Example Timer Bar" preview) so the card matches whatever
       // overlay style/theme the user actually has, instead of a static screenshot.
+      // TimerBar.xaml defaults to Visibility="Collapsed" — ExampleTimerBar flips it
+      // to Visible after Init/Update, and it has to be done here too or nothing renders.
       timerCardPreview.Init(null);
       timerCardPreview.Update("Enrage Timer", "0:45", 90.0, new TimerData());
+      timerCardPreview.Visibility = Visibility.Visible;
       spellCardPreview.Init(null);
       spellCardPreview.Update("Fixation of Ro", "0:12", 20.0, new TimerData());
+      spellCardPreview.Visibility = Visibility.Visible;
     }
 
     // rootFolderNode is the already-loaded tree root (TriggersTreeView.GetRootFolderNode()) —

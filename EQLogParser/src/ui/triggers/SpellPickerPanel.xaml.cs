@@ -421,7 +421,8 @@ namespace EQLogParser
         EndEarlyPattern:            endEarlyPattern,
         EndEarlyPattern2:           endEarlyPattern2,
         AltTimerName:               altTimerName,
-        OverlayId:                  overlayId
+        OverlayId:                  overlayId,
+        IconSource:                 SpellIconCache.GetIconPath(spell.IconId)
       );
     }
 

@@ -25,6 +25,13 @@ namespace EQLogParser
       trigger.EndEarlyPattern2          = bundle.EndEarlyPattern2;
       trigger.AltTimerName              = bundle.AltTimerName;
 
+      // Auto-fill the trigger's timer icon from the spell's own gem icon (SpellIconCache)
+      // so the user doesn't have to browse for one via the Icon field manually.
+      if (bundle.IconSource != null)
+      {
+        trigger.IconSource = bundle.IconSource;
+      }
+
       if (bundle.OverlayId != null && !trigger.SelectedOverlays.Contains(bundle.OverlayId))
       {
         trigger.SelectedOverlays.Add(bundle.OverlayId);

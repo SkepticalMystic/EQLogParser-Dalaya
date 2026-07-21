@@ -26,7 +26,8 @@ namespace EQLogParser
       string EndEarlyPattern,
       string EndEarlyPattern2,
       string AltTimerName,
-      string OverlayId
+      string OverlayId,
+      string IconSource = null
     );
 
     public TriggerBundle BundleResult { get; private set; }
