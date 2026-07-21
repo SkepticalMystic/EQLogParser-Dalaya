@@ -1,7 +1,6 @@
 using Syncfusion.UI.Xaml.Grid;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Windows;
 
 namespace EQLogParser
@@ -11,9 +10,11 @@ namespace EQLogParser
   //  - InsertOnly: no toggle, insert-mode only (non-Pattern fields' "Spell..." button).
   //  - AllModes: toggle visible, user picks any of the three (existing trigger's Pattern
   //    field "Spell..." button).
-  //  - FixedBundle / FixedCategory: no toggle, mode locked — the trigger-creation wizard's
-  //    Spell Timer / Category Trigger steps already told the user which they're building.
-  internal enum SpellPickerMode { InsertOnly, AllModes, FixedBundle, FixedCategory }
+  //  - FixedBundle: no toggle, bundle mode locked — the wizard's Spell Timer step already
+  //    told the user which they're building. (Category Trigger has its own dedicated step,
+  //    TriggerWizardStepCategory, rather than a fixed mode on this panel — Category needs
+  //    to be the biggest, first choice on the step, not one filter among several here.)
+  internal enum SpellPickerMode { InsertOnly, AllModes, FixedBundle }
 
   internal enum SpellPickerResultMode { Insert, Bundle, CategoryRegex }
 
@@ -118,15 +119,11 @@ namespace EQLogParser
 
       modeToggleRow.Visibility = _mode == SpellPickerMode.AllModes ? Visibility.Visible : Visibility.Collapsed;
 
-      // Fixed-mode entry points don't show the toggle but still need the caster/
-      // category-regex rows the toggle would otherwise reveal.
+      // Fixed-mode entry point doesn't show the toggle but still needs the caster
+      // row the toggle would otherwise reveal.
       if (_mode == SpellPickerMode.FixedBundle)
       {
         bundleModeRadio.IsChecked = true;
-      }
-      else if (_mode == SpellPickerMode.FixedCategory)
-      {
-        catRegexModeRadio.IsChecked = true;
       }
 
       overlayPicker.Items.Add(NoOverlay);
@@ -320,52 +317,18 @@ namespace EQLogParser
 
     internal SpellPickerDialog.CategoryRegex GetCategoryRegex()
     {
-      var spells = dataGrid.ItemsSource as List<SpellData>;
-      if (spells == null || spells.Count == 0)
+      var spells = dataGrid.ItemsSource as List<SpellData> ?? [];
+      var result = castRadio.IsChecked == true
+        ? CategoryRegexBuilder.BuildCastMode(spells, catCasterBox.Text.Trim())
+        : CategoryRegexBuilder.BuildLandingMode(spells);
+
+      if (result.ErrorHint != null)
       {
-        hintText.Text = "No spells match the current filters.";
+        hintText.Text = result.ErrorHint;
         return null;
       }
 
-      string pattern;
-      Dictionary<string, string> spellNameLookup = null;
-      if (castRadio.IsChecked == true)
-      {
-        // The (?<SpellName>...) group captures the spell name directly from the log line.
-        var casterName = catCasterBox.Text.Trim();
-        var alt = string.Join("|", spells.Select(s => Regex.Escape(s.Name)).Distinct().OrderBy(x => x));
-        pattern = string.IsNullOrEmpty(casterName)
-          ? $@"{{S1}} begins casting (?<SpellName>{alt})\."
-          : $@"{Regex.Escape(casterName)} begins casting (?<SpellName>{alt})\.";
-      }
-      else
-      {
-        var landingSpells = spells
-          .Select(s => (Text: s.LandsOnOther?.Trim(), s.Name))
-          .Where(x => !string.IsNullOrEmpty(x.Text))
-          .ToList();
-        if (landingSpells.Count == 0)
-        {
-          hintText.Text = "No landing messages found for the filtered spells.";
-          return null;
-        }
-
-        // Build lookup before escaping so keys match the raw log text.
-        spellNameLookup = new Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
-        foreach (var (text, name) in landingSpells)
-          spellNameLookup.TryAdd(text, name);
-
-        var texts = landingSpells
-          .Select(x => Regex.Escape(x.Text))
-          .Distinct()
-          .OrderBy(x => x)
-          .ToList();
-        // (?<SpellName>...) captures the landing text; TriggerProcessor resolves it to
-        // the spell name via SpellNameLookup at match time.
-        pattern = $"(?<SpellName>{string.Join("|", texts)})";
-      }
-
-      return new SpellPickerDialog.CategoryRegex(pattern, spellNameLookup);
+      return new SpellPickerDialog.CategoryRegex(result.Pattern, result.SpellNameLookup);
     }
 
     internal SpellPickerDialog.TriggerBundle GetBundle()
@@ -462,10 +425,9 @@ namespace EQLogParser
       );
     }
 
-    // Used by the wizard's Spell Timer / Category Trigger steps to name the new node —
-    // not meaningful outside those fixed modes.
+    // Used by the wizard's Spell Timer step to name the new node — not meaningful
+    // outside that fixed mode.
     internal string GetSelectedSpellName() => (dataGrid.SelectedItem as SpellData)?.Name;
-    internal string GetSelectedCategory() => categoryFilter.SelectedItem as string;
 
     private static string GetFieldText(SpellData spell, int fieldIndex) => fieldIndex switch
     {

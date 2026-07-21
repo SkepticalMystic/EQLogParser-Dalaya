@@ -3,8 +3,25 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:local="clr-namespace:EQLogParser"
              mc:Ignorable="d"
              d:DesignHeight="450" d:DesignWidth="500">
+  <UserControl.Resources>
+    <Style x:Key="CardBulletStyle" TargetType="TextBlock">
+      <Setter Property="TextWrapping" Value="Wrap" />
+      <Setter Property="Opacity" Value="0.75" />
+      <Setter Property="Margin" Value="0,0,0,3" />
+      <Setter Property="FontSize" Value="{DynamicResource EQContentSize}" />
+      <Setter Property="Foreground" Value="{DynamicResource ContentForeground}" />
+    </Style>
+    <Style x:Key="CardPreviewBubbleStyle" TargetType="Border">
+      <Setter Property="Background" Value="#CC1B1B1B" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="10,6" />
+      <Setter Property="Margin" Value="0,10,0,0" />
+      <Setter Property="HorizontalAlignment" Value="Left" />
+    </Style>
+  </UserControl.Resources>
   <Grid Margin="4">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
@@ -26,58 +43,81 @@
                Foreground="{DynamicResource ContentForeground}" />
 
     <Grid Grid.Row="2" Margin="4,0,4,0">
-      <!-- Step 1: trigger-type cards -->
-      <UniformGrid x:Name="typeCardsPanel" Columns="2" Rows="2">
-        <Border x:Name="textCard" Tag="Text" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+      <!-- Step 1: trigger-type cards. VerticalAlignment=Top keeps cards sized to their
+           content instead of stretching to fill the whole remaining pane height. -->
+      <UniformGrid x:Name="typeCardsPanel" Columns="2" Rows="2" VerticalAlignment="Top">
+        <Border x:Name="textCard" Tag="Text" Margin="4" Padding="14" BorderThickness="2" Cursor="Hand"
                 Background="{DynamicResource ContentBackgroundAlt2}"
                 MouseLeftButtonUp="CardClick">
           <StackPanel>
             <TextBlock Text="Text Trigger" FontWeight="Bold" Margin="0,0,0,6"
-                       FontSize="{DynamicResource EQContentSize}"
+                       FontSize="{DynamicResource EQTitleSize}"
                        Foreground="{DynamicResource ContentForeground}" />
-            <TextBlock TextWrapping="Wrap"
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
                        FontSize="{DynamicResource EQContentSize}"
                        Foreground="{DynamicResource ContentForeground}"
                        Text="Match a line of log text and react to it — speak it, show it, send it to chat. No timer." />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Announce a boss's enrage cast" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Speak a warning when your mana is low" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Copy loot text to share in raid chat" />
+            <Border Style="{StaticResource CardPreviewBubbleStyle}">
+              <TextBlock Text="Kramuk begins casting Fixation of Ro!" FontWeight="Bold"
+                         Foreground="#FFD24D" FontSize="{DynamicResource EQContentSize}" />
+            </Border>
           </StackPanel>
         </Border>
-        <Border x:Name="timerCard" Tag="Timer" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+        <Border x:Name="timerCard" Tag="Timer" Margin="4" Padding="14" BorderThickness="2" Cursor="Hand"
                 Background="{DynamicResource ContentBackgroundAlt2}"
                 MouseLeftButtonUp="CardClick">
           <StackPanel>
             <TextBlock Text="Timer Trigger" FontWeight="Bold" Margin="0,0,0,6"
-                       FontSize="{DynamicResource EQContentSize}"
+                       FontSize="{DynamicResource EQTitleSize}"
                        Foreground="{DynamicResource ContentForeground}" />
-            <TextBlock TextWrapping="Wrap"
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
                        FontSize="{DynamicResource EQContentSize}"
                        Foreground="{DynamicResource ContentForeground}"
                        Text="Match a line of log text and start a countdown timer you configure yourself." />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Track your own buff or debuff duration" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Count down a boss's known enrage timer" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Time a cooldown you want a reminder for" />
+            <local:TimerBar x:Name="timerCardPreview" Margin="0,10,0,0" HorizontalAlignment="Left" MinWidth="220" />
           </StackPanel>
         </Border>
-        <Border x:Name="spellCard" Tag="SpellTimer" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+        <Border x:Name="spellCard" Tag="SpellTimer" Margin="4" Padding="14" BorderThickness="2" Cursor="Hand"
                 Background="{DynamicResource ContentBackgroundAlt2}"
                 MouseLeftButtonUp="CardClick">
           <StackPanel>
             <TextBlock Text="Spell Timer" FontWeight="Bold" Margin="0,0,0,6"
-                       FontSize="{DynamicResource EQContentSize}"
+                       FontSize="{DynamicResource EQTitleSize}"
                        Foreground="{DynamicResource ContentForeground}" />
-            <TextBlock TextWrapping="Wrap"
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
                        FontSize="{DynamicResource EQContentSize}"
                        Foreground="{DynamicResource ContentForeground}"
                        Text="Pick one spell and auto-build its full cast/duration/interrupt/wear-off timer." />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Track a healer's HoT so you know when to recast" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Coordinate raid cooldowns with cast + duration timing" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Get warned the instant your DoT is interrupted" />
+            <local:TimerBar x:Name="spellCardPreview" Margin="0,10,0,0" HorizontalAlignment="Left" MinWidth="220" />
           </StackPanel>
         </Border>
-        <Border x:Name="categoryCard" Tag="Category" Margin="4" Padding="12" BorderThickness="2" Cursor="Hand"
+        <Border x:Name="categoryCard" Tag="Category" Margin="4" Padding="14" BorderThickness="2" Cursor="Hand"
                 Background="{DynamicResource ContentBackgroundAlt2}"
                 MouseLeftButtonUp="CardClick">
           <StackPanel>
             <TextBlock Text="Category Trigger" FontWeight="Bold" Margin="0,0,0,6"
-                       FontSize="{DynamicResource EQContentSize}"
+                       FontSize="{DynamicResource EQTitleSize}"
                        Foreground="{DynamicResource ContentForeground}" />
-            <TextBlock TextWrapping="Wrap"
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
                        FontSize="{DynamicResource EQContentSize}"
                        Foreground="{DynamicResource ContentForeground}"
                        Text="Pick a whole category (e.g. all Snares) and match any spell in it with one trigger." />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• One trigger for every Snare landing on you" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Catch any incoming Mez without listing every spell" />
+            <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Track any Heal cast by your group" />
+            <Border Style="{StaticResource CardPreviewBubbleStyle}">
+              <TextBlock Text="You feel weakened. (any Snare)" FontWeight="Bold"
+                         Foreground="#FFD24D" FontSize="{DynamicResource EQContentSize}" />
+            </Border>
           </StackPanel>
         </Border>
       </UniformGrid>
