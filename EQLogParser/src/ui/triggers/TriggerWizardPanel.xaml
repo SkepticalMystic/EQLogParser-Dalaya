@@ -100,7 +100,7 @@
             <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Count down a boss's known enrage timer" />
             <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Time a cooldown you want a reminder for" />
             <TextBlock Style="{StaticResource CardPreviewLabelStyle}" Text="Matches:" Margin="0,10,0,0" />
-            <TextBlock Style="{StaticResource CardMatchTextStyle}" Text="Bosslord Kreizenn begins casting Wrath of Ro." />
+            <TextBlock Style="{StaticResource CardMatchTextStyle}" Text="a high dreadguard has been ENRAGED!" />
             <TextBlock Style="{StaticResource CardPreviewLabelStyle}" Text="Shows:" />
             <local:TimerBar x:Name="timerCardPreview" Margin="0,2,0,0" HorizontalAlignment="Left" MinWidth="220" />
           </StackPanel>

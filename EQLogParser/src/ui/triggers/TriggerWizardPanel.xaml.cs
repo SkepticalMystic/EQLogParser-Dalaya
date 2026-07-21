@@ -62,7 +62,7 @@ namespace EQLogParser
       var defaultOverlayId = (await TriggerStateDB.Instance.GetDefaultTimerOverlay())?.Id;
 
       timerCardPreview.Init(defaultOverlayId);
-      timerCardPreview.Update("Enrage Timer", "0:45", 90.0, new TimerData());
+      timerCardPreview.Update("High Dreadguard Enrage", "0:45", 90.0, new TimerData());
       timerCardPreview.Visibility = Visibility.Visible;
 
       spellCardPreview.Init(defaultOverlayId);
