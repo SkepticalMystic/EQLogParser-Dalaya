@@ -65,8 +65,14 @@ namespace EQLogParser
       timerCardPreview.Update("High Dreadguard Enrage", "0:45", 90.0, new TimerData());
       timerCardPreview.Visibility = Visibility.Visible;
 
+      // Heat Blood is a real Dalaya DoT — its own gem icon demonstrates the Spell Timer
+      // type's auto-icon behavior (TriggerBundleApplier sets IconSource from the picked
+      // spell, same as this card's icon comes from EQDataStore's live spell data).
+      var spell = EQDataStore.Instance.GetSpellByName("Heat Blood");
+      var spellIcon = spell != null ? UiElementUtil.CreateBitmap(SpellIconCache.GetIconPath(spell.IconId)) : null;
+
       spellCardPreview.Init(defaultOverlayId);
-      spellCardPreview.Update("Fixation of Ro", "0:12", 20.0, new TimerData());
+      spellCardPreview.Update("Heat Blood", "0:12", 20.0, new TimerData { TimerIcon = spellIcon });
       spellCardPreview.Visibility = Visibility.Visible;
     }
 

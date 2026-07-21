@@ -120,7 +120,7 @@
             <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Coordinate raid cooldowns with cast + duration timing" />
             <TextBlock Style="{StaticResource CardBulletStyle}" Text="• Get warned the instant your DoT is interrupted" />
             <TextBlock Style="{StaticResource CardPreviewLabelStyle}" Text="Matches:" Margin="0,10,0,0" />
-            <TextBlock Style="{StaticResource CardMatchTextStyle}" Text="You begin casting Fixation of Ro." />
+            <TextBlock Style="{StaticResource CardMatchTextStyle}" Text="You begin casting Heat Blood." />
             <TextBlock Style="{StaticResource CardPreviewLabelStyle}" Text="Shows:" />
             <local:TimerBar x:Name="spellCardPreview" Margin="0,2,0,0" HorizontalAlignment="Left" MinWidth="220" />
           </StackPanel>
