@@ -1,0 +1,69 @@
+<UserControl x:Class="EQLogParser.TriggerWizardStep2Basic"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:local="clr-namespace:EQLogParser"
+             mc:Ignorable="d"
+             d:DesignHeight="360" d:DesignWidth="460">
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="130" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <TextBlock Grid.Row="0" Grid.Column="0" Text="Name:" VerticalAlignment="Center" Margin="0,0,8,8"
+               FontSize="{DynamicResource EQContentSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+    <TextBox x:Name="nameBox" Grid.Row="0" Grid.Column="1" Padding="4" Margin="0,0,0,8"
+             FontSize="{DynamicResource EQContentSize}"
+             BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+             Background="{DynamicResource ContentBackground}"
+             Foreground="{DynamicResource ContentForeground}"
+             TextChanged="FieldChanged" />
+
+    <TextBlock Grid.Row="1" Grid.Column="0" Text="Pattern:" VerticalAlignment="Top" Margin="0,4,8,8"
+               FontSize="{DynamicResource EQContentSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+    <local:PatternInputControl x:Name="patternInput" Grid.Row="1" Grid.Column="1" Margin="0,0,0,8" Height="30" />
+
+    <TextBlock Grid.Row="2" Grid.Column="0" Text="Display Text:" VerticalAlignment="Top" Margin="0,4,8,8"
+               FontSize="{DynamicResource EQContentSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+    <TextBox x:Name="displayTextBox" Grid.Row="2" Grid.Column="1" Padding="4" Margin="0,0,0,8"
+             MinHeight="50" TextWrapping="Wrap" AcceptsReturn="True"
+             FontSize="{DynamicResource EQContentSize}"
+             BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+             Background="{DynamicResource ContentBackground}"
+             Foreground="{DynamicResource ContentForeground}" />
+
+    <TextBlock Grid.Row="3" Grid.Column="0" Text="Overlay:" VerticalAlignment="Center" Margin="0,0,8,8"
+               FontSize="{DynamicResource EQContentSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+    <ComboBox x:Name="overlayCombo" Grid.Row="3" Grid.Column="1" Margin="0,0,0,8" MinWidth="200" HorizontalAlignment="Left" />
+
+    <!-- Timer-only rows, collapsed for Text Trigger -->
+    <TextBlock x:Name="durationLabel" Grid.Row="4" Grid.Column="0" Text="Duration (s):" VerticalAlignment="Center" Margin="0,0,8,8"
+               FontSize="{DynamicResource EQContentSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+    <TextBox x:Name="durationBox" Grid.Row="4" Grid.Column="1" Padding="4" Margin="0,0,0,8" MaxWidth="100" HorizontalAlignment="Left"
+             FontSize="{DynamicResource EQContentSize}"
+             BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+             Background="{DynamicResource ContentBackground}"
+             Foreground="{DynamicResource ContentForeground}"
+             TextChanged="FieldChanged" />
+
+    <TextBlock x:Name="endEarlyLabel" Grid.Row="5" Grid.Column="0" Text="End Early:" VerticalAlignment="Top" Margin="0,4,8,0"
+               FontSize="{DynamicResource EQContentSize}"
+               Foreground="{DynamicResource ContentForeground}" />
+    <local:PatternInputControl x:Name="endEarlyPatternInput" Grid.Row="5" Grid.Column="1" Margin="0,0,0,0" Height="30" />
+  </Grid>
+</UserControl>

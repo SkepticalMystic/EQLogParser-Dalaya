@@ -118,11 +118,11 @@ namespace EQLogParser
       nextButton.IsEnabled = false;
     }
 
-    private void NextClick(object sender, RoutedEventArgs e)
+    private async void NextClick(object sender, RoutedEventArgs e)
     {
       if (step2Host.Visibility != Visibility.Visible)
       {
-        ShowStep2();
+        await ShowStep2();
       }
       else
       {
@@ -145,7 +145,7 @@ namespace EQLogParser
       nextButton.IsEnabled = _selectedType != null;
     }
 
-    private void ShowStep2()
+    private async System.Threading.Tasks.Task ShowStep2()
     {
       typeCardsPanel.Visibility = Visibility.Collapsed;
       step2Host.Visibility = Visibility.Visible;
@@ -162,23 +162,37 @@ namespace EQLogParser
         _ => string.Empty
       };
 
-      // Placeholder — Phase 2/3 replace this with the type-specific form
-      // (TriggerWizardStep2Basic / TriggerWizardStepSpell / TriggerWizardStepCategory).
-      step2Host.Content = new TextBlock
+      switch (_selectedType)
       {
-        Margin = new Thickness(8),
-        TextWrapping = TextWrapping.Wrap,
-        Text = $"{stepTitle.Text} form coming soon.",
-        FontSize = (double)FindResource("EQContentSize")
-      };
+        case WizardType.Text or WizardType.Timer:
+          var basic = new TriggerWizardStep2Basic();
+          basic.ValidityChanged += () => nextButton.IsEnabled = basic.IsValid;
+          step2Host.Content = basic;
+          await basic.SetType(_selectedType.Value);
+          nextButton.IsEnabled = basic.IsValid;
+          break;
+        default:
+          // Placeholder — Phase 3 replaces this with TriggerWizardStepSpell / TriggerWizardStepCategory.
+          step2Host.Content = new TextBlock
+          {
+            Margin = new Thickness(8),
+            TextWrapping = TextWrapping.Wrap,
+            Text = $"{stepTitle.Text} form coming soon.",
+            FontSize = (double)FindResource("EQContentSize")
+          };
+          break;
+      }
     }
 
     private void TryComplete()
     {
-      // Phase 2/3 replace the Step 2 placeholder with a real form and call:
-      //   var folderId = (folderCombo.SelectedItem as FolderOption)?.Id;
-      //   Completed?.Invoke(new TriggerCreationRequest(folderId, name, node => { ...populate node.TriggerData... }));
-      // nextButton stays disabled in Step 2 until then, so this is unreachable for now.
+      if (step2Host.Content is not TriggerWizardStep2Basic basic || !basic.IsValid)
+      {
+        return;
+      }
+
+      var folderId = (folderCombo.SelectedItem as FolderOption)?.Id;
+      Completed?.Invoke(new TriggerCreationRequest(folderId, basic.TriggerName, basic.Populate));
     }
   }
 }
