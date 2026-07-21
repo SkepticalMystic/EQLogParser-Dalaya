@@ -88,23 +88,14 @@ namespace EQLogParser
         return;
       }
 
-      // Pattern/UseRegex are already applied by PatternInputControl itself.
-      _triggerModel.PreviousPattern           = b.PreviousPattern;
-      _triggerModel.PreviousLineWindowSeconds = b.PreviousLineWindowSeconds;
-      _triggerModel.TimerType                 = b.TimerType;
-      _triggerModel.DurationSeconds           = b.DurationSeconds;
-      _triggerModel.EndEarlyPattern           = b.EndEarlyPattern;
-      _triggerModel.EndEarlyPattern2          = b.EndEarlyPattern2;
-      _triggerModel.AltTimerName              = b.AltTimerName;
+      // Pattern/UseRegex/PreviousPattern/TimerType/Duration/EndEarly/AltTimerName/
+      // SelectedOverlays are all set here; only the live ObservableCollection UI-sync
+      // below (SelectedTimerOverlays) is specific to this already-bound-to-a-grid case.
+      TriggerBundleApplier.ApplyBundle(_triggerModel, b);
 
-      // Overlay: update both the persisted ID list and the UI binding
+      // Overlay: keep the UI binding in sync too (ApplyBundle only touched the persisted list)
       if (b.OverlayId != null)
       {
-        if (!_triggerModel.SelectedOverlays.Contains(b.OverlayId))
-        {
-          _triggerModel.SelectedOverlays.Add(b.OverlayId);
-        }
-
         var item = _triggerModel.SelectedTimerOverlays?
                      .FirstOrDefault(x => x.Value == b.OverlayId);
         if (item != null)
@@ -135,8 +126,8 @@ namespace EQLogParser
         return;
       }
 
-      // P5: category regex — Pattern/UseRegex already applied; leaves all timer fields alone.
-      _triggerModel.SpellNameLookup = r.SpellNameLookup;
+      // P5: category regex — leaves all timer fields alone.
+      TriggerBundleApplier.ApplyCategoryRegex(_triggerModel, r);
       RefreshPropertyGrid();
     }
 

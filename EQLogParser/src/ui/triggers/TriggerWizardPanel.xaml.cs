@@ -171,28 +171,52 @@ namespace EQLogParser
           await basic.SetType(_selectedType.Value);
           nextButton.IsEnabled = basic.IsValid;
           break;
-        default:
-          // Placeholder — Phase 3 replaces this with TriggerWizardStepSpell / TriggerWizardStepCategory.
-          step2Host.Content = new TextBlock
-          {
-            Margin = new Thickness(8),
-            TextWrapping = TextWrapping.Wrap,
-            Text = $"{stepTitle.Text} form coming soon.",
-            FontSize = (double)FindResource("EQContentSize")
-          };
+        case WizardType.SpellTimer or WizardType.Category:
+          var picker = new SpellPickerPanel();
+          picker.Initialize(_selectedType == WizardType.SpellTimer
+            ? SpellPickerMode.FixedBundle
+            : SpellPickerMode.FixedCategory);
+          picker.ResultRequested += TryComplete;
+          step2Host.Content = picker;
+          // No live per-keystroke validity here — clicking with nothing selected shows
+          // the panel's own inline hint (matches the existing SpellPickerDialog UX)
+          // rather than gating the button ahead of time.
+          nextButton.IsEnabled = true;
           break;
       }
     }
 
     private void TryComplete()
     {
-      if (step2Host.Content is not TriggerWizardStep2Basic basic || !basic.IsValid)
+      var folderId = (folderCombo.SelectedItem as FolderOption)?.Id;
+
+      if (step2Host.Content is TriggerWizardStep2Basic basic)
+      {
+        if (basic.IsValid)
+        {
+          Completed?.Invoke(new TriggerCreationRequest(folderId, basic.TriggerName, basic.Populate));
+        }
+        return;
+      }
+
+      if (step2Host.Content is not SpellPickerPanel picker)
       {
         return;
       }
 
-      var folderId = (folderCombo.SelectedItem as FolderOption)?.Id;
-      Completed?.Invoke(new TriggerCreationRequest(folderId, basic.TriggerName, basic.Populate));
+      if (_selectedType == WizardType.SpellTimer && picker.GetBundle() is { } bundle)
+      {
+        var name = picker.GetSelectedSpellName() ?? "Spell Timer";
+        Completed?.Invoke(new TriggerCreationRequest(folderId, name,
+          node => TriggerBundleApplier.ApplyBundle(node.TriggerData, bundle)));
+      }
+      else if (_selectedType == WizardType.Category && picker.GetCategoryRegex() is { } categoryRegex)
+      {
+        var category = picker.GetSelectedCategory();
+        var name = !string.IsNullOrEmpty(category) && category != "All" ? $"{category} Trigger" : "Category Trigger";
+        Completed?.Invoke(new TriggerCreationRequest(folderId, name,
+          node => TriggerBundleApplier.ApplyCategoryRegex(node.TriggerData, categoryRegex)));
+      }
     }
   }
 }
