@@ -395,7 +395,8 @@ namespace EQLogParser
         if (await TriggerStateDB.Instance.CreateFolder(id, LabelNewFolder, CurrentCharacterId) is { } newNode)
         {
           parent.ChildNodes.Add(newNode);
-          await SelectNodeAsync(triggerTreeView, newNode.SerializedData.Id);
+          if (!parent.IsExpanded) triggerTreeView.ExpandNode(parent);
+          await SelectNodeAsync(triggerTreeView, newNode);
           triggerTreeView.BringIntoView(newNode);
         }
       }
@@ -411,7 +412,8 @@ namespace EQLogParser
           await Dispatcher.InvokeAsync(async () =>
           {
             parent.ChildNodes.Add(newNode);
-            await SelectNodeAsync(overlayTreeView, newNode.SerializedData.Id);
+            if (!parent.IsExpanded) overlayTreeView.ExpandNode(parent);
+            await SelectNodeAsync(overlayTreeView, newNode);
             overlayTreeView.BringIntoView(newNode);
           });
         }
