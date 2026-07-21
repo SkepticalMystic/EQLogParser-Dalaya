@@ -943,6 +943,14 @@ namespace EQLogParser
 
     private void TreeSelectionChangedEvent(Tuple<TriggerTreeViewNode, object> data)
     {
+      // A tree click while the wizard is open (as opposed to the wizard's own
+      // AddAndSelectTrigger completion, which already hides the wizard first) means
+      // the user picked something else — abandon the in-progress draft cleanly.
+      if (triggerWizardPanel.Visibility == Visibility.Visible)
+      {
+        EndTriggerWizard();
+      }
+
       var isTimerOverlay = data.Item1?.SerializedData?.OverlayData?.IsTimerOverlay == true;
       var isCooldownOverlay = isTimerOverlay && (data.Item1?.SerializedData?.OverlayData?.TimerMode == 1);
 
@@ -989,14 +997,17 @@ namespace EQLogParser
 
     private async void TriggerWizardCompleted(TriggerWizardPanel.TriggerCreationRequest request)
     {
+      // Hide the wizard first — selecting the new node below fires the normal
+      // TreeSelectionChangedEvent path, which would otherwise see the wizard still
+      // visible and treat its own selection as an abandon-in-progress signal.
+      EndTriggerWizard();
+
       if (await TriggerStateDB.Instance.CreateTrigger(request.FolderId, request.Name, _currentCharacterId) is { } newNode)
       {
         request.Populate?.Invoke(newNode.SerializedData);
         await TriggerStateDB.Instance.Update(newNode.SerializedData);
         await theTreeView.AddAndSelectTrigger(request.FolderId, newNode);
       }
-
-      EndTriggerWizard();
     }
 
     private void TriggerWizardCancelled() => EndTriggerWizard();
