@@ -21,7 +21,10 @@
       <TextBlock Text="Category" FontSize="{DynamicResource EQTitleSize}" Margin="0,0,0,6"
                  Foreground="{DynamicResource ContentForeground}" />
       <ComboBox x:Name="categoryCombo" FontSize="{DynamicResource EQTitleSize}" Height="36"
-                HorizontalAlignment="Stretch" SelectionChanged="FilterChanged" />
+                HorizontalAlignment="Stretch" SelectionChanged="FilterChanged"
+                BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+                Background="{DynamicResource ContentBackground}"
+                Foreground="{DynamicResource ContentForeground}" />
     </StackPanel>
 
     <!-- Secondary refinements — smaller, below the main choice -->
@@ -35,7 +38,10 @@
       <TextBlock Grid.Column="0" Text="Class:" VerticalAlignment="Center" Margin="0,0,6,0"
                  FontSize="{DynamicResource EQContentSize}"
                  Foreground="{DynamicResource ContentForeground}" />
-      <ComboBox x:Name="classFilter" Grid.Column="1" SelectionChanged="FilterChanged" />
+      <ComboBox x:Name="classFilter" Grid.Column="1" SelectionChanged="FilterChanged"
+                BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+                Background="{DynamicResource ContentBackground}"
+                Foreground="{DynamicResource ContentForeground}" />
       <TextBlock Grid.Column="2" Text="Search:" VerticalAlignment="Center" Margin="16,0,6,0"
                  FontSize="{DynamicResource EQContentSize}"
                  Foreground="{DynamicResource ContentForeground}" />

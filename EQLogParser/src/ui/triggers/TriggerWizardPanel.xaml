@@ -48,7 +48,10 @@
       <TextBlock Text="Folder:" VerticalAlignment="Center" Margin="0,0,8,0"
                  FontSize="{DynamicResource EQContentSize}"
                  Foreground="{DynamicResource ContentForeground}" />
-      <ComboBox x:Name="folderCombo" MinWidth="240" />
+      <ComboBox x:Name="folderCombo" MinWidth="240"
+                BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+                Background="{DynamicResource ContentBackground}"
+                Foreground="{DynamicResource ContentForeground}" />
     </StackPanel>
 
     <TextBlock x:Name="stepTitle" Grid.Row="1" Margin="4,0,4,10"

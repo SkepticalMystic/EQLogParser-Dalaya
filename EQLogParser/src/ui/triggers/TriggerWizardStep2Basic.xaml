@@ -48,7 +48,10 @@
     <TextBlock Grid.Row="3" Grid.Column="0" Text="Overlay:" VerticalAlignment="Center" Margin="0,0,8,8"
                FontSize="{DynamicResource EQContentSize}"
                Foreground="{DynamicResource ContentForeground}" />
-    <ComboBox x:Name="overlayCombo" Grid.Row="3" Grid.Column="1" Margin="0,0,0,8" MinWidth="200" HorizontalAlignment="Left" />
+    <ComboBox x:Name="overlayCombo" Grid.Row="3" Grid.Column="1" Margin="0,0,0,8" MinWidth="200" HorizontalAlignment="Left"
+              BorderBrush="{DynamicResource PrimaryDarken}" BorderThickness="1"
+              Background="{DynamicResource ContentBackground}"
+              Foreground="{DynamicResource ContentForeground}" />
 
     <!-- Timer-only rows, collapsed for Text Trigger -->
     <TextBlock x:Name="durationLabel" Grid.Row="4" Grid.Column="0" Text="Duration (s):" VerticalAlignment="Center" Margin="0,0,8,8"
