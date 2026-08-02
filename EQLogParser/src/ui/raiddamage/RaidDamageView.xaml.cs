@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
@@ -79,7 +80,7 @@ namespace EQLogParser
     {
       var dialog = new OpenFileDialog
       {
-        Filter = "EQ Log files (eqlog_*.txt)|eqlog_*.txt|Text files (*.txt)|*.txt|All files (*.*)|*.*",
+        Filter = "EQ Log or Zip (eqlog_*.txt;*.zip)|eqlog_*.txt;*.zip|Text files (*.txt)|*.txt|Zip files (*.zip)|*.zip|All files (*.*)|*.*",
         Title = "Add Log Source"
       };
 
@@ -89,40 +90,99 @@ namespace EQLogParser
       }
 
       var filePath = dialog.FileName;
-      var sourcePlayer = FightMerger.TryParsePlayerNameFromLogFile(filePath);
+      if (string.Equals(Path.GetExtension(filePath), ".zip", StringComparison.OrdinalIgnoreCase))
+      {
+        await AddZipSource(filePath);
+        return;
+      }
+
+      // Preserve ReadWrite|Delete sharing -- the live EQ client may still be writing this file
+      // if the user exported/copied it out from an active session folder.
+      await AddLogEntry(filePath, filePath,
+        () => new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete),
+        warnOnDuplicate: true);
+    }
+
+    // A zip may bundle logs from several players (or several session clips from one player)
+    // into a single Discord upload -- e.g. after guild-side tooling now zips the night's logs
+    // before posting. Each entry is routed through the same create-or-append path a plain
+    // .txt pick would take.
+    private async Task AddZipSource(string zipPath)
+    {
+      // Buffer each entry into memory up front, while the archive is open, rather than keeping
+      // a ZipArchive/file handle alive across the awaited parse below (which hands off to a
+      // background Task.Run per entry). Raid logs are plain text -- even a full night per
+      // player is a few MB, so buffering the whole zip is cheap.
+      var buffered = new List<(string EntryName, byte[] Bytes)>();
+      try
+      {
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries.Where(e => e.Length > 0))
+        {
+          using var entryStream = entry.Open();
+          using var ms = new MemoryStream();
+          entryStream.CopyTo(ms);
+          buffered.Add((entry.FullName, ms.ToArray()));
+        }
+      }
+      catch (Exception ex)
+      {
+        new MessageWindow($"Failed to open zip {Path.GetFileName(zipPath)}:\n{ex.Message}", "Raid Damage").ShowDialog();
+        return;
+      }
+
+      foreach (var (entryName, bytes) in buffered)
+      {
+        var identifier = $"{zipPath}::{entryName}";
+        await AddLogEntry(identifier, entryName, () => new MemoryStream(bytes, writable: false));
+      }
+    }
+
+    // Shared create-or-append path for one log's worth of content -- used for both a plain
+    // file pick and each entry inside a zip. `identifier` is what dedup/FilePaths tracks
+    // against (a real path for a plain file, "zip::entry" for a zip member); `displayName` is
+    // what the player-name regex and status/error text see.
+    private async Task AddLogEntry(string identifier, string displayName, Func<Stream> openStream, bool warnOnDuplicate = false)
+    {
+      var sourcePlayer = FightMerger.TryParsePlayerNameFromLogFile(displayName);
       if (string.IsNullOrEmpty(sourcePlayer))
       {
         new MessageWindow(
-          $"Could not extract a source player name from the filename.\n\nExpected format: eqlog_PlayerName_server.txt\n\nFile: {Path.GetFileName(filePath)}",
+          $"Could not extract a source player name from the filename.\n\nExpected format: eqlog_PlayerName_server.txt\n\nFile: {Path.GetFileName(displayName)}",
           "Raid Damage").ShowDialog();
         return;
       }
 
-      // Block the exact same file path under any source — that's always a double-load.
-      if (_sources.Any(s => s.FilePaths.Any(p => string.Equals(p, filePath, StringComparison.OrdinalIgnoreCase))))
+      // Block the exact same identifier under any source -- that's always a double-load. Only
+      // the single-file pick warns; re-adding a zip whose entries were already loaded (or a
+      // zip with a duplicate internal name) skips quietly rather than popping one dialog per entry.
+      if (_sources.Any(s => s.FilePaths.Any(p => string.Equals(p, identifier, StringComparison.OrdinalIgnoreCase))))
       {
-        new MessageWindow($"This file is already loaded:\n{Path.GetFileName(filePath)}", "Raid Damage").ShowDialog();
+        if (warnOnDuplicate)
+        {
+          new MessageWindow($"This file is already loaded:\n{Path.GetFileName(displayName)}", "Raid Damage").ShowDialog();
+        }
         return;
       }
 
       // If another file for this same player is already loaded, append to that existing source
       // so its isolated Context sees the union of fights. Users splitting one player's raid
-      // night across multiple per-fight clips need this.
+      // night across multiple per-fight clips (or a zip mixing players) need this.
       var existing = _sources.FirstOrDefault(s => string.Equals(s.SourcePlayer, sourcePlayer, StringComparison.Ordinal));
       if (existing != null)
       {
-        await AppendFileToSource(existing, filePath);
+        await AppendEntryToSource(existing, identifier, displayName, openStream);
         return;
       }
 
       var source = new RaidDamageSource
       {
-        FilePath = filePath,
+        FilePath = identifier,
         SourcePlayer = sourcePlayer,
         IsSelected = true,
         Context = ParseContext.CreateIsolated()
       };
-      source.FilePaths.Add(filePath);
+      source.FilePaths.Add(identifier);
       source.StatusText = "(parsing...)";
 
       // Tell this isolated PlayerRegistry the source's name so the parser resolves "you/your"
@@ -138,13 +198,13 @@ namespace EQLogParser
 
       try
       {
-        await Task.Run(() => ParseFile(source, filePath));
+        await Task.Run(() => ParseStream(source, openStream));
         source.StatusText = FormatSourceStatus(source);
       }
       catch (Exception ex)
       {
         source.StatusText = "(parse failed)";
-        new MessageWindow($"Failed to parse {Path.GetFileName(filePath)}:\n{ex.Message}", "Raid Damage").ShowDialog();
+        new MessageWindow($"Failed to parse {Path.GetFileName(displayName)}:\n{ex.Message}", "Raid Damage").ShowDialog();
       }
 
       // Auto-detect offsets once we have ≥2 sources. Runs on every add so a newly-loaded log
@@ -228,12 +288,13 @@ namespace EQLogParser
       return null;
     }
 
-    private static void ParseFile(RaidDamageSource source, string filePath)
+    // `identifier` (stored on the source for logging only) is inert to LogProcessor itself --
+    // it's never read back, just carried for parity with the file-path case.
+    private static void ParseStream(RaidDamageSource source, Func<Stream> openStream)
     {
-      var processor = new LogProcessor(filePath, source.Context);
-      using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read,
-        FileShare.ReadWrite | FileShare.Delete);
-      using var reader = new StreamReader(fs);
+      var processor = new LogProcessor(source.FilePath, source.Context);
+      using var stream = openStream();
+      using var reader = new StreamReader(stream);
       string line;
       while ((line = reader.ReadLine()) != null)
       {
@@ -250,24 +311,24 @@ namespace EQLogParser
       }
     }
 
-    // Parse an additional log file into an existing source's Context so the merger sees one
-    // logical observer regardless of how many separate clips that player provided. Caller is
-    // responsible for ensuring filePath is not already on any source.
-    private async Task AppendFileToSource(RaidDamageSource source, string filePath)
+    // Parse an additional log into an existing source's Context so the merger sees one logical
+    // observer regardless of how many separate clips (or zip entries) that player provided.
+    // Caller is responsible for ensuring identifier is not already on any source.
+    private async Task AppendEntryToSource(RaidDamageSource source, string identifier, string displayName, Func<Stream> openStream)
     {
-      source.FilePaths.Add(filePath);
-      source.StatusText = $"(parsing {Path.GetFileName(filePath)}...)";
+      source.FilePaths.Add(identifier);
+      source.StatusText = $"(parsing {Path.GetFileName(displayName)}...)";
       UpdateFooterStatus();
 
       try
       {
-        await Task.Run(() => ParseFile(source, filePath));
+        await Task.Run(() => ParseStream(source, openStream));
         source.StatusText = FormatSourceStatus(source);
       }
       catch (Exception ex)
       {
         source.StatusText = "(append failed)";
-        new MessageWindow($"Failed to parse {Path.GetFileName(filePath)}:\n{ex.Message}", "Raid Damage").ShowDialog();
+        new MessageWindow($"Failed to parse {Path.GetFileName(displayName)}:\n{ex.Message}", "Raid Damage").ShowDialog();
         return;
       }
 
