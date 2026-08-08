@@ -10,10 +10,10 @@ namespace EQLogParserTest
   [TestClass]
   public class SpellEffectDecoderTest
   {
-    // DescribeSlot(spa, base1, base2, max, calc, level, minLevel, durationTicks)
+    // DescribeSlot(spa, base1, base2, max, calc, level, minLevel, durationTicks, extra)
     private static string Slot(int spa, int base1, int calc = 100, int level = 60, int minLevel = 60,
-      int durationTicks = 0, int base2 = 0, int max = 0) =>
-      SpellEffectDecoder.DescribeSlot(spa, base1, base2, max, calc, level, minLevel, durationTicks);
+      int durationTicks = 0, int base2 = 0, int max = 0, string? extra = null) =>
+      SpellEffectDecoder.DescribeSlot(spa, base1, base2, max, calc, level, minLevel, durationTicks, extra);
 
     [TestMethod]
     public void FlatStat_IncreaseAndDecrease()
@@ -136,6 +136,44 @@ namespace EQLogParserTest
 
       // SPA 463 — Add Block Proc: [Spell base1]
       Assert.AreEqual("Add Block Proc: [Spell 7143]", Slot(463, 7143));
+    }
+
+    [TestMethod]
+    public void PetSummonAndTeleport_AppendResolvedExtraName()
+    {
+      // Pet-summon SPAs suffix ": <name>" when the spell-level Extra is resolved; omit the
+      // suffix entirely when Extra is absent (most spells using these SPAs, e.g. real players'
+      // familiars with no linked short-name).
+      Assert.AreEqual("Summon Pet: Fire Elemental", Slot(33, 0, extra: "Fire Elemental"));
+      Assert.AreEqual("Summon Pet", Slot(33, 0));
+      Assert.AreEqual("Summon Warder: Spirit Wolf", Slot(106, 0, extra: "Spirit Wolf"));
+      Assert.AreEqual("Summon Familiar", Slot(108, 0));
+
+      // Teleport/evacuate SPAs read as "<verb> to <zone>" when resolved, bare verb otherwise.
+      Assert.AreEqual("Teleport to Grobb", Slot(83, 0, extra: "Grobb"));
+      Assert.AreEqual("Teleport", Slot(83, 0));
+      Assert.AreEqual("Evacuate to Rivervale", Slot(88, 0, extra: "Rivervale"));
+      Assert.AreEqual("Translocate to Oggok", Slot(104, 0, extra: "Oggok"));
+
+      // Swarm Pet keeps its (xN) count prefix and appends the resolved name.
+      Assert.AreEqual("Swarm Pet (x3): Skeleton", Slot(152, 3, extra: "Skeleton"));
+      Assert.AreEqual("Swarm Pet", Slot(152, 1));
+    }
+
+    [TestMethod]
+    public void Describe_ShippedPetSummon_IncludesResolvedExtraName()
+    {
+      // id 58 Elementalkin: Earth — SPA 33 (Summon Pet) with Extra "SumEarthR4", resolved by
+      // convert_spells.py's FRIENDLY_NAMES to "Earth Elemental". End-to-end guard that the
+      // Extra field survives spells_us.txt -> spell-effects.json -> Describe().
+      var store = EQDataStore.Instance;
+      var effects = store.GetSpellEffects("58");
+      Assert.IsNotNull(effects, "Elementalkin: Earth missing from spell-effects.json — was the converter rerun?");
+
+      var lines = SpellEffectDecoder.Describe(effects, level: 60, minLevel: 60);
+
+      Assert.IsTrue(lines.Any(l => l.Contains("Summon Pet: Earth Elemental")),
+        "expected the resolved pet name in the decoded line; got: " + string.Join(" | ", lines));
     }
 
     [TestMethod]
