@@ -38,6 +38,8 @@ DS filter (damage records only): kept from the holder's own source log; the pars
 
 `LogProcessor.ProcessSync` is the synchronous entry point — reuses `DoPreProcess` so chat-skipping, double-line splitting, and the parser chain match the live tailing flow.
 
+**Zip support:** `AddSourceClick` accepts `.zip` in addition to plain `.txt`. `AddZipSource` buffers every entry into memory (so no file handle needs to survive the `await`-spanning parse), then routes each buffered entry through the same `AddLogEntry` create-or-append path a single `.txt` pick uses — so a zip mixing multiple players' logs (or multiple session clips from one player) fans out into the right number of sources/appends automatically, same as adding each file one at a time. `identifier` strings for zip members are `"{zipPath}::{entryName}"` (not real paths) — only used for in-session dedup/`FilePaths` display, never persisted.
+
 ## DI / ParseContext
 
 Most parsing infrastructure went through a DI refactor to enable isolated parse contexts (used by this feature). The pattern:
