@@ -148,6 +148,11 @@
               <fa:ImageAwesome x:Name="showHotEffectivenessIcon" Style="{StaticResource EQIconStyle}" Icon="Solid_ChartBar" />
             </MenuItem.Icon>
           </MenuItem>
+          <MenuItem x:Name="menuItemShowManaEfficiency" IsEnabled="False" Header="Mana Efficiency" Click="DataGridManaEfficiencyClick" ToolTip="Healing-per-mana per spell for the selected player, scoped to the active fight selection.">
+            <MenuItem.Icon>
+              <fa:ImageAwesome x:Name="showManaEfficiencyIcon" Style="{StaticResource EQIconStyle}" Icon="Solid_Bolt" />
+            </MenuItem.Icon>
+          </MenuItem>
           <MenuItem x:Name="menuItemShowSpellCasts" IsEnabled="False" Header="Spell Cast Order">
             <MenuItem.Icon>
               <fa:ImageAwesome x:Name="showSpellCastsIcon" Style="{StaticResource EQIconStyle}" Icon="Solid_ListOl" />

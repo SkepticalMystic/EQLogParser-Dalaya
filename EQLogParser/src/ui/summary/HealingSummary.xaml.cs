@@ -99,6 +99,7 @@ namespace EQLogParser
           copyTopHealsParseToEQClick.IsEnabled = (dataGrid.SelectedItems.Count == 1) && (dataGrid.SelectedItem as PlayerStats)?.SubStats?.Count > 0;
           menuItemShowHealingTimeline.IsEnabled = dataGrid.SelectedItems.Count == 1 || dataGrid.SelectedItems.Count == 2;
           menuItemShowHotEffectiveness.IsEnabled = dataGrid.SelectedItems.Count == 1;
+          menuItemShowManaEfficiency.IsEnabled = dataGrid.SelectedItems.Count == 1;
 
           // default before making check
           menuItemShowDeathLog.IsEnabled = false;
@@ -123,7 +124,7 @@ namespace EQLogParser
           menuItemShowBreakdown.IsEnabled = copyOptions.IsEnabled =
           menuItemShowHealingLog.IsEnabled = menuItemShowSpellCounts.IsEnabled = copyHealParseToEQClick.IsEnabled =
             menuItemSetPlayerClass.IsEnabled = menuItemSetAsPlayer.IsEnabled = menuItemShowSpellCasts.IsEnabled =
-            menuItemShowHealingTimeline.IsEnabled = menuItemShowHotEffectiveness.IsEnabled = false;
+            menuItemShowHealingTimeline.IsEnabled = menuItemShowHotEffectiveness.IsEnabled = menuItemShowManaEfficiency.IsEnabled = false;
         }
 
         menuItemSetAsPlayer.Header = $"Set {selectedName} as Verified Player";
@@ -194,6 +195,18 @@ namespace EQLogParser
             && win.Content is HotEffectivenessTable viewer)
         {
           viewer.Init(dataGrid.SelectedItems.Cast<PlayerStats>().First(), CurrentGroups);
+        }
+      }
+    }
+
+    private void DataGridManaEfficiencyClick(object sender, RoutedEventArgs e)
+    {
+      if (dataGrid.SelectedItems?.Count > 0)
+      {
+        if (SyncFusionUtil.OpenWindow(out var win, typeof(ManaEfficiencyTable), "manaEfficiencyWindow", "Mana Efficiency")
+            && win.Content is ManaEfficiencyTable viewer)
+        {
+          viewer.Init(dataGrid.SelectedItems.Cast<PlayerStats>().First(), CurrentGroups, CurrentStats?.RaidStats, isHealing: true);
         }
       }
     }
