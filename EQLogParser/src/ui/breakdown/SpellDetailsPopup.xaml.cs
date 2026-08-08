@@ -54,21 +54,25 @@ namespace EQLogParser
 
       var effects = EQDataStore.Instance.GetSpellEffects(spell.Id);
       var lines = SpellEffectDecoder.Describe(effects, spell.Level, spell.Level);
-      if (lines.Count > 0)
+      var effectLines = lines.Count > 0
+        ? lines.Select(ToEffectLine).ToList()
+        : [new EffectLine("", "No decoded effect data for this spell.", false)];
+
+      // Procs and recourse effects (e.g. item procs, spells that also trigger a secondary effect on the
+      // caster) point at their real effect via RecourseID; surface its decoded effects inline so the user
+      // doesn't have to separately look up the proc'd spell.
+      if (spell.RecourseID > 0 && EQDataStore.Instance.GetSpellById(spell.RecourseID) is { } recourse)
       {
-        effectsList.ItemsSource = lines.Select(line =>
+        var recourseEffects = EQDataStore.Instance.GetSpellEffects(recourse.Id);
+        var recourseLines = SpellEffectDecoder.Describe(recourseEffects, recourse.Level, recourse.Level);
+        if (recourseLines.Count > 0)
         {
-          var sep = line.IndexOf(": ", System.StringComparison.Ordinal);
-          var label = sep >= 0 ? line[..sep] : "";
-          var text = sep >= 0 ? line[(sep + 2)..] : line;
-          text = ResolveSpellRefs(text);
-          return new EffectLine(label, text, text.StartsWith("Stacking", System.StringComparison.Ordinal));
-        }).ToList();
+          effectLines.Add(new EffectLine("", $"— Proc: {recourse.Name} —", false));
+          effectLines.AddRange(recourseLines.Select(ToEffectLine));
+        }
       }
-      else
-      {
-        effectsList.ItemsSource = new List<EffectLine> { new("", "No decoded effect data for this spell.", false) };
-      }
+
+      effectsList.ItemsSource = effectLines;
 
       var lands = spell.LandsOnYou?.Trim();
       var landsOther = spell.LandsOnOther?.Trim();
@@ -174,6 +178,15 @@ namespace EQLogParser
       }
 
       return rows;
+    }
+
+    private static EffectLine ToEffectLine(string line)
+    {
+      var sep = line.IndexOf(": ", System.StringComparison.Ordinal);
+      var label = sep >= 0 ? line[..sep] : "";
+      var text = sep >= 0 ? line[(sep + 2)..] : line;
+      text = ResolveSpellRefs(text);
+      return new EffectLine(label, text, text.StartsWith("Stacking", System.StringComparison.Ordinal));
     }
 
     private static string ResolveSpellRefs(string text) =>

@@ -287,6 +287,18 @@ namespace EQLogParser
 
     private void SpellCellDoubleTapped(object sender, GridCellDoubleTappedEventArgs e) => TryInsert();
 
+    private void SpellDetailsClick(object sender, RoutedEventArgs e)
+    {
+      if (dataGrid.SelectedItem is not SpellData spell)
+      {
+        hintText.Text = "Select a spell first.";
+        return;
+      }
+
+      if (SyncFusionUtil.OpenWindow(out var win, typeof(SpellDetailsPopup), "spellDetailsWindow", "Spell Details")
+          && win.Content is SpellDetailsPopup viewer) viewer.Init(spell);
+    }
+
     private void InsertClick(object sender, RoutedEventArgs e) => TryInsert();
 
     private void CancelClick(object sender, RoutedEventArgs e)
