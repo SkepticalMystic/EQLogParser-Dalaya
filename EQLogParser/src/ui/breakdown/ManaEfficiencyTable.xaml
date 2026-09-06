@@ -15,6 +15,8 @@
     </Grid.RowDefinitions>
     <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Left">
       <Label x:Name="titleLabel" Content="Loading..." Style="{StaticResource EQTitleStyle}" />
+      <TextBlock x:Name="summaryText" VerticalAlignment="Center" Margin="14,0,0,0" Opacity="0.75"
+                 FontSize="{DynamicResource EQContentSize}" />
     </StackPanel>
     <syncfusion:SfDataGrid x:Name="dataGrid"
                            AllowResizingColumns="True"
@@ -31,7 +33,14 @@
                            SelectionMode="Extended"
                            ShowRowHeader="False">
       <syncfusion:SfDataGrid.ContextMenu>
-        <ContextMenu>
+        <ContextMenu Opened="ContextMenuOpened">
+          <MenuItem x:Name="menuItemToggleExclude" Header="Exclude from Mana Efficiency" Click="ToggleExcludeClick"
+                    ToolTip="Hide this spell's mana from the efficiency totals. Use for item clicks and other casts that don't really cost the spellbook mana.">
+            <MenuItem.Icon>
+              <fa:ImageAwesome Style="{StaticResource EQIconStyle}" Icon="Solid_EyeSlash" />
+            </MenuItem.Icon>
+          </MenuItem>
+          <Separator />
           <MenuItem InputGestureText="Ctrl+C" Header="Copy" Command="{Binding Source={x:Static Member=local:ContextMenuCommands.Copy}}"
                     CommandParameter="{Binding Path=PlacementTarget, RelativeSource={RelativeSource FindAncestor, AncestorType={x:Type ContextMenu}}}">
             <MenuItem.Icon>
