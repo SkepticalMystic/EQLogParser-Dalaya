@@ -159,6 +159,12 @@ namespace EQLogParser
       return false;
     }
 
+    // Upstream (2.4.1) collapses exact-repeat heals onto one shared instance (RepeatStore). Dalaya does not:
+    // the exceptional-heal crit pairing below rewrites ModifiersMask on a heal AFTER it has been stored, which on a
+    // shared instance would crit every identical heal and move a live key inside the store. Kept as a no-op so the
+    // manager's clear-active-data call (and upstream tests) still resolve.
+    internal static void ClearCaches() { }
+
     private HealRecord HandleHealed(string part, int optional, double beginTime)
     {
       // [Sun Feb 24 21:00:58 2019] Foob's promised interposition is fulfilled Foob healed himself for 44238 hit points by Promised Interposition Heal V. (Lucky Critical)

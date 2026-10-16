@@ -37,8 +37,19 @@ namespace EQLogParser
     // doesn't leak into the live context's attacker-attribution logic.
     private readonly Dictionary<string, bool> RecentSpellCache = [];
     private readonly ConcurrentDictionary<string, bool> _validCombo = [];
-    private readonly SimpleObjectCache<DamageRecord> _damageCache = new();
     private const int RecentSpellTime = 300;
+
+    // A raid night offers this log's worth of damage records to the cache below; the filter is sized for that
+    // and starts over when full, which costs bytes rather than correctness — see RepeatFilter.
+    private const int ExpectedDamageOffers = 4_000_000;
+
+    /*
+     * One instance per distinct damage event, so a raid night that restates the same swing ten thousand times
+     * holds one object for it instead of ten thousand. A value's first sighting is not offered an entry — 84%
+     * of them are never restated, and the record stays in the store either way, so an entry spent on one buys
+     * nothing. Measured numbers: docs/DesignNotes.md → What a loaded raid costs in memory.
+     */
+    private readonly RepeatStore<DamageRecord> _damageCache = new(ExpectedDamageOffers);
 
     private readonly List<Defender> _defenders = [];
 
@@ -178,6 +189,7 @@ namespace EQLogParser
       _lifetimeFights.Clear();
       _overlayFights.Clear();
       _damageCache.Clear();
+      HealingLineParser.ClearCaches();
       _validCombo.Clear();
       RecentSpellCache.Clear();
       AdpsTracker.Instance.Clear();
@@ -228,7 +240,7 @@ namespace EQLogParser
     {
       //TestProcessed(processed);
       var beginTime = processed.BeginTime;
-      var record = _damageCache.Add(processed.Record);
+      var record = GetCachedDamageRecord(processed.Record);
 
       if (!Volatile.Read(ref LastFightProcessTime).Equals(beginTime))
       {
@@ -484,6 +496,52 @@ namespace EQLogParser
       }
 
       return true;
+    }
+
+    /*
+     * Returns the shared DamageRecord if an identical one is held, otherwise offers the incoming record to be
+     * remembered and returns it. Deduplicating by value means two events with the same attacker, defender,
+     * amount, type and modifiers share one heap object — on the log this was measured against, about half of a
+     * raid night's damage events.
+     *
+     * The interning below is a second job riding along in the miss path. Records keep names as ids into
+     * StringCache (see HitRecord), so which string is handed in here decides the spelling every later reader
+     * sees, grids and exports included. It has to survive any future change to the cache above, or names stop
+     * being title cased — and it stays off the hit path, which is why the lookup and the offer are separate
+     * calls rather than one helper that would settle the spelling of a value we already have.
+     *
+     * One hazard worth knowing before moving this call: HandleDamageProcessed below rewrites record.Attacker
+     * to Labels.Unk a hundred lines after this returns, for the unknown-spell case. That mutates an instance
+     * this store may have just keyed on, so the entry it took can never be found again and every earlier event
+     * sharing the instance reads back Unk. Pre-dates this file and behaves the same here; fixing it means
+     * settling the record before it is offered, not deduplicating it earlier.
+     */
+    private DamageRecord GetCachedDamageRecord(DamageRecord incoming)
+    {
+      if (_damageCache.TryGet(incoming, out var cached))
+      {
+        return cached;
+      }
+
+      // Only settled for records we are actually keeping, and only for their spelling: a record holds an id
+      // per name (HitRecord), so capitalizing here is what the record reads back in every view of it.
+      incoming.Attacker = StringCache.GetOrAdd(incoming.Attacker);
+      incoming.Defender = StringCache.GetOrAdd(incoming.Defender);
+      incoming.Type = StringCache.GetOrAdd(incoming.Type);
+      incoming.SubType = StringCache.GetOrAdd(incoming.SubType);
+
+      if (incoming.AttackerOwner != null)
+      {
+        incoming.AttackerOwner = StringCache.GetOrAdd(incoming.AttackerOwner);
+      }
+
+      if (incoming.DefenderOwner != null)
+      {
+        incoming.DefenderOwner = StringCache.GetOrAdd(incoming.DefenderOwner);
+      }
+
+      _damageCache.Offer(incoming);
+      return incoming;
     }
 
     private static bool IsSelfAttack(DamageRecord record)

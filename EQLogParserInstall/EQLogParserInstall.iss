@@ -68,8 +68,6 @@ Source: "{#MyReleaseDir}\FontAwesome5.dll"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#MyReleaseDir}\FontAwesome5.Net.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyReleaseDir}\LiteDB.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyReleaseDir}\log4net.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MyReleaseDir}\Microsoft.WindowsAPICodePack.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MyReleaseDir}\Microsoft.WindowsAPICodePack.Shell.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyReleaseDir}\Microsoft.Windows.SDK.NET.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyReleaseDir}\Riok.Mapperly.Abstractions.dll"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -160,6 +158,11 @@ Type: files; Name: "{app}\LiveCharts.dll"
 Type: files; Name: "{app}\LiveCharts.Wpf.dll"
 Type: files; Name: "{app}\NumericUpDownLib.dll"
 Type: files; Name: "{app}\Syncfusion.SfRichTextBoxAdv.WPF.dll"
+; The file choosers moved to the dialogs that ship inside .NET (see FileDialogUtil), so the Windows API Code Pack
+; is no longer built or signed. These two take the old copies out of an upgraded install: Inno only removes files it
+; installed itself, and a dll left behind by an earlier version would sit there unloved until disk space was needed.
+Type: files; Name: "{app}\Microsoft.WindowsAPICodePack.dll"
+Type: files; Name: "{app}\Microsoft.WindowsAPICodePack.Shell.dll"
 Type: files; Name: "{app}\System.Diagnostics.DiagnosticSource.dll"
 Type: files; Name: "{app}\System.Private.ServiceModel.dll"
 Type: files; Name: "{app}\System.Drawing.Common.dll"

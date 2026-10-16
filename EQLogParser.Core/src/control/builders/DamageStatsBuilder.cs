@@ -77,6 +77,8 @@ namespace EQLogParser
 
     internal void RebuildTotalStats(GenerateStatsOptions options, bool reset = false)
     {
+      var built = false;
+
       if (EventsGenerationStatus?.GetInvocationList().Length > 0)
       {
         lock (_lock)
@@ -90,8 +92,15 @@ namespace EQLogParser
           {
             FireNewStatsEvent();
             ComputeDamageStats(options);
+            built = true;
           }
         }
+      }
+
+      // Outside the lock: the tidy waits before collecting, and it must not be holding the builder while it does.
+      if (built)
+      {
+        GcTidyUp.Request("stats built");
       }
     }
 
@@ -186,7 +195,7 @@ namespace EQLogParser
       }
     }
 
-    internal void FireChartEvent(string action, List<PlayerStats> selected = null)
+    internal void FireChartEvent(string action, List<PlayerStats> selected = null, List<GroupEntry> selectedGroups = null)
     {
       lock (_lock)
       {
@@ -196,6 +205,11 @@ namespace EQLogParser
         if (selected is not null)
         {
           de.Selected.AddRange(selected);
+        }
+
+        if (selectedGroups is not null)
+        {
+          de.SelectedGroups.AddRange(selectedGroups);
         }
 
         EventsUpdateDataPoint?.Invoke(de);
