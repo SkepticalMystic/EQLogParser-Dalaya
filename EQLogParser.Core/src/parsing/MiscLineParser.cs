@@ -19,6 +19,14 @@ namespace EQLogParser
 
     internal static MiscLineParser Instance { get; } = new();
 
+    /*
+     * Raised for every stored "X resisted Y's spell" record, alongside the store write. Hoisted-delegate null
+     * check like the damage parser's, so a build with no subscriber pays one branch, not an allocation; FCT is
+     * the only consumer and it gates itself on Enabled. Instance events: scoped to this parser's context.
+     */
+    public event Action<ResistEvent> EventsResistProcessed;
+    public event Action<MezBreakRecord> EventsNewMezBreak;
+
     private readonly EQDataStore _dataStore;
     private readonly PlayerRegistry _playerRegistry;
 
@@ -182,6 +190,12 @@ namespace EQLogParser
                     var record = new ResistRecord { Attacker = attacker, Defender = npc, Spell = spell };
                     RecordsStore.Instance.Add(record, lineData.BeginTime);
 
+                    var resistHandler = EventsResistProcessed;
+                    if (resistHandler is not null)
+                    {
+                      resistHandler(new ResistEvent { Record = record, BeginTime = lineData.BeginTime, IsMonitor = lineData.IsMonitor });
+                    }
+
                     // also update npc resist stats
                     if (_dataStore.GetDetSpellByName(record.Spell) is { } spellData && spellData.Resist != SpellResist.Undefined)
                     {
@@ -243,7 +257,9 @@ namespace EQLogParser
                     awakened = TextUtils.ToUpper(awakened);
                     var breaker = string.Join(" ", split, i + 1, split.Length - i - 1).TrimEnd('.');
                     breaker = TextUtils.ToUpper(breaker);
-                    RecordsStore.Instance.Add(new MezBreakRecord { Breaker = breaker, Awakened = awakened }, lineData.BeginTime);
+                    var mezBreak = new MezBreakRecord { Breaker = breaker, Awakened = awakened };
+                    RecordsStore.Instance.Add(mezBreak, lineData.BeginTime);
+                    EventsNewMezBreak?.Invoke(mezBreak);
                     handled = true;
                   }
                   else if (isIndex > 0 && StruckByTypes.ContainsKey(split[i - 1]))

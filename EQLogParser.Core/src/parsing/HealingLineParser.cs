@@ -1,3 +1,4 @@
+using System;
 using log4net;
 using System.Reflection;
 
@@ -8,6 +9,10 @@ namespace EQLogParser
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
 
     internal static HealingLineParser Instance { get; } = new();
+    /* Mirrors DamageLineParser.EventsDamageProcessed so the FCT feed (and anything else) can
+     * consume heals without re-parsing. Instance event: scoped to this parser's context. Fires on the
+     * log reader thread, replay and live alike. */
+    public event Action<HealProcessedEvent> EventsHealProcessed;
 
     // Dalaya emits two distinct critical-heal announcement forms:
     //
@@ -107,6 +112,13 @@ namespace EQLogParser
           ParseHealLine(action, index, lineData.BeginTime) is { } record)
         {
           _recordsStore.Add(record, lineData.BeginTime);
+
+          // hoisted so the event object is not built per heal when nothing is listening (FCT off)
+          var healHandler = EventsHealProcessed;
+          if (healHandler is not null)
+          {
+            healHandler(new HealProcessedEvent { Record = record, BeginTime = lineData.BeginTime, IsMonitor = lineData.IsMonitor });
+          }
           return true;
         }
         else if (action.Length >= ExceptionalHealMarker.Length + 3 && action[^1] == ')'

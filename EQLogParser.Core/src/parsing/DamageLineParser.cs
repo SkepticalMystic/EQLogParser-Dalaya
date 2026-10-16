@@ -15,6 +15,7 @@ namespace EQLogParser
     // fan out to the main NpcDamageManager.
     public event Action<DamageProcessedEvent> EventsDamageProcessed;
     public event Action<TauntEvent> EventsNewTaunt;
+    public event Action<DeathEvent> EventsNewDeath;
 
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     private static readonly Regex CheckEyeRegex = EyeRegex();
@@ -1122,8 +1123,12 @@ namespace EQLogParser
           {
             CheckSlainQueue(lineData.BeginTime);
 
-            var damageEvent = new DamageProcessedEvent { Record = record, BeginTime = lineData.BeginTime };
-            EventsDamageProcessed?.Invoke(damageEvent);
+            // hoisted so the event object is not built per record when nothing is listening (FCT off)
+            var damageHandler = EventsDamageProcessed;
+            if (damageHandler is not null)
+            {
+              damageHandler(new DamageProcessedEvent { Record = record, BeginTime = lineData.BeginTime, IsMonitor = lineData.IsMonitor });
+            }
 
             if (record.Type == Labels.Dd)
             {
@@ -1217,6 +1222,7 @@ namespace EQLogParser
           }
 
           RecordsStore.Instance.Add(death, currentTime);
+          EventsNewDeath?.Invoke(new DeathEvent { Record = death, BeginTime = currentTime });
         }
       }
     }
