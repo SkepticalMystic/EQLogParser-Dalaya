@@ -1,0 +1,3322 @@
+# EQLogParser Design Notes
+
+Behaviour that is deliberate but not obvious from the code, and the rules that keep it that way.
+Read the relevant section before changing import, sharing or migration code so decisions are not
+quietly reversed. Style rules live in [CodingStandards.md](CodingStandards.md); this file answers
+*"why is it like this?"* and *"what must not change without a decision?"*.
+
+## Trigger and Overlay Import
+
+"Import" means taking an `ExportTriggerNode` tree from some producer and merging it into the tree
+stored by `TriggerStateDB`. The producers differ in transport and — importantly — in what identity
+the payload carries:
+
+| Producer | Wire form | Network | Identity carried by the payload |
+| --- | --- | --- | --- |
+| File import `*.tgf.gz` (triggers) | gzip JSON `List<ExportTriggerNode>` | no | none |
+| File import `*.ogf.gz` (overlays) | same | no | overlay leaves carry their EQLP `Id` |
+| File import `*.gtp` | GINA file export: zip containing XML | no | none — **triggers only** |
+| Quick Share `{EQLPT:key}` / `{EQLPO:key}` | key in an EQ chat line; payload fetched by key from the share host (`TriggerUtil.RunQuickShareTaskAsync`) | yes | same as the file exports |
+| GINA share `{GINA:key}` | SOAP `DownloadPackageChunk`, up to 100 sequential chunks (`GinaUtil.RunGinaTaskAsync`) | yes | none — **triggers only** |
+| NAG migration | local JSON chosen through the NAG directory picker | no | triggers: `OriginalId = nagTriggerId`; overlays: `OverlayData.Source = "nag:{overlayId}"` and **no Id** |
+
+### The overlay tree is flat, the trigger tree is not
+
+- Triggers live under the `Triggers` root, may contain folders, and are enabled per character.
+- Overlays live under a single `Overlays` root as a **flat list**. Nothing in the product can create an
+  overlay folder: the overlay context menu (`TriggersTreeView.xaml`) has no **Folder** command, and
+  drag-and-drop refuses nesting for both trees (`ItemDropping` rejects `DropAsChild` unless the target
+  `IsDir()`). The exporter therefore only ever writes overlay leaves directly under the root.
+- Consequences to respect:
+  - `ImportOverlays` always merges into the `Overlays` root, whatever was selected — the parent picked
+    in the file dialog is used for triggers only.
+  - Do not add folder-merge semantics, or features that assume grouping, to the overlay tree. Real
+    grouping would need a product decision plus a data-model change and migration — not a patch in the
+    import branch.
+  - Overlays have no per-character enabled state: `ImportOverlays` passes no character ids, so nothing
+    is written to `TriggerState.Enabled` for an overlay. Only triggers are enabled per character.
+
+### Identity: what counts as "the same node" on re-import
+
+This is the core contract of importing. Matching lives in `TriggerImportPlanner` (triggers) and in the
+overlay branch of `TriggerStateDB.Import`.
+
+**Triggers**
+1. If the payload carries `OriginalId` (NAG), match on that. When more than one stored sibling — or
+   more than one member of the incoming batch — shares the id, the family is disambiguated by `Name`,
+   because one NAG trigger can expand into several siblings (phrase + timer variants, counter resets).
+2. Otherwise match on `Name`.
+
+`OriginalId` exists because NAG allows duplicate trigger names and the importer renames collisions
+(`X` → `X (2)`), so name alone would break re-import and pile up duplicates. Trigger payloads carry no
+node ids, so ids are never a trigger match key.
+
+**Overlays — `Id` if present, `Source` only when there is no `Id`, never the name**
+1. Match the sibling with the same EQLP `Id`.
+2. If the payload has no `Id`, and `OverlayData.Source` is non-empty, match the sibling with that
+   `Source`.
+3. Otherwise insert a new overlay.
+
+Rationale:
+- The exporter writes `Id` only for overlay leaves, so `Id` is the only handle an EQLP→EQLP share or
+  `.ogf.gz` file can offer, and it identifies content exactly. Checking it first is correct.
+- `Source` is **not** a cross-user identity. NAG mints overlay ids as random 16-character nanoids per
+  install, so `nag:{id}` values are only comparable within one person's own lineage. Its whole purpose
+  is that re-running the NAG migration on the same install refreshes the overlays it created earlier
+  instead of adding a second copy — which works precisely because NAG payloads carry no `Id`.
+- Never match overlays by name. NAG's setup wizard creates overlays named things like *Detrimental
+  Timers* and *Beneficial Timers*, so two players' same-named overlays are unrelated; a name match
+  would silently overwrite someone else's work.
+- On a `Source` match the stored overlay is also **renamed** to the incoming name, so content and name
+  follow the latest migration. That is reachable only when no `Id` was supplied — i.e. NAG payloads —
+  which is why it cannot clobber a shared overlay's local name.
+- Accepted consequence: if one person migrates the same NAG database on two machines and then shares
+  an overlay between them, they get one extra copy to delete. Do not "fix" this by matching on name or
+  by consulting `Source` before `Id`; it would require inventing an identity NAG never had, and the
+  alternative is silent clobbering.
+
+**Kind safety (both trees)** — a payload-carrying leaf may only update an existing leaf, and a folder
+wrapper may only merge into an existing folder (`MatchesReimportKind`). Node kind is defined by payload
+presence (`TriggerNode.TriggerData`/`OverlayData`), there is no kind field. Without this, a folder
+wrapper matching a same-named trigger would reach the overwrite branch with null data and erase it.
+
+### Node ids when inserting
+
+- Imported **triggers** always get a store-generated id, whatever the payload contains.
+- An imported **overlay** keeps its exported `_id` only while that id is free in the collection; if it
+  is taken (importing the same share into a second place — routine) a new id is generated instead.
+  `_id` is unique across the whole collection, so trusting an exported id would throw and roll back the
+  entire import. This is silent on purpose: it is expected behaviour, not an error (see
+  CodingStandards → Logging).
+
+### Threading in the share pipeline
+
+- A share download must never block the dispatcher. Either be genuinely async
+  (`TriggerUtil.RunQuickShareTaskAsync` uses `GetAsync`/`ReadAsStreamAsync`/`CopyToAsync`) or make sure
+  the continuation resumes off the caller's context (`GinaUtil.RunGinaTaskAsync` uses
+  `ConfigureAwait(false)` because its chunk loop is synchronous). The entry points are click handlers,
+  so a naive `await` captures the WPF context and resumes the whole transfer on the UI thread.
+- Core must not touch WPF. Dialogs and messages go through host hooks (`GinaPlatform`,
+  `TriggerStorePlatform`) that marshal to the UI thread; `App.xaml.cs` wires them at startup. The Core
+  defaults are no-ops / fail-open so a host that forgets a hook degrades instead of throwing — which
+  means **a new hook must be wired in `App.xaml.cs` in the same change**, or it silently does nothing.
+
+### Media validation, badges and fixups during import
+
+- Icon, sound-file and sprite validation runs through `TriggerStorePlatform` hooks (see above).
+- The missing-media result must **accumulate** (`hasMissingMedia |= CheckMissingMedia(…)`): the return
+  value is what flags the containing folder, so assigning it lets a later clean sibling erase an earlier
+  hit and the folder badge disappears.
+- A trigger's `SelectedOverlays` references are filtered to overlays that exist in the tree
+  (`ValidateOverlays`). Dangling references are dropped, never remapped — do not turn this into a "pick
+  something similar" repair.
+- `RecentlyMerged` and `MissingMedia` are in-memory session badges surfaced by the view builder and
+  cleared from the *Clear Recently Merged* menu. Nothing persists them; don't rely on them across
+  restarts, and don't use them as import bookkeeping.
+- Imported overlays pass through `SetVerticalAlignment`, which repairs alignment stored by older
+  versions at a hard-coded original resolution. That is why an imported overlay can move.
+
+### Names and whitespace
+
+LiteDB trims leading/trailing whitespace on stored strings. Every incoming name is trimmed before any
+matching happens (`NormalizeName`), because the NAG dump contains padded names like `" Emollious
+colours…"`, and an untrimmed name never matches its trimmed stored twin — each re-import would add a
+duplicate instead of updating.
+
+### Keep matching logic out of the store
+
+`TriggerImportPlanner` is pure: it takes the target folder's siblings plus the `OriginalIds` that occur
+more than once in the incoming batch and returns an `ImportDecision`; `TriggerStateDB.Import` applies it
+to LiteDB. New trigger matching rules belong there, with unit tests under
+`EQLogParser.Test/src/store`, so they are covered on any platform rather than only in a WPF session.
+
+### Known warts, deliberately unfixed
+
+Recorded so they are not mistaken for open bugs — each was reviewed and left alone:
+- The overlay **Import**/**Export** tooltips mention "the Selected Folder" / "Selected Folders" although
+  overlay import ignores the selection and always merges into the `Overlays` root. Text copied from the
+  trigger menu; cosmetic.
+- The generic walker in `TriggerStateDB.Import` will still create a directory node in the overlay tree
+  if a hand-edited or foreign payload contains a node with neither payload type. EQLP's exporter cannot
+  produce one, so nothing validates against it today.
+- `GinaUtil` builds its SOAP envelope by concatenating the session id taken from the chat line, and sets
+  `Content-Length` by hand to a character count. The GINA service is effectively offline, so this path
+  fails fast; if it ever matters again, build the request with a real XML writer instead of appending.
+
+### Decisions that were reconsidered and rejected
+
+- Matching overlays by name (clobbers unrelated players' overlays).
+- Consulting `Source` before `Id`, or always loading all siblings to find a `Source` match.
+- Logging overlay id collisions, re-imports, or other expected outcomes of normal sharing.
+- Adding folder-merge semantics to overlay import without a product decision.
+
+## Speech synthesis and TTS engines
+
+The audio subsystem can speak trigger callouts with one of three engines: the Windows speech API, Piper, or
+Kokoro. One speaks at a time. Which one is a user setting (`TtsEngine`), applied at startup and switchable while the
+app runs.
+
+### One engine behind ITtsEngine
+
+Each engine implements `ITtsEngine` (`EQLogParser.Audio/src`) and owns its own per player voice state. A factory walks
+the configured preference (settings key `TtsEngine`, set from the TTS Engine item of the **Tools** dropdown on the
+Triggers toolbar, alongside Dictionary and Quick Shares) and
+falls back through the remaining engines in order - a Piper whose pack is missing or will not load reaches an installed
+Kokoro before the Windows voices, which are the last resort and need no files at all - so a missing model or voice pack
+is a silent downgrade rather than an error dialog. Engine names are matched case insensitively at every boundary
+(`TtsEngineFactory.Normalize`) because the setting is plain text somebody can edit.
+
+The session's first engine is built on the thread pool from the `AudioManager` constructor, not inline: a Kokoro
+session over the 156 MB model graph takes seconds, and that constructor runs on the UI thread the moment startup
+touches `Instance`. `LoadValidVoicesAsync` is the single point that waits for the build - startup awaits it before the
+main window shows, players register only after it - so the engine field can be null only in that window.
+
+Before this seam `AudioManager` carried `_usePiper` / `_useKokoro` booleans consulted at a dozen sites — voice listing,
+default voice, per player voice binding, synthesis, sample rates, shutdown — and kept a synth object per engine inside
+its player records. Every engine therefore touched every other engine's code, and none of it could be exercised
+without the native library behind it.
+
+### What a voice is called
+
+`GetVoices()` hands out ids - `af_nicole`, `en_US-lessac-medium`, `Microsoft David Desktop` - and those exact strings are
+what a character's config stores and what an engine is told to speak. The pickers show something shorter through
+`ITtsEngine.GetVoiceDisplayName`, reached from the view layer by one converter (`VoiceNameConverter`) on the three voice
+dropdowns, so the item itself stays the id: whatever saves, matches or speaks a voice never sees the label, and no stored
+value changed.
+
+Where the label comes from is each engine's business. Kokoro reads the accent straight out of its own naming convention,
+`[locale][gender]_name`, which turns `af_nicole` into "Nicole (US)" and `bf_emma` into "Emma (GB)" - worth showing now
+that the pack carries British voices too. Piper labels a voice with the locale its model declares in `language.code`
+(`voices.json` may say so outright), settled once when the engine starts because it costs a small file read per voice;
+a name that cannot be located goes without a suffix. Windows answers with the name it was handed: "Microsoft David
+Desktop" needs no improvement, and the `(Legacy) ` marking on a System.Speech voice is information rather than noise.
+
+A third form exists because one place says a voice's name out loud. Picking a row in a voice dropdown previews it by
+speaking that name, so `ITtsEngine.GetVoiceSpokenName` returns the name with neither the identifier's leading letters nor
+the locale tag — "Nicole" from `af_nicole`, "Cori" from a Piper pack whose display label reads "Cori (GB)". Handing the
+stored value to a synthesizer instead spells it: Kokoro reads `af_heart` as letters, so choosing Heart was answered by
+somebody reciting "ay eff heart".
+
+### Synthesis threading and cache
+
+`SpeakTtsAsync`, `TestSpeakTtsAsync`, `SpeakOrSaveTtsAsync` and `TestSpeakFileAsync` are fire-and-forget for their
+callers, so they hand the work to the thread pool and never resume on the caller's context. Synthesis happens inside
+the engine behind `Task.Run`, because ONNX Runtime and SAPI block: a Kokoro sentence costs a few hundred milliseconds
+and used to run on the UI thread, freezing the window mid callout. One `SemaphoreSlim` still serializes synthesis —
+the neural engines are CPU-bound and overlapping calls only slow every caller down.
+
+Synthesized PCM is cached in the same memory cache used for audio files, keyed by engine, voice and a hash of the text
+(60 minute sliding expiry, sized in bytes so the existing 100 MB budget accounts for it). A line like `Got the level
+90` plays dozens of times a raid, so only the first occurrence pays for inference. The text is hashed rather than used
+verbatim so a long custom callout cannot produce an unbounded key.
+
+A cached phrase needs neither the gate nor an engine: those bytes belong to an engine, a voice and a text, not to
+whichever engine happens to be speaking, so the first lookup answers from the cache alone. That is what keeps twenty
+familiar callouts from queueing behind one new sentence being synthesized. Everything that can miss runs under the gate,
+where the engine cannot change underneath it.
+
+Synthesis is not the only thing that touches an engine, and the gate alone was not enough: `SetVoice`, `RemoveVoice`,
+`GetVoices` and `GetVoice` are called by the UI, synchronously, and one of them arriving while a switch releases an
+engine's native state is a use-after-free in Piper's voice table rather than a caught exception. They now run under a
+separate `_engineLock`, which the swap and the retirement also take. It is deliberately not held across synthesis — a
+callout must never wait behind a dropdown, and a dropdown must never wait behind a model.
+
+### Switching engines while running
+
+`AudioManager.SwitchEngineAsync` builds the requested engine, lets it discover its voices, re-binds every player, swaps
+it in, disposes the one it replaced, and then warms the voices that are still bound. The **TTS Engine** dialog calls it
+when you press **Use**, and after a runtime pack finishes downloading, so switching takes effect on the next callout
+instead of on the next start. The saved
+setting still decides what a fresh launch uses, and a switch that cannot be honored (model missing, native library
+refusing to load) leaves the current engine speaking rather than leaving the app without speech.
+
+Two things make swapping safe rather than merely convenient:
+
+- The whole switch runs under the synthesis `SemaphoreSlim`, so an engine is created and destroyed while nothing can be
+  speaking through it. Synthesis re-reads `_tts` *after* acquiring that gate, which is why a callout that arrives mid
+  switch cannot end up using a retired engine, nor cache PCM under the wrong engine's key. The swap itself and the
+  disposal of the retired engine additionally run under `_engineLock`, so the quick UI-side engine calls described above
+  cannot straddle them either. An engine that was built but never became active is disposed at the same point, which is
+  why a switch that fails part way through does not leak a 300 MB inference session.
+- Warm-up happens *after* the switch returns the gate, never inside it. Warm-up enters that gate only when it is free,
+  so asking from a method that already holds it means every warm-up after a switch quietly gives up.
+- A voice name from one engine means nothing to another, so `AudioManager` remembers what the host asked each player
+  to speak with (`_requestedVoices`) and replays those names to the new engine. The engine binds the names it has and
+  drops the rest, which sends that player back to the engine's default voice. Kokoro deliberately refuses to remember
+  a name it does not have: a stale name would otherwise cling to a player for the rest of its life and be spoken
+  quietly as a different voice.
+
+### Warming a voice before anything has to wait on it
+
+Speaking costs time in three separate places, and only some of it is the model: building a Piper voice is an ONNX
+session over the voice model plus the espeak-ng dictionaries; *any* engine's first synthesis warms the runtime behind it
+(arena sizing, kernel selection, the phonemizer's tables); and the audio device opens lazily on first playback. Cached
+phrases skip all of it, so a trigger that says the same dozen sentences pays once per session — the delay is on the
+first thing said with a voice, which is usually the trigger someone is waiting for.
+
+`AudioManager.WarmUpVoice` covers the parts that can be paid in advance:
+
+- **When:** a player is registered (`Add`), its voice changes (`SetVoice` — this is what the voice dropdown does, both
+  when you pick one and when an engine switch repopulates the list and selects a default) and after an engine switch,
+  for each distinct voice still bound to a player.
+- **What:** `ITtsEngine.WarmUpVoiceAsync`. Piper builds the native voice; Kokoro and Windows have nothing per voice to
+  build — every embedding arrives with the session made at engine creation — so they speak one short word into memory
+  and throw it away, which is what warms inference.
+- **Never audible and never in the way:** warm-up enters the synthesis gate only when it is free, retries briefly if
+  something is talking, and gives up rather than standing in line. Choosing a voice also speaks an audible preview, and
+  waiting behind a warm-up for that would be worse than staying cold. Whatever the retry window misses costs speed and
+  nothing else.
+- **One worker, one voice at a time:** requests queue rather than each starting a task of its own, deduped by engine and
+  voice, because registering thirty characters at a zone-in is thirty voices asking for CPU at the same moment. A voice
+  counts as prepared only when it actually got through; recording one that gave up would suppress the next attempt and
+  leave a player cold for the rest of the evening.
+
+Piper holds **one** prepared voice outside the players, under a reserved id in the native table. Previews used to build
+a voice, speak and destroy it, so every different text paid for the model again; now `ResolveAdHocSpeaker` keeps it,
+and takes the previous one out when the selection moves — which is the whole point, since otherwise an afternoon of
+trying voices leaks a hundred megabyte model per change. Two further rules keep memory flat: a preview of a voice that
+some player already speaks uses *that player's* session rather than building a second copy, and rebinding a player to a
+different voice removes the old native voice first, because replacing a table entry is not documented as releasing it.
+
+### Windows voices are proven, not assumed
+
+Windows is the only engine with no files to check: the voices live in the operating system, so "is it available?" has no
+answer short of asking one to speak. Historically the code answered *yes* unconditionally and swallowed whatever came
+back, which reads as silence with nothing in the log.
+
+Now `LoadVoicesAsync` records the verdict (`WindowsTtsEngine.IsAvailable`) and everything downstream — engine choice at
+startup, what the picker lets you click, whether a switch is honored — reads it:
+
+- **Wine is answered before anything has to fail.** `ntdll.dll` exports `wine_get_version` and real Windows never has,
+  so asking for that export is not a heuristic about build numbers or registry keys a service pack can move. The check
+  is worth its cost because the two errors are not equally bad: wrongly concluding "this is Wine" switches off the only
+  engine a machine has, while a wrong answer in the other direction just leaves the runtime probe below to catch it.
+  Loading `ntdll.dll` pinned to System32 keeps that from being spoofable by a planted copy next to the executable, and
+  the result is cached. Whisky, Bottles and CrossOver are all Wine underneath and land here too; a real Windows install
+  in a VM on Linux keeps its voices, which is the correct answer.
+- **Unknown counts as available.** The probe only runs for the engine that actually starts, so an unprobed engine must
+  not be hidden. This is the last engine standing; hiding it on a guess would silence someone who is fine.
+- **False from the runtime probe means both APIs came back empty.** WinRT `SpeechSynthesizer` and legacy SAPI are
+  checked independently and either one is enough: a machine with only legacy voices installed stays available. Windows
+  images with the speech runtime removed produce nothing from both, which is the case this catches that Wine does not.
+- **An engine with no voices is not a switch target.** `SwitchEngineAsync` asks the new engine for its voice list after
+  `LoadVoicesAsync` and refuses it if empty, staying on the current engine instead of reporting a successful switch
+  into silence.
+- If nothing at startup turns out to be usable, `LoadValidVoicesAsync` logs it. That line is the difference between a
+  bug report saying "no audio" and one that says what to fix.
+- **What this engine holds per player is two synthesizer objects, not a lock.** `_lock` covers the player table only;
+  nothing in this class serializes an utterance, on either API. Concurrency belongs to `AudioManager`, which lets one
+  synthesis run at a time across all engines — worth knowing before adding a second gate here, and before assuming a
+  second callout can be synthesized concurrently through `System.Speech`, which it cannot.
+
+The picker greys an engine out only when there is neither a way to use it nor a way to get it: Piper and Kokoro stay
+clickable while not installed because clicking them is how they get downloaded, and Windows goes grey when it has been
+caught having no voices. `GetEngineDescription` in the dialog says so in words too — the Windows voices come from the
+OS, which is why a Wine or Linux session usually has none.
+
+### What installs and what downloads
+
+The installer carries the app plus two small assemblies that `EQLogParser.Audio.dll` is compiled against
+(`KokoroSharp.dll`, `Microsoft.ML.OnnxRuntime.dll`) so the seam types resolve and an engine reports itself unavailable
+rather than failing. Everything heavy is fetched into per-user storage on demand:
+
+```
+%LOCALAPPDATA%\EQLogParser\kokoro\   bin\ (MisakiSharp, NumSharp, OpenTK, Numerics.Tensors)
+                                     native\ (onnxruntime.dll, providers_shared)
+                                     voices\ (*.npy + LICENSE)
+                                     model\kokoro-fp16.onnx
+%LOCALAPPDATA%\EQLogParser\piper-tts\  piperApi.dll and friends, voices\, espeak-ng-data\
+```
+
+`LocalApplicationData`, not `ApplicationData`: the Roaming folder is copied at logon and logoff on profile-redirected
+machines, and 230 MB of re-downloadable binaries is the worst possible thing to put on that path. EQLP's own state
+(`config\`, `logs\`, `archive\`) stays in Roaming where it belongs — roam what the user made, download what we ship.
+`TtsPackManager` owns those directories: it resolves them, downloads and verifies packs, and deletes them. Publish order
+is fixed by one fact — signing rewrites a file's tail, so the SHA-256 manifest the app verifies has to be generated from
+the signed bytes (`sign.cmd`, then manifest, then upload).
+
+Nothing here needs to load at startup: .NET resolves assembly references on first use, which is what makes hosting the
+engines remotely possible at all. Two hooks cover a pack once it exists:
+
+- `AssemblyLoadContext.Default.Resolving` answers `MisakiSharp`, `NumSharp`, `OpenTK*` and `System.Numerics.Tensors`
+  from `<kokoro>\bin`, using `Assembly.LoadFrom` on the default context rather than a private `AssemblyLoadContext`.
+  A second copy of a shared dependency in another context would not bind to the KokoroSharp that installs beside the
+  executable, and type identity across the seam matters more than isolation here.
+- `ResolvingUnmanagedDll` answers `onnxruntime.dll` and its provider stub from `<kokoro>\native`, which is what
+  `Microsoft.ML.OnnxRuntime`'s own P/Invoke stubs ask for. Piper needs neither: its import resolver loads
+  `piperApi.dll` by full path and the OS takes the dependencies sitting beside it.
+
+Both return "not mine" (null / `IntPtr.Zero`) for anything they do not have, so unrelated loads are untouched.
+The hooks are registered once, before any engine is constructed.
+
+Neither hook is a guarantee, and that distinction turned out to matter: they are asked **after** the default search has
+failed to find a name. `onnxruntime.dll` is a case where something else may answer first — see
+[Which onnxruntime.dll wins](#which-onnxruntimedll-wins) — which is why the runtime is claimed rather than resolved.
+
+There is no fallback to a copy beside the executable, and there deliberately is not one. Reading `{app}\piper-tts` when it
+was complete -- which earlier releases did, so that upgrading did not cost a re-download -- meant an engine could be
+running off files the dialog cannot update, cannot remove, and cannot match against a pinned digest, and worse: those
+files are still sitting in old build outputs, so development runs reported a working Piper nobody had downloaded. One
+location per engine, `%LOCALAPPDATA%\EQLogParser\<engine>`, owned end to end by `TtsPackManager`. `[InstallDelete]` now
+deletes what installs before packs left under `{app}`; the files are inert whether or not they are removed, so that entry
+is about reclaiming space, not about behavior.
+
+### Downloading a pack, and getting out of one
+
+An install is four jobs wearing one progress bar, and the bar is divided the way the work is: nine tenths for bytes off
+the network, then slices for hashing the archive, unpacking it, and checking every extracted file against
+`manifest.json`. Nothing sits at 90 % for a minute while the app works, which is the part people could not otherwise
+distinguish from a freeze — reading a few hundred megabytes back takes tens of seconds after a fast download.
+
+Every one of those loops watches the Cancel button through one `CancellationToken`: the transfer, the archive digest,
+each extracted entry, each verified file. `ZipArchiveEntry.ExtractToFile` is deliberately not used, because it neither
+reports bytes nor aborts before an entry finishes and one entry here is the 156 MB model. Cancellation is worth this much
+because of where the work happens: unpacking and verification run in `<engine>.staging`, an existing pack moves to
+`<engine>.retired` only once the new copy is complete and verified, and a promotion that fails puts the old copy back.
+Give up halfway and the only trace is a deleted temp archive; a pack that spoke this morning still speaks.
+
+Two free-space checks guard the job rather than one. Room for the archive is checked before the download begins — that
+check exists to save somebody's bandwidth, so it refuses only the case that cannot possibly work. Room for the extracted
+tree is checked afterwards from the zip's own central directory, which states the uncompressed size of every entry, so it
+is a measured number rather than a guessed compression ratio and it fires before files start landing. An unreadable drive
+or an unmeasurable archive counts as room enough in both: this is not the place where a disk gets argued with, and a
+disk that fills up anyway reports the real figure itself.
+
+### Kokoro model integrity
+
+The Kokoro graph (156 MB) is not part of the installer. It arrives over HTTPS inside the Kokoro runtime pack the first
+time a user opts in, which means the file the app later executes with its own privileges came off the network rather
+than out of a signed package.
+
+- `TtsPackManager` pins the SHA-256 of the archive and verifies every file in it against the pack's `manifest.json`
+  before promoting it into place, and `KokoroTtsEngine` independently pins the graph itself
+  (`ModelSha256`) and re-checks it before handing the path to onnxruntime. Two independent pins: a pack that was
+  built wrong, or changed after install, still does not get to run.
+- A verified model gets a `kokoro-fp16.onnx.sha256` marker beside it, so the hash pass costs nothing at every
+  start. A hand-placed or previously downloaded model pays for it once, then writes the marker.
+- We do not delete a model that fails verification, and we do not re-hash on every load: a mismatch is reported in
+  the log once, the engine reports itself unavailable, and the existing fallback chain picks up. Deleting a user's
+  156 MB download over a checksum we could have mispinned is the worse failure.
+- Changing `ModelFileName` (for example back to the fp32 graph) means updating `ModelSha256` in the same commit.
+  The two constants are the pin.
+
+### Piper native lookup
+
+`piperApi.dll` lives in the Piper runtime pack (`%LOCALAPPDATA%\EQLogParser\piper-tts`) and nowhere else, so it needs a
+search path of its own. The
+first implementation called `SetDllDirectory`, which is process-global and single-slot: it applied to every later
+native load by anyone in the process, silently replaced any other caller's directory, and was the cause of a real
+bug where listing Windows voices initialized Piper as a side effect.
+
+`PiperTtsEngine` now registers a `NativeLibrary` import resolver that answers exactly one library name, `piperApi.dll`,
+from whichever pack directory is in play (the engine's own copy is captured when it is built, so downloading a pack
+while an older Piper is alive cannot move files out from under it — and `initialize()` re-runs against the new
+espeak-ng data when the directory changes). Everything else returns `IntPtr.Zero` and resolves normally. Piper's own
+dependencies (`onnxruntime.dll`, `espeak-ng.dll`, `piper_phonemize.dll`) sit beside `piperApi.dll`, which the altered
+search path used by `NativeLibrary.Load` covers.
+
+### Which onnxruntime.dll wins
+
+Both speech engines load `onnxruntime.dll`, and Windows keeps **one native module per base name** for the life of a
+process: whoever maps it first holds that name, and every later request — an import from `piperApi.dll`, a P/Invoke from
+`Microsoft.ML.OnnxRuntime.dll`, even a load by absolute path to a different file — is answered out of the module list.
+So one ONNX Runtime serves the whole session, and the question is which file that is.
+
+The answer cannot be left to resolution order, because an old copy is easy to hit. `onnxruntime.dll` is not a Windows
+system DLL, but other programs install it there anyway: a machine with a 2021-vintage `C:\Windows\System32\
+onnxruntime.dll` (1.7.x) answers `DllImport("onnxruntime")` from System32 and refuses Kokoro's graph with something like
+"Unsupported model IR version" about a download that is perfectly fine. Two facts make that fatal rather than merely
+untidy:
+
+- The default search — the host's deps.json native assets, then `LoadLibraryEx` over the usual directories including
+  System32 — runs **before** .NET asks anyone's resolver. A search that *succeeds* with somebody else's file never asks
+  `ResolvingUnmanagedDll`, and a resolver registered for `Microsoft.ML.OnnxRuntime` never runs either.
+- `EQLogParser.deps.json` lists `runtimes/win-x64/native/onnxruntime.dll`, which the installer deliberately does not
+  ship (that is ~12 MB of a ~20 MB installer, and the packs carry it). A declared native asset that is not on disk is
+  simply not found, so a clean install falls through to the operating system while a development run — whose build
+  output does have the file — resolves it correctly. That asymmetry is why this bug showed up on a VM and not on the
+  machine that reproduced everything else.
+
+What works instead is being **resident first**, which is `TtsPackManager.PreferMatchingOnnxRuntime()`: it loads EQLP's
+own copy by absolute path, so from then on every request for the name is answered with ours. Candidate order is
+`<kokoro>\native`, then `<piper-tts>`: Kokoro's copy leads because it is published together with the managed wrapper
+installed beside the executable and repacked whenever that wrapper moves, while Piper's pack carries the same build today
+and either serves. It runs once, from the thread pool, before the session's first engine is built (`AudioManager`) — not
+from the constructor, because mapping a 12 MB runtime is not startup work for the UI thread — and again from both engines
+for a pack downloaded mid-session. Whichever engine gets there first is fine; that is the point of keeping the choice in
+one place rather than in an engine.
+
+Three supports around the claim, each covering a case the others cannot:
+
+- `EnsureOnnxRuntimeImportResolver` pins `Microsoft.ML.OnnxRuntime`'s own imports to the approved folder. It cannot beat
+  System32 — nothing registered from managed code can, once the default search finds a file — so its job is the mirror
+  failure: when EQLP's copy is **missing** it throws instead of returning `IntPtr.Zero`, because handing the name back
+  is exactly how a foreign runtime gets in. Fail loudly on a decision we own.
+- After claiming, `IsForeignOnnxRuntimeResident()` asks which file is actually mapped — an absolute-path load returns the
+  already-resident module, so success alone does not prove it is ours — and Kokoro refuses to start when the answer is a
+  path outside its packs and program folder. The alternative is 156 MB of "re-download your model" advice aimed at a
+  file that is fine.
+- `WarnOnRuntimeDrift` compares the mapped module's version with the wrapper installed beside the executable, since the
+  pack publishes the two together and a mismatch means one of them moved alone. Warn, not refuse: major.minor is not the
+  whole contract and an engine that speaks beats a tidy log.
+
+### The MSVC runtime the same way
+
+`onnxruntime.dll` imports `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll` and `vcruntime140_1.dll`. Those four
+install app-local beside `EQLogParser.exe` (`EQLogParser\redist`, Microsoft-signed and left that way) so a machine with no
+Visual C++ redistributable can still speak — historically that was exactly where Kokoro failed on Wine while Piper worked,
+and the difference was never the ONNX build.
+
+They are claimed by name in the same call, before ONNX Runtime is mapped, and that claim is the load-bearing part. A
+runtime loaded from `<kokoro>\native` is mapped with an altered search path — its own directory, then the system
+Directories — so the program folder is **not** in that list, and four DLLs beside `EQLogParser.exe` would do nothing for
+it unless those names were already resident. Claiming them first means ONNX's imports are answered from the module list,
+which is also why the claim runs before the runtime and not after.
+
+The consequence of installing them flat in `{app}` is worth stating plainly: the search order puts the program folder
+ahead of System32, so these four are what this process maps even on a machine that has a newer redistributable. That is
+Microsoft's *local deployment* of the CRT and it holds under one condition — **the checked-in copies stay current**
+(`EQLogParser\redist\README.md` says how to refresh them). The CRT serves older binaries forward, so an up-to-date
+app-local copy is a safe floor for everything in the process: Syncfusion's natives, NAudio's, ONNX Runtime's. Which file
+answered each name is visible twice over — in `scripts\MeasureLoadedAssemblies.ps1` output, and in the Debug lines
+`ClaimVisualCppRuntimes` writes.
+
+Whether that makes Bottles' `vcredist2022` dependency redundant is a separate question with a fresh-prefix test in front
+of it (`bottles/Games/eqlogparser.yml` keeps it until someone runs one).
+
+## Floating Combat Text
+
+`View → Floating Combat Text` shows the player's own combat numbers from live log records. The rendering choice is settled and recorded in
+`docs/NagFctReference.md` (SkiaSharp beat a WPF vector path roughly 100 fps to 30 at ×10 raid scale), and the loser has since been deleted rather
+than kept as a reference - see "Shared policy, one renderer" below. This section covers why the *plumbing* is shaped the way it is, because that is
+the part a later change is most likely to undo by accident.
+
+### One queue, drained on the render tick
+
+`FctManager` does not raise an event per record. It pushes `FctHitCommand`s onto a `ConcurrentQueue` and the
+overlay drains it from the canvas's `EventsFrame` callback — once per painted frame, at most 60 times a second.
+
+The earlier shape posted one dispatcher item per record, which is the worst of both worlds: a raid AoE window
+of ~200 hits/s became 200 cross-thread posts and 200 layout invalidations, and a UI stall replayed the whole
+burst seconds after it stopped mattering. Draining on the frame clock batches for free (the frame is the batch)
+and makes staleness cheap to reason about: anything older than `FctManager.MaxQueueAgeMs` is dropped and counted
+rather than drawn. A combat number that arrives half a second late describes a swing the player has already
+reacted to; showing it is worse than losing it, because it lies about what is on global right now.
+
+Two counters make overload visible instead of mysterious: `FctManager.DroppedCount` (queue lost the UI could not
+draw) and `FctSkiaCanvas.DroppedCount` on the canvas, which forwards the ingest's (hits the lane caps refused). The header shows their sum
+as "N dropped" only when it is non-zero, so a healthy overlay stays quiet.
+
+### Parsing costs nothing when nobody is looking
+
+`FctManager.Enabled` is a volatile flag gated at the top of both handlers, and it is set from the overlay's
+`IsVisibleChanged`. Hiding the overlay therefore stops the feed at the parser: no player-name comparisons, no
+pet-owner registry lookups, no command allocation. `DamageLineParser`/`HealingLineParser` additionally hoist
+their static event delegate before raising, so with no subscriber even the `*ProcessedEvent` wrapper is not
+allocated — FCT is the only reason those events exist, and it should not tax a user who never opens it.
+
+A window owns exactly one manager: `FctManager.Create()` on construction, `Dispose()` (which unsubscribes from
+both parsers) on close. Without that pairing a closed overlay keeps a live handler chain feeding a queue nobody
+drains, which is invisible until the next session shows yesterday's fight.
+
+### Shared policy, one renderer
+
+The two canvases used to carry near-copies of the same layout and motion code, and they drifted within days. That is why `FctHitState` is plain data
+and the decisions live in one place - and why there is now one renderer instead of two behind an interface. The second backend survived its own A/B
+verdict and stayed "for reference", during which the frame pump existed twice; when the configure-mode demo was added, `FctSkiaCanvas` learned to
+ask for frames on its behalf and `FctSimCanvas` did not, and the loop ran at about two frames a second - numbers frozen between cues, then jumping.
+Nothing was expensive; half the code that asks for drawing had never heard of the thing animating. A seam with one implementation is not a seam, it
+is a second copy of a rule:
+
+- `FctIngest` — fold a repeat into the number already showing that exact hit, spawn, take a full lane's slot from a less
+  significant number, or count a drop.
+- `FctLayout` — which band of the canvas a lane lives in, spawn position, travel, the protected middle.
+- `FctPlacement` — for travelling text, throwing that spawn several times and keeping the one whose flight least crosses the
+  numbers already in flight (§"Travelling numbers pick a gap to go through").
+- `FctMotion` — position, scale and opacity as pure functions of `(hit, age)`, plus the rule for the main line (one hit's
+  face value, plus how many identical hits it stands for).
+- `FctStyle` — lane → font size/color as `0xAARRGGBB` ints, so no renderer owns a palette copy.
+- `FctLifeController` — adaptive lifetime.
+
+What is left in `FctSkiaCanvas` is what genuinely belongs to a renderer: substrate resources (`SKFont`/`SKPaint`/halo sprites), the frame pump and
+the blit. That split is also what makes the animation unit-testable (`EQLogParser.Wpf.Test/src/ui/control/Fct*Test.cs`) without a window, dispatcher
+or GPU — worth keeping in mind before moving maths back into a canvas.
+
+`FctMotion.RefreshText` having the text rule is deliberate and fixes a real bug: zero-damage records (Dodge,
+Parry, Invulnerable) carry `Value == 0`, and a renderer that recomputed the numeric string each frame overwrote
+the label with "0" — which reads as a legal absorb rather than an obvious mistake. A hit with `FixedText` set now
+can only ever draw that text.
+
+**A fold counts, it never adds.** Folding is for EQ's habit of repeating exact values — every DoT tick, every fixed-damage
+proc — and what it produces is one number that says how many: `2,040 ×2`, `412 ×5`. The key is lane + side + proc-or-direct +
+periodic-or-direct + ability name + **the value as it is drawn**, so a fold can only ever combine hits the player cannot tell
+apart. Same-ability-but-different is not close enough: matching on lane alone once let an Immolation tick grow a number
+labelled "Spinning Attack", which is a wrong total wearing a true label, and summing identical hits was the same mistake at a
+smaller scale — 4,080 is an amount no hit landed for, it makes the player divide to find out what happened, and eight routine
+ticks wearing the face value of a big one is precisely the confusion the fold exists to remove.
+
+The lane cap decides who owns a slot rather than whether the information survives. The fold is tried before the cap and does
+not care about occupancy, so a stream of identical hits never consumes slots at all — 20 seconds of the same 900 at eleven a
+second measured two live numbers and zero drops. What cannot fold goes next to eviction: take the least significant number on
+screen, but only if the newcomer clearly outranks it, where significance is what a number *stands for* — face value times its
+count, with a proc discounted because one is subordinate by design. Only then is a drop counted. Healing direct casts are
+excluded from folding at every occupancy — players read heals one cast at a time, and two identical heals are still two
+casts of two different targets — which is why they need eviction: without it, "no folding" would mean "the thirteenth heal in
+a raid-wide panic is silently invisible", and the point of showing healing at all is that a missed one matters.
+
+### Raster at most 60 times a second, and never on a beat pattern
+
+`CompositionTarget.Rendering` fires at display refresh, so on a 144 Hz monitor an animated canvas would raster a
+full surface 144 times a second for text nobody can read faster. The cap lives in `FctFramePacer`, kept out of the canvas so the rule is testable
+against synthetic tick streams; the tick still fires `EventsFrame` (the simulation paces its record schedule off it) but the surface memset + draw +
+blit does not run. On an 800×560 overlay at 150% scaling, each skipped raster is ~2.3 MB of pixel work avoided.
+
+**The pump asks about every list that moves.** It invalidates while there is animated content, and the configure-mode demo is animated content that
+deliberately does not live in the canvas's own hit list - keeping it out is what protects the counters. A pump keyed on that one list repaints twice a
+second during configuring. `FctDemo.Animated` is the demo's answer to the question, and `Animated_DemandsAFrameForEveryFlight` counts frames rather
+than trusting intent: over 90 % of ticks across the busy part of a cycle must have something in flight.
+
+**The cap counts whole ticks, and that detail is the difference between smooth and juddery.** The first version asked
+"has `TargetFrameMs` (16.67 ms) elapsed since the last paint?" — a threshold tuned to 60 Hz sitting on top of a 60 Hz
+stream. Real frames arrive at 16.4, 16.9, 16.6…; whenever one lands a hair early it is skipped, the next frame is two
+refreshes later, and the cadence settles into an alternating one-frame/two-frames pattern. Positions are exact and the
+average fps looks perfect while the text visibly stutters, most on the display where the cap is not skipping at all in
+principle. `FctFramePacer` measures the refresh interval from the tick spacing itself (light EWMA, samples outside
+0.5–200 ms discarded so a tab-out or a GC pause cannot retune it) and then paints on a whole number of ticks nearest
+the target ratio: every tick at 60 Hz, every second at 120 Hz, every second at 144 Hz (72 fps, not the 48 that a time
+threshold produced), every fourth at 240 Hz. Never faster than the display, never a beat pattern, and it re-derives
+itself when the window moves to another monitor mid-fight.
+
+Because smoothness lives in the tail and not the mean, `FctSkiaCanvas` reports `MaxFrameMs` (worst frame in the stats
+window) alongside the average, plus `DisplayHz` so painted fps can be read against the real refresh rate: 72 fps under a
+144 Hz display is pacing, 60 fps under a 60 Hz display with a 40 ms max frame is overload. The simulation window prints
+both; the gameplay overlay deliberately does not, because a stats line that moves every second is a distraction in a pull.
+`FctFramePacerTest` feeds synthetic tick streams — including a jittered 60 Hz one, where it asserts the old time-threshold
+rule really did skip frames — so the cadence is pinned without a monitor.
+
+The destination bitmap and its copy buffer are allocated once per size and reused. Allocating a `WriteableBitmap`
+plus a fresh `byte[w*h*4]` every frame put ~5 MB/frame on the large-object heap and forced a new GPU texture
+upload each time instead of updating the existing one; both are now per-resize, not per-frame. The surface is
+explicitly `Bgra8888`/`Premul`, byte-identical to WPF's `Bgra32`, so `ReadPixels` is a memcpy with no conversion —
+and it fails closed (skip the frame) rather than blitting wrong bytes if Skia ever hands back another format.
+
+The remaining copy (surface → snapshot → pinned array → back buffer) is the known next step: `D3DImage` with a
+shared Skia surface would remove it. It is not taken here because it needs a real GPU to validate against, and
+three memcpys are not what limits this renderer today.
+
+### Two region schemes: bands and split
+
+The overlay cannot know where the player's target ring, cast bar or spell gems sit in the game window, so every scheme is
+a promise about what stays where. There are two of them, chosen on the configure row (`FctOverlayMode`), and both live on one
+geometry path: `FctStage` resolves (choice, canvas size) into the questions the layout actually asks — whose region is this,
+which way does it travel, and what do the style amplitudes measure against. Bands answers "the whole canvas, out up and in
+down"; split answers "one of four columns, each owned by whichever category booked it, each travelling the way that category
+was told".
+
+**Bands** keeps the original promise: a strip across the middle stays empty, mine rise above it, hits on me sink below it,
+and both travel *away* from the gap (`GapTopFrac`/`GapBottomFrac`). The history that got it there: the first scheme spent
+clearance horizontally — incoming lanes on the left half, outgoing on the right, a reserved centre column and a per-frame
+clamp keeping even a blowout crit off it. It worked for numbers and failed for everything else (left/right is a convention
+that has to be learned, with no analogue in EQ's own UI), so direction went vertical, which is how nearly every game with
+floating text does it. Three things came out of that for free:
+
+- The empty middle is empty **by construction** rather than by clamping traffic out of it. Diverging travel cannot
+  cross the gap it started outside.
+- Direction has two independent carriers (band and direction of motion) instead of one, so it survives a glance,
+  peripheral vision and a colorblind player.
+- The x axis stopped meaning *who* and went back to meaning *what*: damage sits toward the middle of its band, healing out
+  wide, crits and labels centered. Lane slots are still needed — overloading one axis with two meanings was the sin, not the
+  slots.
+
+**Split** is the columns: four of them (`FctRailLane`), named left 1, left 2, right 1, right 2 from where the player sits, with
+healing and the two damage kinds each booking one by setting. Why four and not two sides is a section of its own below ("Split
+counts its lanes"); what belongs here is that split is a *region* scheme and not an animation. `FctStage` answers "which column
+owns this lane", and everything downstream — spawn, travel, collision, the room a source line gets — measures against that
+column's rect rather than the canvas's, which is the same rule bands applies to its bands and the reason both schemes share one
+placement path.
+
+Because direction is the *who* carrier in bands, the lane and per-category direction controls belong to split: position says what
+a number is there, and each category's dial is free. The settings window shows those controls in split and hides them in bands — a
+setting with no effect is a control that should not be on screen. Nothing on the overlay itself explains which scheme is running:
+the arrows that once spelled it out in the panel ("heals ← to me →") were deleted, because the columns they described move live two
+inches away (see "Two dials and a short loop: what configuring is for").
+
+A third scheme lived here for a while: **halves**, the genre's two side-by-side areas — Mik's Scrolling Battle Text ships incoming
+left and outgoing right, both scrolling down with a parabola bow (fork `Placidina/MikScrollingBattleText`, `MSBTProfiles.lua`:
+classic master profile L175–196, retail L1640–1668, both `animationStyle = "Parabola"`, `direction = "Down"`). It bought one thing
+bands could not: position carries *who*, which frees direction to be a per-side setting. Split buys the same thing more precisely —
+a column says *what* as well as *who*, and three categories can be moved instead of two sides — so halves finished with no name in
+any menu, no ini word anyone types, and an engine mode whose only job was keeping `FctStage`, `FctPlacement` and `FctIngest`
+general enough for a shape nobody could select. It went, along with the burst-scoring placement search it existed to serve and the
+per-row congestion ladder that came with it: 605 lines removed. The geometry stays general (a stage is still "some regions, some
+directions") because that is what makes bands and split one code path rather than two.
+
+A settings.ini from that era carries `FctOverlayLayout` written as an enum name (`"halves"` / `"bytype"` / `"bands"`) by a build
+that never released. The key is not read any more — nothing shipped, so nothing migrates — and the mode row writes
+`FctOverlayMode`: `split`, or anything else, including absent, which is fountain. That is one boolean rather than a parse table
+because there are two modes and one of them is the opinion a first run should land on; a hand-typed word cannot reach the geometry
+as garbage when it can only ever resolve to those two. The lane and direction keys have one fallback each and it is the shipped one
+(`FctOverlaySettings`).
+
+A fountain's choreography — travel, then accelerate under gravity while shrinking — points *down* on its way out, and an
+incoming band is the last thing before the bottom of the screen. A literal fall there parks the number against its own
+band edge for half its life, which reads as stuck rather than as physics, so `FctIngest.AssignLifetime` **mirrors** it:
+`FallDist` is signed screen-relative (positive falls toward the bottom, negative back up toward the gap) and an incoming
+hit gets half its sink distance back on the way out. Both sides then have the same overshoot-and-settle
+shape in opposite signs, which is what "one animation, two directions" was supposed to mean, and the return cannot reach
+the protected strip because it is a fraction of travel already spent below it.
+
+The layout keeps its promises at any window size: a band that a short window would invert falls back to "inside the edges"
+instead of throwing — an inverted clamp band used to crash every frame on a small overlay. `FctLayoutTest` pins it at
+100–240 px, across the whole motion and at crit scale.
+
+### The source label ships hidden; below, left and right are the seats it takes when asked
+
+`(slash)` — the little name under a number saying what made it — had exactly one seat: below, which is where this overlay
+drew names for years. A settings row (`label`) offers **left / below / right / none**, and **none ships**: the amount is
+the currency of this overlay and the name who caused it is opt-in. Nag-style readers take number
+and name as one token and want them on one line, which is what left and right are for. Two rules keep it from becoming a layout wobble:
+
+**The number never moves for its label.** `hit.X` is the amount's own center in every placement; inline labels hang off
+the measured edge of the value (baseline-shared, word-space gap), so a column of amounts keeps one visual spine whether
+the words live below, left, or right. That is why composition lives entirely in the draw pass: placement is read per
+frame, changing it repaints, and no number in flight is thrown away by a typography choice.
+
+**The measurement that makes it possible rides with the other one.** The label's width is measured when glyphs are
+rebuilt (which already measures the value for the travel clamp), not per frame — folds change the value's face, so both
+widths get recomputed together and stay honest. `FctOverlayLabelSide` persists it ("left"/"below"/"right"/"none", absent =
+none); it is typography rather than layout, so the row appears in both modes. The absent case is the one that changes hands:
+a `settings.ini` written before the row existed — or one whose owner never touched it — now opens silent, so anyone who liked
+the names under their numbers asks for them once.
+
+Both directions name every seat (`FctOverlaySettings.ShippedLabelSide` / `WordForLabelSide`) rather than letting a fall-through carry one
+of them. While "below" *was* that fall-through, absent and chosen were the same line of code, and moving the shipped answer would have
+overruled everybody who had picked it without their word ever being asked; `FctShippedLabelTest` pins absent → none and saved → chosen so
+the swap can only happen on purpose.
+
+### Configure mode moved out of the overlay into a settings window of its own
+
+**The panel speaks the app's language, literally.** Like every other window in the application it stamps itself with
+the active skin at construction (`ThemeConfig.SetCurrentTheme(this)` before `InitializeComponent`) — without that stamp
+its ComboBoxes and numeric spinner render as bare WPF instead of wearing the theme — and it re-stamps on
+`ThemeConfig.EventsThemeChanged`, unsubscribing when it closes since that static event outlives every listener. Brushes
+and `EQDescriptionSize` itself need no such care: they are application resources, and DynamicResource swaps them live.
+Its fonts come from the theme
+(`TextElement.FontSize = {DynamicResource EQDescriptionSize}` on the panel root — one inherited attribute, so the whole
+window shrinks and grows with the application's own font scale like every other surface); its category picker is the
+app's checkbox-in-a-dropdown combo (`ComboBoxItemTemplateSelector`, closing the dropdown commits, and the closed face
+counts: "3 categories Selected"); its threshold is the trigger grid's numeric `UpDown` (0…9,999,999, typed or spun, no
+ladder); and it has no close mark and no Esc — **Save and Cancel are labeled buttons, and clicking one of them is the
+only way in or out**, keyboard included. Leaving a configuration session is a decision with two visible names; a
+keystroke should not silently discard what a click was willing to name. Procs joined the category list as the fourth
+kind while that combo was being born.
+
+**The panel is ordered by how permanent things are, not by the order features were born.** Above the first hairline sit
+the always-applies — sliders first, then dropdowns, then number boxes (speed, text size, crit size, label, show, hide
+below); below the second hairline sit the layout decisions the mode actually obeys (mode, shape, and
+the three categories alphabetical: damage to me, heals, my damage). The threshold crossed into the permanent block on
+purpose: a threshold is a statement about numbers, not layout, and fountain filters with it too — hiding it there had
+been a UI politeness the engine never shared. The footer under the last hairline lost its legend arrows ("heals ← to me
+→") in favor of the live frame counter beside the sample-data checkbox: explaining columns with arrows in a panel whose
+overlay shows the columns moving live two inches away was explaining the weather through a diagram.
+
+Every control living on a strip inside the overlay worked until there were enough of them to care about the same pixels
+as the numbers they were previewing — in a small window the row wrapped straight into the demo it existed to show. The
+settings are now a second, owned window (`FctSettingsWindow`): fixed width, height hugged to content, a vertical property
+grid with each name beside its control, and the application's own theme rather than the overlay's translucent panel
+chrome. The overlay during configure is nothing but numbers; both windows stay over the game together because it is owned
+by the overlay and Topmost like it.
+
+The split keeps one source of truth by construction. A plain state object (`FctConfigState`) crosses the boundary in both
+directions: `LoadFrom` hands the panel what to display, every control change raises a fresh snapshot for the live preview,
+Save hands the final copy back as the only road to settings.ini, and Cancel asks the overlay to put everything back. The panel owns no canvas and no keys, which is what stops a second topmost
+window from becoming a second authority: `StagedState()` in the overlay is the single list of staged values, so
+"leaving without saving restores exactly this" cannot drift.
+
+Two small behaviors worth naming. The panel parks itself to the left of the overlay (right if the screen objects) and
+follows the overlay while it is dragged — unless somebody moved the panel on purpose, in which case its place is kept
+until configure reopens; and hiding the overlay takes the panel out of sight with it. The sample-data checkbox came along
+too, still session-only and never written: it rides the state for exactly as long as configure mode lasts.
+
+POSITION is where numbers enter. Four boxes — height, left, top, width — edit the overlay's rectangle directly in
+virtual-screen coordinates, so a window can be placed exactly without pixel-hunting with the mouse; typing moves the
+window at once, and dragging or resizing it rewrites the boxes to match. Numbers and mouse are two hands on one
+rectangle: there is no separate applied geometry and no new keys — Save persists the live bounds the same way closing
+always did, and Cancel restores the rectangle snapshotted when setup opened, because abandoning a geometry edit should
+behave like abandoning a settings edit.
+
+### The configure row says fountain and split now: the mode layer over the schemes
+
+The engine commit above made two words honest, and this one puts them on the row. The layout combo (halves/by type/bands)
+and the motion combo (hold/fountain/pulse/spray/parabola) are gone — retired rather than hidden, because a player should
+not meet the geometry vocabulary to choose between looks. What replaces them:
+
+**mode: fountain | split.** *Fountain* is the engine's bands geometry wearing spray motion — numbers pop near the middle
+and spew out and fall, which is the look every classic FCT draws with; its controls are a shape pick of **spray | freeze**
+— spray being what makes it a fountain, freeze the same bands drifting their numbers out and stopping instead — plus three
+direction dials, the show switches, size and speed. Healing's dial speaks in fountain too: **heals rise while damage
+sprays down** is the classic FCT look, and until this dial was honoured (in `FctStage.UpFor(hit)` and threaded through
+the bands factory) a fountain silently chained healing to the damage-in direction — the row that controls it was hidden
+whole, because hiding a lane pick had swept up the direction with it. A band gives heals no column, only travel, and
+travel is all the dial asks for. *Split* is the side columns (internally by type) with each category
+assigned its own **lane and direction** — damage in, damage out, heals, six picks over four columns, any of them sharing
+a lane — plus **shape: arc | line**, one rail machinery under both, with or without the bend. Split offers no
+rest state on purpose: a row parked part-way down a column is not a calmer queue, it is a broken chain, which is the
+one thing the column exists to prevent — so freeze belongs to fountain and nowhere else. Controls a mode does not
+obey collapse rather than sit disabled — in fountain that means the **lane pickers only**: every direction dial stays,
+because every mode has travel to answer for, and the threshold lives above the mode row entirely (it filters numbers,
+not layouts; hiding it there was retired with the minimal-UI era). The legend re-sentences itself from the staged
+choice either way. The shape row serves both modes with **two combos in one
+cell** rather than one list of illegal promises: WPF items cannot live in two lists, and a scheme should never show a
+motion it would only degrade, so each mode owns its list and the mode swap shows one.
+
+**settings.ini speaks the player's words.** `FctOverlayMode` ("fountain"/"split", absent = fountain — the mode that needs no explanation opens the first run) and
+`FctOverlayShape` ("arc"/"line"/"spray"/"freeze"; the retired "straight" spelling still reads, because it names the same
+rail — the older "parabola"/"hold" spellings do not read at all: they were never in a release, so an ini still carrying one
+resolves to its mode's own shape and nothing complains) name the mode;
+per-category keys carry the rest (`FctOverlayHealDirection`,
+`FctOverlayTakenDamageLane`, `FctOverlayDealtDamageLane` beside the existing direction keys; the older `…Side` spellings
+still parse, to the side's outer lane). The combos-era
+`FctOverlayLayout` key stops being read — nothing of this shipped, so nothing migrates — and an omitted direction still
+reaches the constructor as *null* so bands keeps its outward invariant without anybody having chosen it. Because the mode
+layer cannot express an illegal combination (fountain cannot store a rail), the load-time legality repair the combos era
+needed is gone too: there is nothing left to fix up. `FctOverlaySettings.ClampShape` is where that promise lives, so a
+stale key, a hand-edited ini or a half-built state resolves to the mode's own motion — fountain cannot even accidentally
+run a rail.
+
+**One word per shape, panel to engine.** The dropdown, settings.ini and the enum now agree: **arc**, **line**, **spray**,
+**freeze**. Carrying a player word and an engine word for the same shape meant a hand-edited ini said one thing while the
+combo showed another, and only one of them was checked on load. One exception survives on purpose: the panel saves and shows
+`line` while the engine says `Straight` (MSBT's name, and what the geometry tests assert). The style once labelled **settle**
+was renamed rather than relabelled — "hold", its old engine word, names a beat in an animation timeline and reads as a frozen
+UI; **freeze** states the thing a player has to predict: it travels, stops, and fades in place.
+
+Engine names stay where geometry carries tests: `FctLayoutMode.Bands`/`ByType` and `FctMotionStyle.Spray`/`Arc`/
+`Straight`/`Freeze`, and that is the whole list — a style that was tried and removed (pulse, with the cell grid built to place it) is described
+where its lesson is written down, below. "fountain" and "split" name UI states; "bands" and "by type" name the geometry under them.
+
+### Two simple modes need three engine facts: category columns, steerable bands, and a bow-less rail
+
+The configure experience is converging on two modes — **fountain** (numbers pop near the centre and spew out and fall;
+two direction dials, the show switches, size, speed; nothing else) and **split** (the side columns, with each category —
+healing, damage on me, my damage — assigned its own side *and* its own direction; shape chosen between **arc** and
+**straight** — since grown into arc | line). The modes are a settings slice; three engine facts had to
+exist first, and each says goodbye to an old shortcut:
+
+**Directions became per-category.** `FctLayoutChoice` gained `HealUp`, `IncomingDamageSide`, and `OutgoingDamageSide`:
+the side and the way a number travels now follow *what it is*, so healing can rise on the right while damage on the same
+column sinks. The cell-grid pool followed the resolved column rather than the bit that chose it — with three categories
+picking two columns, only the column itself identifies the territory a grid belongs to.
+
+**Bands reads its directions now.** Its outward scroll was hard-coded in `UpFor` — the strip invariant as an if-statement
+nobody could dial — which the fountain mode's two dials made wrong. The choice constructor distinguishes *omitted* from
+*stated* (`bool?`): omitted directions on bands still ARE in-sinks/out-rises, so every pre-existing behaviour and test is
+untouched, while a stated direction wins. "Direction is the who-carrier in bands" turned out to be a convention this
+project inherited from itself, not a law — the protected strip stays protected because travel and fall are measured from
+the band's own edges whatever sign they run at.
+
+**`Straight` is a rail style, not new choreography.** MSBT ships Straight next to Parabola, and it is exactly what it
+looks like: the same constant-speed scroll with the bow zeroed — shared entrance, one rate per lane, the column's braid
+braids included, because all of that keyed off travel and placement, never off the arc. `FctMotionStyles.IsRail` is now
+the only correct question ("does this ride a rail?"); naming one style in a branch would let the shapes drift apart
+silently. Braiding itself splits by shape though, because sideways means something different on each: an arc crowds
+into emergency columns beside its lane (bows sweep across them, so they read as part of the dance), while **a line
+steps INTO its travel** — a row denied the mouth enters one text line further along the same column. Sideways offsets on
+straight parked whole categories beside the lane permanently, which is exactly how misses and parries ended up in their
+own little column every fight (frequent enough to always be crowded) while resists sat centre (rare enough never to be).
+With a shared scroll rate the spawn-time gap locks for the whole flight, so crowded line rows read as one queue that
+entered slightly staggered. Sideways columns stay underneath as the valve for past-throughput storms — a clean second
+ column during a burst beats two numbers printed on each other, and no number is ever dropped — but they are no longer
+ where an ordinary fight parks its words. Bands degrades both rail styles to freeze exactly as it degraded the arc.
+
+### Category switches: what story an overlay tells
+
+A request that layout modes cannot answer — *"outgoing damage left, healing right, and just turn incoming damage off"* —
+is a content question, not a geometry one, and it splits the overlay's output into switchable categories: **my
+damage**, **damage to me**, **healing** — plus **procs**, whose own switch arrived later because a proc line can read as
+double-counting the swing that triggered it (`ShowProcs` is an extra opt-out on top of category: hiding my damage hides its
+procs too, and this one only ever removes more). The gate lives in `FctIngest.Accept` next to the threshold and reads
+the two bits spawn already computes (`heal`, `incoming`) — three comparisons and a proc test, zero new routing:
+
+```csharp
+if (!(heal ? ShowHeals : incoming ? ShowTaken : ShowDealt)) { FilteredCount++; return null; }
+```
+
+Three separations keep the two filters honest, and each has a test. **Identity before noise:** a category that is off is
+not even measured against the threshold, so a filtered hit never spends the hidden count's budget — `filtered` and
+`hidden` are different numbers for different choices, surfaced beside `dropped`. **Above the fold:** like the threshold,
+the gate sits before folding, so an invisible tick can never inflate a visible `×N`; a category that was off simply has
+no history when it returns. **Words follow their side:** the label exemptions that protect words from the *threshold* do
+not extend here — "Miss" belongs to whoever missed, and defense words (`Defensive` routes as incoming in
+`FctLayout.IsIncoming`) belong to the story of the spell that came in, so switching off `damage on me` also quiets the
+resists and blocks won against you. Off means **off**, down to zero visible categories if somebody wants that; nothing
+is lost silently while it is.
+
+**Each word stands alone.** The words with no number — miss, parry, dodge, block, riposte, resist, absorb,
+invulnerable: `FctManager`'s `IsDefensiveLabel` set plus Resist, which is everything the parser can write — collect a
+different complaint from the category one. It is never "fewer words"; it is *that* word: misses during a whiff storm,
+resists against the one spell that keeps failing its check. So the **show** combo grew to twelve checkboxes — the four
+categories and every word as its own — rather than gaining a second dropdown: words answer the same question the
+categories do ("what may draw"), and two dropdowns asking half of one question each is panel furniture with an opinion.
+The twelve sit **alphabetically**: the first arrangement was "fight order" (categories, quiet defensive words, the loud
+pair), but a dropdown is a lookup list, and ordering it by narrative turned finding a word into a memory test. The
+items are named fields so re-sorting never means rewriting twelve positional indices in two blocks.
+Same opt-out semantics (absent is shown; only an explicit 0 mutes, because a junk value must never eat somebody's
+"resist") and the same `filtered` accounting — a muted word visits `hidden` never, since the threshold's count is
+about numbers and these are not numbers. Three rules keep the layer small: words stay exempt from the threshold; the
+switches stack *under* the categories (defense words belong to "damage on me" still, and a word switch only ever
+removes more); and unknown text always draws — `WordShown` answers true for anything outside the eight, because a
+word these switches have never heard of is nobody's implicit opt-out. A word *is* its Labels constant, so the name-to-
+switch map lives with the switches (`FctIngest.WordShown`/`SetWordShown`) and the canvas forwards one method instead
+of wearing eight properties. The demo cycle shows all eight words once — a switch nobody can preview is a switch
+nobody finds — and that copy path also caught a stale promise: `FctDemo.Advance` had been copying threshold and three
+categories for pages of notes about "copies the switches", missing procs since the day they shipped. The word tests
+pin the copy now, procs included.
+
+The configure row was already full, so the checkboxes live behind one dropdown that names what is ON — "categories" on
+the closed face, counting what stays ("everything" in the default state; the common case must not look like a setting),
+all staged like every other control: Save writes, Cancel puts back.
+
+**The demo gate was never connected.** `FctDemo` runs a private `FctIngest` — that design is load-bearing, the loop must
+never touch real counters — but the same design meant the dial's threshold only ever reached the *real* feed: the demo
+spawned its script numbers through an ingest that had never been told about it, and the commit that shipped the ladder
+claimed the preview showed it. It did not; nothing pinned it either. `FctDemo.Advance` now takes the real ingest as a
+final `gates` parameter and copies threshold and switches every frame — the same per-frame-copy discipline that style
+and layout arrived at after "selecting pulse played hold" — and `TheConfigureDemoObeysTheSwitches` is the test that
+keeps that claim provable.
+
+### The show list: nine rows of numbers, and a side you can switch off
+
+Three categories turned out to be three switches too few and one question too many. The requests that arrived were not "less damage
+to me" — they were narrower than that and specific: **no crits** during a pull where every swing is a crit, **my pet** out of the picture
+during a parse, **heals but not the big green ones**, **spell noise off, keep my melee**. And the fourth request, "hide one side entirely",
+was being answered twice over: by a category switch *and* by sending that category's lane somewhere silly. So the show list is now **nine
+rows** — melee hits, melee crits, spell hits, spell crits, procs, pet melee, pet spells, healing, healing crits — beside the eight words it
+already carried, seventeen checkboxes in the same single alphabetical dropdown, and the closed face counts them as **"types" selected** —
+the noun every other multi-pick dropdown in the app already uses ("event types", "spell types", "types"), so FCT is not the one
+panel naming the same idea differently.
+
+**One record, one row.** The rule that keeps seventeen switches from becoming seventeen ways to be confused: every number resolves to
+exactly one row, in one place (`FctManager.DamageRow`), while the parse still knows who fired it. Procs outrank everything — a proc is the
+event a player watches for and does not care whether it came off a swing or a spell, and muting "melee crits" must not be a way of seeing a
+proc that crit. Then the pet: its numbers are its own, which is the entire content of "get my pet out of my parse", and its crit stays inside
+its row rather than jumping to mine because crits pool on screen. Only then kind and crit: hits/crits, melee/spell. An ambiguous record would
+answer to two switches at once (mute one, still see it under the other), and an unassigned one would be a number nothing can hide — both read
+to a player as an overlay ignoring its own settings. Three tests hold the line: `FctShowListTest.EveryRowHasExactlyOneSwitch` (every `FctRow` but
+`Word` appears exactly once in the table, so a row added to the enum without a line in it cannot quietly become unhideable — that one lives in
+`EQLogParser.Wpf.Test`, which needs Windows to run), `FctFilterTest.EachRowAnswersForItselfAlone` (muting one row must leave its neighbour visible,
+which is what an implementation resolving several rows onto one switch fails) and `FctDemoTest.Script_CoversEverySwitchInTheShowList` (every row and
+word has a cue, so every switch can be seen working without a fight).
+
+**Which words those rows use, and why not MSBT's.** "Spell" means every non-melee kind the parser produces — direct damage, bane, damage
+shield, reverse DS, other damage — because that is EverQuest's own vocabulary and MSBT's "skill" is a World of Warcraft word that means
+something else here. A damage-over-time tick lands in the spell rows with everything else that did its damage slowly, crit ticks included:
+the eye cannot pick a tick out of a fold (`FctIngest` collapses identical hits into `×N`), so a switch for it alone would be a switch for
+something nobody can see. "Hits" means everything that did not crit, which is why each pair sits beside its own crit row in the table — read
+down and the sentence explains itself without a tooltip having to say "hits here excludes crits".
+
+**Words are not rows.** They carry `FctRow.Word`, meaning not row-gated, and keep the switch they have always had: their own text, because
+the complaint about words has never been "fewer words", it is *that* word. What changed is that they were made honest about being attacks:
+a word belongs to whoever did it (`FctManager` routes `Defensive` against incoming and `Missed` against outgoing), so a hidden side takes its
+words with it — hiding damage taken quiets the blocks and ripostes you caused, and hiding your damage quiets your own misses and resists. The
+direction gate still runs before the word gate, and the order is the whole meaning: AND of everything applicable, never one overriding another.
+
+**The side switches are gone; a lane can be `none`.** "damage in", "damage out" and the old parent "healing" checkbox left the dropdown,
+because split mode already carries three lane combos and a fourth answer to the same question was the duplication. A lane set to **none** hides
+that category entirely (`FctConfigState.OutgoingShown`/`IncomingShown`/`HealingShown`), which serves the sentence the categories were invented
+for — damage left, healing right, incoming gone — with one control per side instead of two that could contradict each other. Fountain has no
+columns to hand out, so it reads `none` as shown: nothing was placed anywhere to switch off, and the setting is written down untouched so going
+back to split restores exactly what was hidden. Geometry never sees the missing lane: `FctConfigState.Placed` parks a hidden category in its
+shipped column, since nothing spawns there to decide what it looks like — `FctIngest` stops it upstream, before folding, so a hidden row cannot
+inflate a visible `×N`, and it visits `filtered` rather than vanishing.
+
+**Healing is inbound only now.** The rows are "healing" and "healing crits", which is an honest pair only if both mean the same story: what
+lands on you. A heal you cast on someone else is dropped at the feed (`FctManager.HandleHeal`), because the overlay pictures your fight and you
+know what you cast — and a pet-targeted heal goes with it, since the pet has rows for its damage and none for what it gets healed by. The rule is
+a plain name comparison and stays that way: `HealingLineParser` already runs every name through `ParserUtil.ReplacePlayer`, which is what turns
+"You have been healed over time for 1063 hit points by Roar of the Lion" into a record carrying my character name, so a second pronoun list down
+in the feed would only be a second place to be wrong about who "you" is. That also makes the HoT case the interesting one — ticks arrive on me
+through the same rule as direct heals, with no branch of their own to get wrong.
+
+**No migration, deliberately.** `FctOverlayShowDealt/Taken/Heals` are not read and not translated; the new rows own new keys and default to
+shown. This is the first release of the row model, no shipped settings file has rows in it, and a translation layer would have had to invent a
+meaning for an old "healing off" that could mean either of two new rows — which is a coin flip wearing a compatibility hat. All seventeen are
+opt-outs (`FctShowList`, absent or junk means ON, so a corrupt value fails toward information rather than toward silence), and the table is the
+single source for label, ini key, row and word: the dropdown builds itself from it, the canvas applies gates through it, `LoadConfig`/`SaveConfig`
+walk it, which is what keeps a row from ever being added twice or half-added with a switch that saves under one name and reads under another.
+
+The **configure demo owes every switch a cue** (`Script_CoversEverySwitchInTheShowList`). A row with no sample is a switch that appears broken,
+and it gets tested in exactly the direction that hides nothing — the player mutes "pet melee" and watches for something to disappear — so the
+loop gained a pet swinging ("Claw") and casting ("Sonic Shock") beside mine, thirty-two events which is what the event ceiling is actually spent
+on. That rule is also the reason spell cues name their row explicitly: a cue whose row disagreed with what it looks like would make the switch
+seem broken in the one direction the player is checking.
+
+### By type: columns owned by category, directions sharing a rail
+
+The *heals left, damage right, mine up, theirs down* request is nearly MSBT's default geometry, and MSBT cannot actually
+serve it: a scroll area scrolls **one** way (the direction argument to `AnimationManager.Add`), so his users build this
+layout out of Add Scroll Area plus re-mapping heal events into the extra area. The layout asks two independent questions,
+and conflating them is what made it look impossible: **ownership** of a column and **travel** inside it (still each direction's own setting). `FctLayoutMode.ByType` therefore flips exactly one bit:
+
+```
+owner = mode is ByType ? hit.Heal : hit.Incoming     // FctStage.RegionFor(hit)
+```
+
+Because every region, territory and travel rule already reads through that one function, the mode came free: resize mapping,
+shape legality, and the lane's one-beat tempo all ask the stage, never the mode. `Heal` is captured at spawn the way `Incoming`
+was — same reason one layer up: a heal crit lands on `FctLane.Crit`, where the lane no longer says what it was. Ownership that
+ignores direction does introduce one genuine novelty: two categories in one column whose dials disagree. A shared lane *and* a
+shared direction is one queue by design (`FctConveyor.KeyOf` keys a lane by column plus travel sign), and two clocks sharing one
+region is what the settings refuse on load (`FctConfigState.ResolveLaneConflicts`) rather than draw head-on. The panel offers one
+lane picker and one direction dial per category, the shape row offers the bend or the line, and `FctByTypeTest` pins the ownership
+both ways, the traffic in a shared column (no losses, no crossings), and the rail running here as it runs anywhere.
+
+### Split counts its lanes: left 1, left 2, right 1, right 2
+
+Sides turned out to be half-lies. What a player sees on a split are COLUMNS, and what they ask for is "incoming in that
+column, heals in that one" — but with only halves to configure, placement kept inventing columns on its own: two categories
+sharing a side got woven into neighbouring sub-columns by the burst scorer (measured x = 200, 271, 343 inside one half),
+so the settings said *side* and the screen showed something else, and nobody could predict which column a number would
+use or why two categories refused to share one. `FctRailLane` makes the visible thing the configurable thing: four named
+columns; the lanes a category actually books **tile their half** — two claimants take it in quarters in screen order, one
+claimant takes the whole half, because a lane nobody books is air the number may use rather than a wall. Every category names the
+lane it travels down. Categories that name the **same** lane genuinely share it — identical region, identical queue, chained like any two hits
+of one category; categories that name different lanes can never touch each other's pixels, because a lane's territory is the span the
+tiling gives it and those spans are disjoint by construction. Directions stay per category: opposite ways
+in a shared lane means trains passing, which was always placement's puzzle to solve.
+
+Two things fall out for free. The old side spellings parse to a side's OUTER lane — and when that lane owns its whole half, as in the
+shipped default, its spine sits exactly where the half used to be centred, so stored configs land visually unchanged; and the
+panel's words finally match everyone's: **damage in** and **damage out**, not "damage to me" and "my damage", in the
+rows (before heals — the streams come first, the reacting category last), in the categories combo, everywhere a human
+reads them. The two-word versions won over "incoming damage"/"outgoing damage" for the same reason the rest of the row
+is lowercase: a settings label is read at a glance across a game window, and "damage in" says it in half the width. The shipped split spread puts healing in
+left 1 rising, damage in in left 2 sinking, damage out in right 1 rising — each category its own column on first sight — and leaves right 2 free, so the
+outgoing-damage column owns its whole half of the screen while the two left-hand categories share theirs in quarters. That is where split's label budget used to die (a name beside numbers had a quarter-lane minus the digits),
+and it shows in setup mode: while configure mode holds, every booked lane is outlined with its own spelling — left 1, right 2 and the rest
+(`FctSkiaCanvas.DrawLaneGuide`) — under whatever the canvas draws there, sample-data numbers or not (the guide belongs to setup itself;
+sample data only puts numbers on it). An unbooked lane gets no outline because it has no rect left; that is the feature
+wearing a thin white line.
+
+The guide also taught the branch's hardest debugging lesson. Its outlines showed a second lane wall through the middle of
+any half that a single category owned — a ghost line at exactly three quarters of the window width, reproducible only on the
+player's machine, invisible to every unit test because the arithmetic in `FctStage` was innocent: logs proved the stage handed
+out x=627 w=627 while the screen kept a wall at 940. Ten probe builds later (arithmetic stamp, pixel scan of the Skia surface,
+per-phase column snapshots, paint-state dump, and one whole frame smuggled out as a PNG) the pixels and the numbers were still
+contradictory until someone reread the draw call itself: `canvas.DrawRect(x, y, x + w, h, paint)` — and SkiaSharp's four-float
+overload means **(x, y, width, height)**. The guide had been passing right/bottom where the API read width/height; left2's box
+really was drawn from 313.5 across 627 px, its outline landing at ≈940 every frame. Every measurement was honest; only the
+delivery was illiterate. The calls now build explicit `SKRect`s, which are unambiguous by construction. The moral, priced at
+≈10 builds: when logs and pixels disagree, one of them is being read wrong — re-read the API signature before you re-read
+the algorithm, and never log your intent when you could log the call.
+
+The one promise lanes had to keep is that a lane moves as ONE thing. The first attempt shared a duration per side and
+still showed per-category speeds — bigger text reserves more road, so equal times meant unequal px/s (see *The rail's tempo*
+below); the rail runs to one scroll RATE now, measured identical for damage, procs, crits and
+words in both directions. Fountain stays the deliberate exception: there procs are small and quick (below), because a
+fountain is read as a whole — nothing in it is a scale you measure gaps against.
+
+### Four motion styles, and the one thing none of them may change
+
+The fountain began as a checkbox, which was honest while there were two choices and became a lie as soon as players
+wanted text that stays put or fans out. `FctMotionStyle` is that axis now: **freeze** (travel away from the strip, stop,
+be read, fade — the default in bands, and the overlay's very first behaviour before styles existed at all; split does not
+offer it at all, since parking mid-scroll breaks the chain a column is made of),
+**fountain** (one ballistic flight: thrown out of the spawn at its fastest, apex at mid-life, back down to the line it was
+born on; mirrored upward on the lower band), **spray** (a random cone out of the lane slot, then a
+short fall) and **arc** (a constant-speed scroll bowing out to a vertex at half height and back — MSBT's parabola, and the shape the scrolling-text genre
+ships as its own default, and split's default for the same reason; see below). A fifth style, **pulse**, lived here with a cell grid of its
+own; what it taught is kept further down. Where a hit goes, how it moves and how numbers stack are three
+orthogonal decisions, and cramming two of them into one boolean was how "fountain" came to mean several things at once.
+
+Three rules keep five styles from becoming five behaviours:
+
+- **Motion is presentation, never information.** Band (or half) and direction of travel still say who acted whichever
+  style is running, which is what makes "try each during the next pull" a safe thing to offer. The combo therefore applies
+  to hits spawned *after* the change rather than restyling what is already on screen.
+- **A hit keeps the style it was born with** (`FctHitState.Style`, snapshotted by `FctIngest.Accept`). If the renderer
+  read one live setting, switching fountain → freeze mid-flight would hand every arc in progress a different
+  velocity for its remaining frames. Snapshotting an enum per hit is what makes switching free.
+- **The protected middle stays clear by construction, for every style allowed in bands.** Rail styles do not run there at
+  all (they degrade to freeze, below), so the styles sharing the canvas with the strip are the ones measured against it; spray
+  returns the whole of its own throw (`SprayFallRiseRatio`), mirrored upward on the lower band; freeze
+  never passes its clamp. Outgoing fountain falls the whole climb back (`FountainFallRiseRatio` = 1), which ends the flight
+  on its own spawn point — inside the band by construction, so the strip is safe because of where the fall *finishes*
+  rather than because the clamp caught it (a test still sweeps the curve and asserts the drawn box never enters the gap). The rails live in split, where there is no strip to cross
+  because the regions do not overlap; if settings.ini forces one into bands anyway, `FctIngest` degrades it to freeze rather
+  than run it (a test sweeps each style across its whole curve asserting nothing enters the strip or leaves the window,
+  so a future sixth style has to pass the same bar).
+
+**The arc is split's default because it is what the genre ships.** MSBT's profiles are all of them
+`animationStyle = "Parabola"` (see *Two region schemes* for the citations): numbers scroll at constant speed and bow —
+x is a function of y². FCT keeps its tempo system and borrows the shape as MSBT actually writes it rather than as it
+reads in a still: `ScrollLeft/RightParabola…` computes `x = y²/4a` with **y measured from the area's mid-point**
+(`MSBTAnimationStyles.lua`), so the vertex is *mid-flight* — a number leaves its column straight up or down, bows out
+to the widest point at half height, and is back on the column by the time it fades. That symmetry is the semicircle
+chain in Mik's demos, each value tracing its neighbour's path; the monotonic outward drift this project shipped first
+(`x = X0 + Bow·t²`, vertex at spawn) never came back, and looked like nothing in the genre. The vertical run stays
+`y = Y0 − Rise·t` — linear, not eased, because easing it would leave the equation behind and draw a bend that only looks
+like the genre's curve — and with y linear the mid-point formula comes out as `x = X0 + Bow·4t(1−t)`. `Bow` is signed
+**away from the middle of the overlay** — the one direction a bow may go without reaching a neighbour's lane — and measures a share of that column's
+territory (`ArcBowFrac`, 34%): MSBT's own curve swings a full area width, text running off its area while still
+fading, and 34% is as far an arc as this overlay can keep inside the half — far enough to read as a sweeping curve,
+near enough that the widest crit draw still clears both walls at the vertex (`FctArcTest` pins containment for
+life, both sides, both directions). With right-aligned values (§ *The odometer*) the vertex needs the **whole** drawn
+width on the inward side, not half, and `AssignTravel` trims the formula to whatever the territory actually offers
+before the flight is scored — a clipped vertex would score one shape and draw another.
+
+Two consequences follow from "the shape only". The speed dial works unchanged: it stretches `MotionMs` and the lifetime
+and nothing about where the number ends, so a slower arc is the same curve drawn more slowly, which is what a tempo
+dial should do for a constant-speed motion (a test checks the endpoints agree to the bit at both dial extremes). And a
+resize maps `Bow` by the x factor exactly like `Sway`, so a number mid-scroll still ends in its new half. Legality lives in
+one place — `FctStage.DefaultMotion`: split → arc, bands → freeze — and the configure row enforces it twice over: the
+arc is never even offered in bands (each mode owns its shape list), and choosing bands while previewing an arc swaps the
+preview to that scheme's default instead of showing a motion ingest is about to degrade anyway. A first-time split user gets
+that default even though nothing was saved, because an absent key and a junk one land on the same arm of `LoadShape` — and here that is not a
+loss: both mean nobody chose, and both are answered by the scheme's own shape.
+
+Spray needed one constant that measurement forced: `SprayReachFactor`, roughly twice the depth of a band, with height
+capped at what the band offers. Given only the band's own travel budget (`usable * sin(theta)`), spray's horizontal
+coverage came out **identical to freeze's** — freeze already adds 12% of width in sideways sway plus a lane-slot jitter, so a shallow
+cone sat entirely inside noise that was already there. A reach longer than the band lets the wide angles of the cone
+actually move sideways while the steep ones simply top out against the clamp.
+
+Widening the cone then exposed the real reason spray and fountain looked alike: **both axes ran on one ease curve**. When x
+and y advance by the same fraction of their totals, every trajectory is a straight line from origin to apex — the fan
+existed only in where numbers ended up, never in how they got there, so mid-flight a wide spray was a slanted fountain. That
+diagnosis was right and the prescription it produced has since been replaced: spray was put on an ease-out sideways while its
+vertical stayed eased, which bent the path but described no motion anyone could name. Once `TravelledY` became a projectile the
+same reasoning that made the fountain one settled the sideways axis too — **a number in flight keeps its horizontal speed**,
+so `FctMotion.LateralProgress` is linear for anything carrying a fall and eased for everything else. The kink the old ease-out
+was defending against was a lateral that *stops* at the apex; constant sideways velocity never stops, so there was nothing left
+to hide, and what the ease-out had actually been doing was spending all the sideways distance before the descent began — at an
+800 px canvas the fan's outer numbers were already still in x and fell straight down for the last 40% of their lives, with the
+widest point of the arc in its middle instead of at its end. Freeze keeps one eased curve on both axes: it claims no gravity,
+so a straight climb is what it should draw. Tests pin both halves — freeze's drawn point never leaves the line between spawn
+and apex, spray's must leave it by more than 20 px, and an airborne number must cover equal sideways distance in equal slices
+of life while freeze's first tenth stays far short of its middle tenth.
+
+Two smaller changes went the same way. The cone opened from ±38° to ±49°, with `SprayMaxLateralFrac` moving from 0.30 to
+0.34 of width — that cap has to travel with the angle or every wide draw stops at the same wall and the fan comes out flat
+topped — and spray's choreography got its own tempo, `SprayMotionWindowMs` (1700 ms against fountain's 2000), because
+shared flight time was the other half of the resemblance: two 2 second arcs read as one effect whatever path they draw, and
+shrapnel is supposed to look quick. Measured at 980×640 with these numbers, spray covers 519 px of x mid-flight where freeze
+covers 246 and fountain 242.
+
+### Fountain is a projectile now, and the fall is lit
+
+Players read the old fountain correctly and described it correctly: the numbers went up, started to fade, "but they don't
+really fall much". Measuring the flight through `FctIngest` at an 800 px canvas said why, and it was not the distance. The
+placement cost hands a number about 260 px of climb there against a `H × 0.28` = 224 px fall, which is a respectable 87%
+return on paper — but the fade was set to span *exactly* the fall, and with the eased fade's own shape that left 13% of the
+descent visible at three-quarters brightness and 25% at half: **29 px out of 224**. Worse, that visible sliver was the
+slowest part of a curve that left its apex from a dead stop — about 225 px/s at the moment it went half-bright. So the number
+spent its bright life climbing and its dim life starting to fall, which is not a fountain; it is a hang followed by a melt.
+Two changes, both of them about physics and light rather than tuning.
+
+**One parabola, no seam.** `FctMotion.TravelledY` now flies the choreographed styles as a single projectile:
+`height = Rise·(2s − s²)` in `s = t/a`, with the apex fraction `a = 1/(1 + √k)` solved from the two endpoints
+(`k` = fall depth over climb). Nothing is chosen per phase any more — `k` is the only input the curve has, so a shape that
+drifted away from ballistics would have to be re-derived rather than nudged. The flight leaves the spawn at its fastest and
+brakes at one constant rate through the apex — which is the *only* still point in it, which is what an apex is — and arrives
+moving downward as fast as it left, so the descent is already underway instead of starting from parked. Position, velocity and
+acceleration are continuous end to end because there is one expression; the eased climb plus ease-in fall had no velocity kink
+but reversed acceleration in a single frame. `a` comes out at exactly 0.5 for a full return, so nothing about where numbers
+peak moved: what changed is that they leave fast and keep going.
+
+**Every depth belongs to the throw, not the canvas.** The outgoing fall went from `H × 0.28` to the whole climb back
+(`FountainFallRiseRatio = 1`), and each style's depth is now measured against the distance *that number* threw itself instead
+of against the window. That is what
+a return leg is, and it buys invariance for free: `FctResize` scales `Rise` and `FallDist` by the same factor, so `k` — and
+with it the apex fraction — survives a vertical drag untouched, which a canvas-relative depth could not claim (stretching the
+window used to move the peak of every number already in the air).
+
+**The fall is lit.** `FallFadeFrac = 0.5`: the fade covers the last half of the descent instead of all of it, which puts
+the same rule on the books that every shipping implementation already runs — GW2-SCT holds alpha at 1 until the last 20% of a
+message's life (`src/ScrollArea.cpp`, `fadeLength = 0.2f`, at a constant `scrollSpeed` of 90 px/s), MSBT drives scroll and
+fade on separate clocks (`MSBTAnimationStyles.lua`: position is pure progress, `scrollTime = scrollHeight × 3/260`, i.e.
+~87 px/s), and even NAG holds opacity at 1.0 through its whole rise and spends only its last 23% reaching zero. Fading across
+a fall was the outlier; it just had three implementations in front of us that no one had compared against.
+
+Net effect, measured through `FctIngest` at two canvas sizes (H=800 / H=500). Fall depth 224 → 259 and 140 → 157 px, which is
+not much — the depth was never the main problem. What the lighting rule buys is the part of that depth a player can see:
+descent visible at ≥75% brightness **29 → 120 px and 18 → 75 px** (13% of the fall becoming 46%), and at ≥50% brightness
+56 → 146 and 35 → 92 px. Speed while still half-lit 225 → 443 px/s, and it leaves the nozzle at ~590 px/s instead of at rest.
+The shrink moved onto the fade's clock too (`ScaleOf`): a number keeps the size its font was given while it can be read and
+collapses as it dims, because a thing getting smaller reads as a thing standing still, which was the other half of the melt.
+
+### Spray obeys the same law, and freeze was measured and left alone
+
+Having fixed the fountain it was worth auditing its two siblings with the same instrument rather than assuming the diagnosis
+travelled. `SprayFallFrac` — 0.4 of the number's own rise — was the residue of a taste decision, and it measured as a
+**119 px descent against the fountain's 259** at an 800 px canvas: the style whose entire identity is flying outward had the
+least visible fall of any of them (55 lit px against fountain's 120). It also carried a false justification — "falling less
+than it rose means no angle in the cone can return a number to the band edge, so the strip stays clear by construction" — which
+is exactly as true of a full return, since a full return ends on the spawn line. `SprayFallRiseRatio = 1.0` replaced it: a
+fragment comes back to the height it left from, the cone lives in the launch angle, and spray's shorter tempo (`SprayMotionWindowMs`,
+1491 ms as measured) now makes its descent genuinely quicker than fountain's — 573 px/s at half brightness against fountain's
+502 — which is what "shrapnel looks quick" was supposed to mean all along. Post-change, spray sees 132 px of its descent at
+≥75% brightness where it saw 55, and `SprayFallsAsFarAsItThrew` sweeps forty cone draws asserting each one lands on its own
+spawn line without touching the strip.
+
+**Freeze is fine, and now there is a record of checking.** Measured at H=800 through `FctIngest`: 307 px of climb, 1754 ms of
+motion inside a 3070 ms life, fade 767 ms starting at 75% of life — with **0.0 px of travel left** at the moment the fade
+begins and 100% of its path drawn above three-quarters brightness. It has no fall to light and no seam to remove, so none of
+the fountain's defects apply; it is the one style whose every pixel of motion is seen. Two things about it are worth naming so
+they are not "fixed" later: it leaves the spawn at zero speed and its arrival is asymptotic, which is smootherstep doing its
+job on a style that claims no gravity (and is the deliberate contrast with a ballistic fountain's 600 px/s launch), and its
+travel duration rather than its speed is pinned to the canvas, so a taller overlay means faster numbers — true of every style
+here, and adjustable with the tempo dial. Fixing that properly would mean pricing motion in px/s instead of in windows, which
+is a different change on a different axis.
+
+**What pulse taught, and what is left of it.** A fifth style lived here for a while: **pulse**, text that never travelled —
+it swelled where it appeared. It failed on measurement rather than on taste: free placement is fine for numbers that move, because each
+occupies a spot for a moment, but a number that stays is read for its whole life and two of them sharing a place is mush. Every combat log
+UI lands on the same answer — slot allocation — so pulse grew a fixed cell grid (one cell per hit, oldest taken when a block fills, procs in
+the outer row, rows filling centre-out), and that grid held up until the geometry around it was rebuilt: measured against the *canvas* rather
+than its own region, its outer columns collapsed onto one place — 4 overlapping numbers in 8. The lesson outlived the style, and it is the
+reason `FctStage` exists: **geometry depends on the region and the canvas size, never on the hit being placed**, and every rect a row may
+occupy is measured against the region it was assigned. Nothing translates any more without a reason; the reduced-motion reading that pulse
+served is served today by freeze, which travels once and then rests.
+
+What was deliberately **not** built is anchored-follow (a number tracking its own mob across the screen). EQ's log
+never contains actor positions, only names, so there is nothing to anchor to; that absence is the whole reason the
+design leans on bands and an empty strip instead of "numbers above your target".
+
+### Travelling numbers pick a gap to go through
+
+Choosing a lane slot and throwing a small random jitter at it — about an eighth of the band's depth, which is all the layout used
+to do — turned out not to be enough. Measured on a 980×640 overlay with a number arriving every 700 ms, **58% of fountain pairs**
+shared a spot somewhere in their overlapping lives; six held numbers in one band, **71% of pairs**. Two numbers climbing nearly
+the same path are unreadable for the whole flight, and they did it while most of the band around them sat empty. That is a
+legibility defect wearing the clothes of a polish item.
+
+So travelling text asks where it would actually go from a grid of legal launch points across its band, and keeps the one with the
+least crowding (`FctPlacement`). Three things keep this from becoming a second layout:
+
+- **Every candidate comes out of `FctLayout.Spawn`**, asked for an origin instead of a dice roll. The band, its reserve against
+  the protected strip and the window edges apply to a requested launch point exactly as they do to a random one, so no candidate
+  can sit somewhere the layout would forbid.
+- **Cost is measured along the flight, not at the origin**, because that is what the player watches: fountain text falls back
+  through the band it climbed, so two spawns that start apart can still collide on the way down. Samples are wall-clock aligned,
+  so an older number is compared at where it really is rather than at the same phase of its animation.
+- **The first candidate is the layout's own throw and pays nothing**, and the rest pay a small penalty for having searched plus a
+  graded one for drifting from where the lane puts things. An uncrowded overlay therefore draws exactly what the layout alone
+  would have drawn; the search is only paid for when it buys space.
+
+Probing is systematic rather than random, which took learning twice: twelve random throws at a crowded band found far less of the
+room that was there than walking the band does. The grid is three columns by six rows — six rows because that is about how many
+rows of text a band's depth allows, three columns because that is about how many numbers can sit side by side in one column — and
+every launch point is nudged off its lattice position afterwards so nothing marches in lockstep.
+
+Nothing is refused: if every launch point crowds, the least crowded is used anyway. Capacity belongs to the lane cap and the life
+shortener, and losing numbers belongs to nobody.
+
+Text that never moves does not come through here either: a row that rests does it in bands, after travelling once, and a row that holds a
+column is queued by `FctConveyor` instead of placed at all. The evidence for that split is old: the deleted left/right preset's "floating"
+checkbox was free-float placement with nothing moving, measured at **85% of pairs overlapping**.
+
+**Depth is free and sideways is not, so the two axes are searched differently, and that is a learned lesson too.** The first
+version widened both by the same factor — five times the layout's jitter — which is how a hit came to start at the far left border
+of the overlay and sway inland on the way up. The damage column sat at 0.42 of the width then, so a ±0.45 throw went off the left edge,
+the clamp pinned it to the wall, and the search scored that wall as an empty gap: measured afterwards, numbers averaged 22% of the
+overlay away from their own column and 7% launched flush against an edge. Healing had the same trap waiting on the right. So depth
+is searched across the whole band, while sideways reach is measured **in widths of the number's own text** — the question "could a
+neighbour sit beside this one?" is about how wide the text is, not how wide the window is — and capped at 0.22 of the overlay
+width. Numbers now average 10–15% from their column, none start at an edge, and overlap is still cut by a factor of four to six.
+
+Final figures for the same measurement, on 980×640: three fountains 58% → **9.2%** of pairs colliding, six held numbers 71% →
+**16.5%**, eight spray numbers 40% → **~10%**, at about 1.5 µs per placement with a full lane live. Held numbers are the worst case
+because nothing about them moves to help: six in one band genuinely do not fit without touching, and that remainder is what the cap
+and the life shortener are for, not what placement can solve.
+
+### The plume rises out of the middle, and the anchor pays for it
+
+Players looked at bands and said *the fountain is a little left of centre*, which was correct twice over. `FctLayout.LaneSlot` parked its columns at
+0.42 / 0.50 / 0.52 / 0.63 of the width — damage (both directions), words, crits, heals — a table left behind by the era when a SIDE of the window meant
+WHO. But bands says who by band: out rises, in sinks. Sideways is therefore not used for the person at all, only for the thing — damage, heal, word — and
+what that table actually did was stand the biggest stream off-centre and put its own crits a tenth of the width to the right of it, so a raid-built toon,
+which crits most of what it deals, drew two plumes instead of one. Half the complaint was left over after that: `X0` is the **right-align rail** everywhere
+in this engine (the odometer hangs a value's right edge on it), so a number sitting "on the middle line" still draws half a text to the left of it — 4.9 % of
+a 1600 px panel with the slot dead centre, measured.
+
+So bands centres the **box** and lets the rail pay (`FctLayout.ColumnCentre`, asked in one place so the layout's own throw and `FctPlacement`'s search cannot
+disagree about where a column's middle is), and split keeps the rail welded to the spine — there the rail IS what lines a column up, and numbers hanging off
+one spine in one file is precisely why a column reads as a single stream. Median drawn box centre, bands with the shipped spray, mixed stream at raid-ish
+cadence:
+
+| what | before, W=1600 | now | before, W=980 | now |
+|---|---|---|---|---|
+| ordinary damage out | −277 px | **+10 px** | −176 px | **−22 px** |
+| damage taken | −161 px | **−4 px** | −101 px | +5 px |
+| crits | +111 px | **0 px** | −5 px | 0 px |
+| words (miss, dodge) | −2 px | +42 px | −21 px | +35 px |
+| healing | +211 px | +187 px | +74 px | +124 px |
+
+Everything the eye follows now comes out of the middle within a few pixels, and the residual scatter in the last column is `FctPlacement` walking off to find
+room — the ±9 % launch jitter and the lateral reach, both measured from the slot, so re-centring the slot carried them without re-tuning a constant. Healing
+deliberately keeps its own column to the right of the plume: with who handled by band and colour by class, "these are the heals" is the one sentence sideways
+still has to carry on its own, and a glance must get it before reading does. `FctLayoutTest.ThePlumeRisesFromTheMiddleAndHealsKeepTheirColumn` pins both
+halves — the four slots on the middle line and the drawn box actually landing there, with heals still reading as their own stream.
+
+### The rail's tempo: one rate per column, stamped where the flight becomes final
+
+MSBT's display areas are rows, not positions: `MIN_VERTICAL_SPACING` is 8 px between them (its columns keep `MIN_HORIZONTAL_SPACING` = 10),
+and that is what people mean when they say the genre "feels tidy" where free-float FCT sprays. Most of the discipline costs no computation:
+every row in a lane shares one scroll rate, so two rows born half a second apart stay half a second of travel apart, on the same curve, for
+their whole lives — the scroll *is* the queue. Split buys that spacing at entry (`FctConveyor`, next section) instead of scoring it.
+
+The part that stayed behind from the scoring days is the **tempo law**, and it survived because it is what makes the queue provable. A rail
+row's life is pure travel — distance over the shared px-per-second — with no rest phase: *travel, then stop at the end of the travel, then fade
+in place* is harmless where numbers land wherever, and fatal for rows moving in single file, because every row ends at the same terminus and a
+column becomes a queue for a parking space. Motion spans the life, so nothing parks, and the fade arrives while the row is still moving.
+
+What a player's correction bought: sharing one *duration* per region is not sharing a speed. Rows of different font sizes travel only a few
+percent apart, so the theory looked sound, and it was measurably wrong on screen — 195.6 px/s for damage against 201.8 for words, side by side
+in neighbouring columns. A lane therefore shares a RATE, not a duration: each row's time is its own travel over the lane's px-per-second
+(`FctIngest.FinalizeRailTempo`), which keeps every chain property (a common rate is exactly what makes birth-time gaps permanent) and makes
+"they all move at the same speed" literally true. Because a row's real travel can be decided late — the pinned edge, a resize — the tempo is
+stamped as an estimate before anything is priced and restamped when the flight becomes final, including on resize: stretching the window buys a
+row more time, not more speed. The conveyor does the same arithmetic once per lane instead of once per row, which is precisely the difference
+between a convoy and a crowd.
+
+### Congestion: press the lane, wait at the mouth, then refuse and count
+
+The complaint arrived as typography, not arithmetic: at raid density a number lands on the *word* under the number above it. The reserve was
+never missing — `TextHeight` has always charged a source line under every labelled row — the problem was throughput: past a column's capacity
+the scorer knowingly accepts the least-bad overlap, and "least-bad" once meant 17 px of value box through somebody's label band. A reserve
+cannot conjure room; only speed or subtraction can. (The genre always knew: MSBT's areas *drop* text when they overflow — its throttle sat
+upstream, but the loss was always there.)
+
+Split answers it structurally now, and every rung is counted (`FctIngest.Accept`'s conveyor branch, `FctConveyor.Ramp`):
+
+1. **The lane presses its own clock.** A lane holds a certain number of rows at the dialled pace — its travel over the pitch it pays at entry —
+   and a lane carrying more than that runs faster, floored at `FctConveyor.PressFloor` (0.38) so even a jam stays readable and clears inside
+   about a second instead of typing on after the fight stopped. Press belongs to the lane; it is copied onto each row for
+   observability (`FctHitState.RailPress`) and one row's acceleration is never another row's, because an odometer that changes speed mid-flight
+   is lying about where it is going.
+
+   Two numbers here come from one measured session (`fct.drop: 572` spread over eleven minutes of fighting, `fct.dropLive = fct.drop`, queue shut at
+   `BacklogCap`) and neither was arrived at by argument. First, **a full queue is a clipped signal, not a mild one** (`FctConveyor.Ramp`): the ratio
+   reads what the lane *has*, so a column of about twenty rows holding twelve more asked for 0.63 and sat there with half its accelerator in hand while
+   the door stayed shut and a number was refused every second — which is why `Waiting >= BacklogCap` now drives straight to the floor instead of through
+   the ratio (`ASaturatedColumnRunsAtTheFloorOfItsTravel` fails at press 0.55 without that rule, and passes at 0.38 with it). Second, **the floor came
+   down from 0.45**, because a lane should not be spending an accelerator it measured as unusable while numbers are being lost; both changes are invisible
+   in a calm fight (press leaves 1.0 only under load) and both are one constant to walk back if a jammed column now reads too quick — `fct.drop` is the
+   number that says whether walking it back costs anything.
+2. **Room is bought before the row is visible.** An arrival whose slot has not reached the mouth waits off-column — invisible, still folding
+   duplicates into whatever it will merge with — and the lane carries its turn to the front. Congestion in a column therefore shows up as delay
+   rather than as overlap.
+3. **A full backlog refuses, and says so.** Past `FctConveyor.BacklogCap` the lane cannot promise spacing at its fastest, so the arrival is turned
+   away and counted in `DroppedCount`. The loss is the design, so the loss is visible; identical ticks already folded, categories can be spread
+   over four columns, and the speed dial is a rate rather than a lifetime.
+
+What went with the deleted placement ladder: a birth-time accelerator stamped per row from how many neighbours happened to be on screen (once
+`RailPress` meant *this row's* crowd), one re-thread of a row that still covered a neighbour, and a depth-based "label fence" that charged a
+plunge through a word band more heavily than a side kiss between columns (`LabelBitten`, deleted with the fence). The fence went because a queue cannot plunge
+into itself, not because it failed: measured on a 200-event raid burst it took label bites 7 → 0 and value smears 193 → 1, paid for in counted
+drops — the number that justified making eviction visible in the first place. Placement still prices a deep overlap above a shallow one
+(the worst-overlap term in `FctPlacement.Cost`), which is what the scatter styles have to work with.
+
+### Split's rails are a conveyor: one clock per column, spacing bought at entry
+
+Split is not choreography, it is a ledger: whoever selects it wants to read the column top to bottom and miss nothing. That promise
+covers **both** rails the mode offers — the straight line, and the arc that ships there by default. The shape dial chooses the path up
+the column (a straight climb, or MSBT's bow that leaves the column at its widest point and returns); it does not choose whether the traffic
+is ordered, because a lane you are reading has to keep its spacing. Neither shape can therefore keep the promise by placing rows and giving each its own flight time, which is what the rail
+used to do. A row born into a crowd was given a shorter life than the row in front of it (the per-row accelerator the old placement stamped
+`RailPress` at birth), so it travelled faster, overtook the row ahead, and the two were drawn through each other for the rest of
+the trip — the same pixels at two speeds, which is why the report reads "some numbers move faster than others" rather than
+"overlapping". Repositioning did not help either: `FctPlacement` always answers with the least-bad slot, and a least-bad overlap
+survives the whole flight because nothing re-scores it afterwards.
+
+The genre solved this structurally instead of arithmetically. NAG's scroll areas never position a number at all —
+`.fct-content { display:flex; flex-direction:column }` (renderer.js) makes spacing exact by layout and the stack moves as one unit
+when a line arrives or leaves. MSBT queues rows into an area at one scroll rate with `MIN_VERTICAL_SPACING` between them. Neither
+tool overlaps two numbers to make room, neither speeds up one row on its own, and both let overflow leave the area rather than
+pile up. `FctConveyor` keeps that discipline and makes the loss honest — counted in `DroppedCount`, not clipped off a window edge.
+
+Three rules, and they are the whole design:
+
+1. **One clock per lane.** A lane owns a *phase* in pixels; every row on it sits at (phase − its own birth phase). The distance
+   between two rows is therefore whatever it was at entry, forever, nothing can overtake anything, and "the lane sped up" is one
+   number changing that moves everybody in the same frame. Position comes from the lane rather than from `ageMs`, which is also
+   what lets a congested lane finish a row in half the nominal time without that row blinking out early in mid-column.
+2. **Spacing is bought at entry, once.** A new row pays for its slot behind the last one enrolled: the **taller** of the two, rounded **up** to
+   whole pixels so a scrolling column cannot shimmer by a third of a pixel between frames, which reads as a fault even when every value moves at
+   exactly the right rate. Height is what `FctLayout.TextHeight` answers — a crit's own font, and a source line when the labels are drawn below (see
+   *what a row is* just below) — the same lesson the cell grid learned before it went. There is no line gap on top of that any more. `LaneGapPx` used
+   to add 10 px above the reserve (MSBT's own is 8) and the two together put roughly a fifth of the column in empty air, which is what made four ledger
+   columns scroll while they still had room for the fight: the reserve IS the gap now. It is 1.2 em of leading around glyphs that need about 1.05
+   (`TextHeightFactor`, shortened from the borrowed web value of 1.35), so two neighbours are separated by the slack inside their own boxes, which is real
+   and invisible; the halos that meet between them are translucent blooms brightening a seam rather than numbers hiding numbers. A class that swells on arrival
+   carries that size in its font, so the height it pays for is the height it draws (`FctLayout.TextHeight`). For the
+   uniform column a fight is mostly made of, "taller of the two" *is* one row height: exact line spacing, nothing thrown away.
+3. **Congestion scales the lane, never the row.** Load (on-column + waiting) against what the column can hold gives the lane's
+   accelerator — Little's law again, spent once per column instead of once per row, floored at `FctConveyor.PressFloor` so even a
+   full emergency still reads as text and clears inside about a second and a half. It ramps: fast to speed up (the traffic is
+   already here), five times slower to relax (the load signal is bursty, and a clock that snaps back replays the same burst as a
+   visible stutter), and it is slew-limited as well (`MaxPressStep`, three percent of pace per frame): a lane that lurches looks broken even
+   when its traffic is perfectly spaced, and since the queue behind the mouth holds arrivals anyway, a smooth pickup costs nothing but a
+   slightly later one.
+
+**What a row is tall enough to need.** Where the label sits decides what a row *is*, vertically. With `(source)` drawn under the amount it is
+a second line and must be paid for, or the next value walks into the word under the one above it; drawn beside the amount it shares that
+number's baseline, so the row is exactly as tall as its value and nothing else (`FctLayout.LabelSide`, stamped by the canvas when settings
+load). That is why choosing left or right in the label dropdown pulls every column on screen visibly tighter — and why rows with a source and
+rows without one then share one line pitch instead of alternating wide and narrow down the lane. Uniformity, here, is not cosmetics: it is what
+turns "about evenly spaced" into something a reader can scan.
+
+**A column's spine and its bend are decided for the widest row it can ever draw, not for the row that arrived.** `FctLayout.RailReserve` prices a rail
+against a crit-class number at its dial's size — six of the widest digit with a thousands comma, plus room for a special event's mark — and Spawn places the
+spine so that box fits *and* leaves `ArcBowFrac` of clear room on the side the column bows to; AssignTravel caps the bow by that same reserve rather than by
+the arriving number's own width. Both halves matter, and the second was a bug lived with for a long time: charged per arriving row, a wide crit spends the whole
+column on its own glyphs, finds no room left for an arc, and goes up the screen in a dead straight line while every row around it curves — the loudest number in
+the column being the only one without a shape. Deciding it once per column keeps the odometer honest too (a crit no longer slides inward to suit itself, which
+used to put fifteen pixels between two neighbours' right edges) and gives every row on a lane ONE path, which is what the spacing model has always assumed:
+identical bows cancel when the distance to the next row is measured.
+
+Every row on a lane enters at **one edge** and travels **one distance**, whatever class of number it is: a per-class start — a
+proc's inset from the spawn edge, a slack share off the flight, the depth jitter — spends part of a neighbour's gap before the
+first frame is drawn, and no later arithmetic buys it back. So `FctLayout` takes no inset and rails take no travel slack for a row
+the queue asked for (`Pin`), which is also why capacity per column is a single number rather than an average.
+
+Arrivals that cannot be shown yet **wait behind the mouth** at a negative distance: invisible (`FctMotion` draws nothing before
+the edge), still folding duplicates while they wait — so a DoT barrage costs one row already carrying its count instead of six
+queued ones, and folding happens *before* the queue is consulted, which is what stops "never miss anything" and "stay compact"
+from fighting. Past `BacklogCap` (12 waiting) the lane is genuinely full at its fastest and the next arrival is refused, counted;
+one column can therefore hold about 24 numbers (on it + queued) before anything is lost.
+
+**Legibility on this rail is measured in distance, not duration.** A row is at full strength for all but the last
+`ConveyorFadeOutFrac` of its own flight and fades over that slice alone — a fixed number of rail pixels whatever the lane's pace —
+with the first 24 px eased as an arrival rather than a pop. The crit's collapse shares that window, so a crit that queued for a
+moment cannot arrive already shrunk and dying in the middle of the column. Fading by age was the old cost: on a lane whose flight
+length congestion dictates, it made the tail of every number vanish while the number was still sitting in the middle of the
+screen, in the one mode chosen in order to read.
+
+**One train per column.** The queue is keyed by column *and* travel sign, so two categories pointed at the same column with the
+same direction are one queue on purpose (that is what "heals in my damage's column" means to a rail), while opposite directions
+through one queue are refused twice over: the settings panel cannot offer them (`FctConfigState.LaneAvailable` greys the choice,
+`ResolveLaneConflicts` re-homes a hand-written `settings.ini`, priority my damage → taken → heals), and the stage itself
+normalises direction for anything sharing a lane, so even a dial turned mid-fight cannot lay two trains over one set of pixels.
+Words ride their own side's queue — an attack that failed is a row of that column, not a separate queue to dodge around — drawn
+one point smaller (`FctStyle.WordSizeStepPt`).
+
+The arithmetic of a lane (640 px column, default dial ≈ 4.4 ms per pixel, ~50 px pitch): one row every ~219 ms at the configured
+tempo, so **≈ 4.5 rows/s per column**, rising to ≈ 10 rows/s at the floor; four columns is 18–40/s before anything is turned away.
+Steady solo traffic on one column — a swing every 1.2–1.9 s plus DoT ticks and words, ≈ 4 events/s — sits at or under capacity: no
+loss, backlog peaking at two rows, press dipping to ~0.75 for a moment and relaxing back. What *does* drop is a spike arriving
+faster than the column can physically separate at its fastest — more than about 24 rows landing in the same frames — which is the
+case MSBT answers by letting text leave the area, and this overlay answers with a counted number instead of silence. If that count
+moves: identical ticks already fold themselves, categories can be spread over the four columns, and the speed dial scales the whole
+lane (it is a rate, not a lifetime).
+
+Fountain, spray and freeze keep the scatter and its congestion ladder above — those styles are an event to watch,
+not a column to read, and `UseConveyor` deliberately restricts the queue to split's rails — arc and line alike, since the dial there
+chooses a path and not a discipline (bands degrade rails to freeze, so there is nothing to catch there). Read `FctConveyorTest` for the invariants as assertions: one rate per frame per lane, gaps that never
+change, no pair on a column ever closer than the taller of the two, folded-while-queued duplicates, ordered drain, counted refusal.
+
+### The odometer: values hang their right edge on the rail
+
+A column of centre-anchored numbers is a column whose ones digits jog: 950 centres its three glyphs where 12,040
+centres six, and spam reads as ragged confetti. Mik ships the answer as an option — per-area text alignment, and
+right-justify is what damage columns actually use — and this overlay ships it the same way everyone who uses MSBT
+ends up configuring it: **on, permanently, with no knob**. `FctMotion.ArcedX` interprets a travelling row's spine
+(`X0 + lateral`) as the value's **right edge**: every row in a lane keeps the same right edge at rest and under every
+fold's width change, and centres sit wherever their own widths put them — new digits extend the number, they do not
+shift it. The crit blowout's scale animation is the one exception, anchored at the **centre** rather than the rail:
+pinning the edge through an animated scale made a dying crit walk sideways toward its rail as it collapsed (up-and-
+RIGHT on a straight line, while every ordinary row rose straight), and the genre anchors pops at the text's centre for
+this reason. Since the blowout envelope never exceeds 1.0, a centred collapse can only tuck the drawn box further
+inside the rail — the flush edge survives every frame of it.
+
+
+The rail itself is placed for **the widest amount the lane can roll** (`FctLayout.RailReserve`: crit-class digits at
+the crit's own size, plus a mark's room) rather than for the row being spawned. A spine derived from each row's own
+width is not one spine: `9` would sit where `18.3m` cannot, and the column would move under every number that landed.
+The same reasoning excludes a row's *words* from the arithmetic — see the next section — and the reservation covers
+both rail shapes, not just the bowing one, because alignment does not care which path a number takes up its column.
+Where a region cannot offer a spine and a bend at once, containment wins and every row on that column bows equally
+less, which is a flatter curve rather than a broken one.
+
+The same discipline reads vertically, and it is stated here because the two axes differ on purpose: a row is anchored by its OWN
+height, so every row of a lane enters at one *edge* while their Y0 values legitimately differ. A crit starts lower and a short word
+starts higher, and both rest on the same line — measured at 632.00 for crit, ordinary hit, proc and word alike, with each row's
+travel plus its height equal to that same number. Height is meaning, so it is not flattened to make a field comparison convenient;
+what belongs to the lane is the mouth and the run. The tests assert edges rather than Y0, which is also a note on where an assertion
+is written: one aimed at the wrong field will report a fault in a layout that is correct, and this one did.
+
+The alignment is geometry, not a draw trick, because placement collision is geometry: `FctPlacement.Block` scores the
+same right-anchored box (`Block` scales its half-width around `ArcedX`'s centre, so scoring and drawing agree to the bit),
+the spawn clamp reserves its margin on the left, and the arc's bow budget measures the full hang (above). Two
+small costs were accepted with measurement: an artificially-over-capacity half grazes to ~30% of a block instead of
+25% (the label tests pin the new ceiling — right-alignment is worth half a column of squeeze), and deep-entry line
+rows price their sideways valve off full widths too. Words align like numbers ("miss", "resist"), so a lane reads as
+one flush ledger, labels included.
+
+### The row is wider than its number: labels measured, names trimmed to fit
+
+Every horizontal clamp in the overlay charged for the *digits*, which was true of the arrangement that existed when they were written — the
+label underneath, inside the reserve TextHeight already pays for. Making labels sit beside their amounts broke that quietly: DrawHit paints a
+second string at an offset out from the number, and nothing had ever measured it, so a "(Complete Heal)" reached past the column boundary into
+its neighbour. The genre cannot make that mistake. NAG's inline label is another span in the same flex line as its damage number
+(renderer.js), so the row grows to hold it and the layout moves everything else out of the way; MSBT stamps one text object per line, so a
+line is exactly as wide as what it stamped. Both reserve what they draw. Ours drew into room that had never been asked for.
+
+`FctLayout.BlockFromRail` is where the drawn block is defined, once: the value's box at the size it draws, the special-event glyph hanging outside its
+left edge, and the source label wherever the label side put it. Everything that tests a row against a wall charges these numbers — `Spawn`'s clamp,
+`ArcedX`'s per-frame clamp (the resize safety net, so it is the one that really matters), and the arc's bow budget. Reading the same block about the
+value's *centre* rather than its rail is a question only the tests still ask: row-against-row spacing went with the deleted stream, whose placement scorer
+was the last production caller of it, and the conveyor spaces a column by time rather than by measured width. The reach is deliberately asymmetric because
+the odometer above makes it so: with the rail being the value's *right* edge, a label on the left deepens a reach that side already had, while a label on the
+right opens one the row did not have at all. Each label side is translated on its own terms, and the case that matters most is the one
+that was got wrong first: a second line is centred under its **amount**, whose centre sits half a width left of the rail, so it overhangs the
+value's own edges by half the difference — not the rail's. Charging `words/2` against the rail instead asked a long spell name for 86 px of
+clearance and `"(Crush)"` for none, which is how a crit came to be drawn 46 px away from the hits under it, out of line with the column it was
+supposed to flush every number in. A centred word line is also charged against the column boundary but *not* against the spacing between rows,
+whose vertical reserve already covers it; charging it twice would make rows braid into neighbouring columns to dodge words that were never in
+their way.
+
+**Words never place the spine.** The rail a number hangs on comes from the widest amount the lane can roll (above), and a label — which belongs
+to its own row, while two rows in one column routinely carry different ones — gets whatever the spine leaves over. `FitSource` asks for that
+budget per side of the rail rather than as a total for the region, because that is where each label side draws: an inline label cannot borrow from
+the hand it is not drawn in, while a centred line may reach past its amount on either side. The measured consequence is worth choosing a setting
+on, at default fonts in a 1280 px overlay: about **twenty-three characters** of a name below the number against about **ten** beside it, since
+beside shares one line with the amount while below spends both halves of the column. Height runs the other way — 41 px a row beside, 66 px below —
+so inline columns hold roughly sixty percent more numbers at once. Neither arrangement is better; they trade the same pixels.
+
+A name that does not fit its column is shortened, and only then (`FctLayout.FitSource`). Two bounds do the work: `MaxSourceChars` — forty, which is as long
+as a name gets to be and nothing more (raised from thirty once the first-run size stopped being a guess at a small screen: a ceiling sitting below what the
+layout can pay for is one more way to cut a name that was in nobody's way) — and whatever width survives after the amount itself. Nothing is trimmed
+that fits, so the same name survives whole at a smaller font or in a wider window; nothing is cut below three letters, where an ellipsis would
+cost more than the name it replaces and "(...)" names nobody. Two more small things came out of the same complaint: a cut that lands on a space or a comma
+walks back to the last real character, because "(Champion of …)" reads as a typo rather than as an ending being withheld; and the space between an amount and
+its bracket came down from half a source font to a third (`LabelGapFrac`), prose spacing being wasteful between a number and a parenthetical that opens with
+a bracket to say where it starts. Two measurers take the same decision at different moments — an estimate at spawn,
+before any font exists, and the real glyphs in `RebuildGlyphs`, whose answer is what the player reads — and because the *full* source stays on
+the hit, the decision is re-taken whenever the room changes: a resize marks the text dirty (widen the window and a trimmed name comes back), and
+so does switching label side, since left, right and below leave different amounts of column behind.
+
+Seeding that estimate surfaced an ordering bug worth naming: `FctIngest` stamped `ValueWidth` *after* calling `Spawn`, so every number in the
+history of this overlay was placed against a zero-width block and only the per-frame draw clamp ever caught up — a candidate scored as occupying
+a tenth of the room it would actually take. The estimate now precedes placement, which is also the point at which the label's room exists.
+### Two states: numbers only, or configuring
+
+Locked is not a setting — it is what the overlay *is*. It opens locked, it is played with locked, and it has no header: while locked
+the controls row is hidden, the panel background and border are transparent, the resize bands are gone, and clicks pass through to
+EverQuest. What is on the screen is damage numbers and nothing else.
+
+That last part was a defect hiding inside a feature. The header (`FCT`, motion combo, a "lock (click-through)" checkbox, a
+sentence-long hint, stats) and a dark rounded panel used to paint in both states, over the middle of the game view — furniture nobody
+asked to look at while fighting, on a window whose whole job is to be out of the way. Making it numbers-only was not a cosmetics pass.
+The row that remains got read for clutter at the same time: the hint sentence and the `motion` label in front of a combo that can only
+be a motion combo are gone, and so is the checkbox — see below.
+
+**Configuration is entered deliberately from the app menu** (View → Floating Combat Text → Setup). Not from a button on the overlay: this
+window lives where the player is looking, and the Damage Meter gets away with an on-window toolbar because you park that in a corner.
+The hidden header keeps its height rather than collapsing, so entering configure mode cannot move a single number — the moment you are
+positioning them is precisely when the layout must not shift.
+
+**Save is what writes**, and **Cancel is the way out without writing**. Both sit at the right end of the configure row, stacked because there is no
+width to spare. Leaving without saving is a normal way to finish a look around — you came to see what the dials do, not to change them — and for a while
+the only way to do that was a sentence printed on the panel explaining the Esc key, which described the ordinary exit as the absence of an action. A
+button that says "Cancel" beside one that says "Save" removes the sentence and the reading — and then **Esc left too**: if the buttons are labeled,
+a key with no label on screen should not be a third exit, silent about whether it saved or discarded whatever was staged. Setup clicked again from the
+menu still backs out, and every one of those paths puts back whatever was
+saved before, because abandoning a configuration session is not the same gesture as approving one. The motion combo previews live (the next numbers use
+the new style) and writes nothing, so trying a style costs a click and un-trying it costs nothing.
+
+That replaces a "lock (click-through)" checkbox, which was never about locking. It was the only way out of configure mode wearing a
+side effect as its label, so the player who clicked it to finish got their mouse taken away and no way to notice they had also not
+saved anything. A button that says what happens is worth more than a toggle that guesses. Placement is the one thing saved without
+being asked: geometry is written when a drag or resize is released, because where you left the window is never ambiguous.
+
+Lock state is deliberately **not persisted**. A saved "unlocked" is a state that outlives the session it was meant for: next launch,
+the overlay is an invisible rectangle eating clicks over the game, and the player's only diagnosis is that the UI feels haunted. Same
+reasoning retired `FctOverlayLocked` outright rather than defaulting it to true — inert in existing settings.ini files, like every
+other retired key here.
+
+### Two dials and a short loop: what configuring is for
+
+A feature whose range a player cannot adjust has whatever opinion the implementer happened to hold, shipped as theirs. So the configure row carries two
+dials — **size** and **speed** — the size ones −50 % to +110 % and speed ±50 %, stepped at 5 %, so a setting is a place you can park rather than a value you have to hit by eye. Each dial
+is three lines of its own: what it is, the track with a bold `-` and `+` either end, and where it landed underneath — **with its own percent sign**,
+because a bare 50 next to a slider reads like a count of something. That shape is about room. The row started as one line with each number read out
+beside its track, which worked until it didn't: this panel is going to acquire more settings, and a layout that grows sideways runs out of window at some
+width somebody chose — so the numbers moved below, where they cost nothing, and another dial can be added beside them. The marks carry the size rather
+than the labels because they are what you consult while a thumb is moving. Nothing gets a row to itself: the direction legend (`↑ yours ↓ on you`) sits
+on that same bottom line rather than underneath everything, which is why the header is about 60 px and not three bands of it. Everything wraps: a narrow
+overlay drops the speed dial under the size dial, never a button off the edge.
+
+**The second dial is speed, not time — it used to be called time, and it ran backwards.** A control labelled "time" whose right-hand end makes numbers
+appear and clear sooner is a control whose label fights the gesture, and that was reported by a player rather than noticed in review. So it says speed,
+bigger and faster at the right, and stores `FctOverlaySpeed`. What it is *measured in* is percent of how long a number stays up: **+50 % takes half as
+long on screen, −50 % lasts half again as long**, and the middle is nothing. Naming it speed and measuring it in time are two different things and both
+were needed — the name is for the gesture, the unit is for the eye, and the inversion lives in one function (`FctScale.TimeFromPercent`) so that nothing
+downstream holds a reciprocal in its head. `FctScale.Time` stays exactly what `FctIngest` has always multiplied: how long a number lives, travels and
+fades.
+
+**Both dials centre on their default now, and getting there moved the middle of this one.** It used to run −30 % to +90 % of a tempo — asymmetric because
+playing with the feature said the usable band sat faster than the measured baseline (twice as long on screen is unplayable; half again as fast was not
+enough) — and an asymmetric dial cannot be parked by feel. So the centre became the midpoint of that band's two *results*: numbers lived 1.24× as long at
+one end and 0.51× at the other, and halfway between those is `TimeDefault = 0.877` of the measured time — about 1.14× the tempo, which is all but the pace
+the dial had already settled on shipping at. ±50 % of that gives 0.44× at the fast end (past where the old dial stopped) and 1.32× at the slow (nowhere
+near the twice-as-long nobody can fight under). The shape of the usable band survived; it just moved out of two asymmetric ends and into one number.
+Re-scaling choreography, layout budgets and the adaptive controller to make that the new 1.0 would have been the same opinion with forty constants in it,
+plus re-measuring everything measured at 1.0.
+
+Size runs −50 % to +110 %, and it stopped being symmetric because its ends are set by what they are for: the floor draws as small as anybody actually plays
+(what the old ±75 dial's −60 % mark drew) and the ceiling reaches double the tier table — the look the old dial could only name as +100 %. The middle moved
+too: text normal ships at 0.9 of the tier table, because that is where shipped numbers looked right in game; everything the layout measures (lane columns as
+fractions of width, the vertical reserve `FctLayout.TextHeight`, the adaptive lifetime) still scales from the same dial, so no constant had to move with it.
+Past about one-and-a-half times the tier table that stops describing the feature comfortably — damage and healing columns begin to occupy each other at
+ordinary window sizes — so the top of each dial is for wide overlays rather than a mistake. Settings store the multiplier itself, so values saved under any
+earlier window stay legal: re-pegging the dial needed no migration, only a re-centred readout.
+
+**An asymmetric *percent* band still gets a symmetric *track*: every dash sits at the exact middle of its slider.** A −50 %…+110 % track put its nothing a
+third of the way along, and that read as a thumb left somewhere by accident whatever the number beside it said — a slider is seen as two halves before it is
+read as a value. So the two size dials run their own symmetric axis (`FctScale.DialExtent`, −100…+100) whose halves carry different amounts of percent: half
+the track climbs the 50 points down to the floor, half spends the same pixels on the 110 up to double the tier table. Nothing else moved — every percent stays
+reachable, still means the same multiplier, still lands on the 5 % grid (as unevenly-spaced snap positions, `FctScale.SizeDialTicks`, since one `TickFrequency`
+cannot express two halves) and settings.ini is untouched; only pixels-per-percent differ between the halves, with the roomier side being the way down, where
+sizes sit close together and are hardest to tell apart. The speed dial needed none of this: ±50 was already centred, which is why its dash never moved. Text's
+dash is also its shipped value; crit's dash means "a crit exactly as big as a plain hit", so the crit dial rests one step right of centre at +10 % — that row's
+default and its nothing are different places, and are now at least visibly one step apart rather than a third of a track.
+
+**Two size dials, two classes, one rule — after two couplings that each made a dial lie.** *Text size* sizes every ordinary number; *crit size* sizes the big
+class — crits and the marked special attacks — which shares one font because it already shares a lane, a colour and a draw pass. Both speak percent over the
+same shipped middle across the same −50 %…+110 % band, differing only in whose numbers they move and where their middles ship (text at 0 %, crits at +10 % —
+which since the retune draws exactly where plain numbers stood before, a shipped crit barely a size louder and still obviously one). That is the whole rule, and the history is
+why it has no hidden parts. Version one kept a fixed 40 px crit tier above every lane: parked both dials mid and crits stood clearly bigger than normal hits, so
+the crit dial's zero described nothing anyone could see. Version two made the dial a *multiplier over the text dial* — honest parity at 0 %, but stacked:
+font × dial × the pop's 1.3 hold, and setting the crit slider to its floor still produced numbers thirty percent over the neighbors, because the multiplication was
+hiding in choreography no label mentioned. Both failures are the same failure — **a size that more than one control can reach is not a size you can set** — and the
+class rule closes it from both ends: each class has exactly one dial, and `FctStyle.ApplyTo` is where that dial meets the font, once, at birth. In particular the
+blowout no longer scales anything: it swells *in from below* full size (arrival reads as growth), rests at exactly 1.0, and
+collapses out through the tail — emphasis that cannot lie because it cannot multiply. What a 0 % crit keeps is everything that was never size: the halo, the orange,
+the top draw pass, the fold immunity; and pulled to its floor it is two-fifths of the tier table, quiet, faintly absurd orange number, which is now an opinion the UI can actually express.
+
+**Sample data has a checkbox, on by default.** The scripted loop is the reason configure mode teaches anything, but there is a second thing people do in
+configure mode: position the overlay over a real fight, where example numbers are noise on top of the numbers they are trying to line up. So the examples
+can be switched off next to the speed dial. It is a view aid for the session rather than a setting — nothing writes it, and setup opens with them back on,
+because the next time somebody opens this panel they almost certainly want to see what a dial does again.
+
+**"Threshold" is a number you type.** The label reads *threshold*, MSBT's own word (`damageThreshold`, off by default like theirs); it
+briefly shipped as "hide below", which described the effect but sat in a panel of nouns as a verb phrase and never matched what players
+call the thing. The gate stops drawing
+*damage numbers* at or below its value. It began as a six-rung combo — off, 250, 500, 1k, 2k, 5k — because a dropdown cannot offer
+eighty positions; the panel now carries the trigger grid's numeric spinner instead, and every whole number from zero to just under
+ten million is a legitimate opinion, so the ladder is gone and loading no longer snaps: a stored 300 means 300. Heals and the zero-damage words are exempt by design: they are information,
+not volume, and hiding the fact that you are being resisted because the number beside it happened to be small is exactly the surprise
+this control must not produce; crits are not exempt, because a small crit is still small noise. Nothing this hides goes quietly — the
+stats read `… · 37 hidden` beside the drop count when nonzero, one number per reason text does not appear: "dropped" is the
+overlay out of room, "hidden" is the player's own filter working. The gate sits at the top of `FctIngest.Accept`, before folding, so a
+hidden tick never inflates an `×N` count that nobody saw anyway. It persists as `FctOverlayThreshold`, and values outside zero…9,999,999
+come back **clamped**: a spinner can only promise the range it draws, because a filter that works while its control lies about it is
+two bugs for the price of one.
+
+Both are applied **where a number is born**, never while it is on screen: size in `FctStyle.ApplyTo`, speed in `FctIngest.AssignLifetime`. That is not
+tidiness — it is the reason dragging a dial cannot tug at text already in flight. Motion is a pure function of (hit, age), so a number whose size or
+timing changed mid-flight would have to be re-measured, re-clamped and re-placed, which is the bug class layout exists to prevent. Two consequences
+worth stating: changing size leaves everything currently flying at the old size until it fades, and speed moves `LifetimeMs`, `MotionMs` **and**
+`FadeMs` together, because scaling only the lifetime leaves a number hanging in mid-air at the old animation speed, which reads as a stutter rather
+than as a slower overlay. Floors hold underneath — never below 900 ms of life or 200 ms of fade — so the fast end compounded on top of what
+`FctLifeController` does under raid load makes numbers quick rather than flickering.
+
+**A short scripted loop plays while configure mode is up**, because hovering a slider in a game overlay would otherwise mean waiting for combat
+to produce one of each type on demand:
+
+```csharp
+foreach (var hit in _demo.Hits)   // FctDemo: about twenty events over twelve seconds
+```
+
+Melee swings, a crit or two, a spell damage-over-time ticking the same amount three times so it folds into `412 ×3`, a proc, healing received
+(including a crit heal), a hit landing on you, and the zero-damage words — the things a player has to be able to tell apart, arriving in roughly
+the order a fight sends them. Still frames were built first and were wrong: five exhibits pinned to a board cannot show tempo at all, and the row
+looked like a diagram of the overlay instead of the overlay.
+
+It runs through a **private `FctIngest` into a private list**, not the overlay's. Same choreography — style, band, travel, folding, placement,
+adaptive lifetime — and the same text building, which is why dragging either dial shows up in the numbers as they land. Separate rather than
+shared because the real ingest owns the counters: folding a demo number into a live one, or counting a demo drop as lost data, would put the demo
+inside the data. `ActiveCount` and every loss counter stay honest, and a real number that arrives while configuring behaves exactly as it always
+has — drawn after the demo, so on top of it.
+
+The script's vocabulary is EverQuest's own, and that is a checked claim rather than an impression: melee verbs are the parser's
+(`StatsUtil.RegularMeleeTypes`, in the base form `FctManager.DisplaySource` prints — "Bite", not "Bites"), spell names appear in the shipped
+`data/spells.txt`, proc names in `data/procs.txt`, and the words are `Labels` constants so they cannot drift from what the parser assigns.
+Invented vocabulary — an early draft said "Backhand" — teaches a player to expect text that never appears. `FctDemoTest` asserts every name in the
+script against those files.
+
+Scheduling carries one promise: the last cue lands 7.15 s into a 12 s cycle, so every number has launched, travelled, held and faded before the
+loop restarts. A cycle that cleared live text at the seam would look like the overlay truncates fades, which reads as a bug in the feature rather than
+as a loop. The four quiet seconds at the end are also what makes it legible as a loop instead of as noise.
+
+Changing any control **restarts the loop from its first cue** (`FctSkiaCanvas.RestartDemo`), on release rather than while a thumb is still being
+dragged — restarting mid-drag would blank the very thing being watched, and waiting up to twelve seconds for a cycle to come round to the part where
+the change is visible is not an effect anybody can see. Only demo numbers are cleared; a real number that lands while configuring behaves as it always
+has, because configure mode never touches play.
+
+And like the controls, the demo starts with configure mode and stops with it — unlike static exhibits, an un-stopped loop keeps asking for frames,
+which a window you are fighting in should not spend.
+
+The panel is neutral and translucent: `#3A000000` — about 23 % black — with a hairline brighter than its own fill (`#99FFFFFF`) so the frame stays
+findable against snow or other bright ground, plus grey-white labels. It was blue steel (`#5C7A99` on `#0D131A`) over an 80 % black wall, then 45 %:
+the app's palette has no blue in it, so framed in steel blue the overlay read as somebody else's addon pasted on top, and either opacity hid exactly
+what the numbers are being positioned against. Configure mode is spent looking *through* this panel at the game, which is the reference for where a
+column of numbers should sit; the fill exists only to lift the labels off a bright background, so it is now barely there. While locked nothing at all is
+drawn behind the numbers. The numbers keep their colours; those are the vocabulary (§Colour answers "what", never "who") and only the furniture around
+them changed.
+
+Type on the configure row comes from the app's own font setting (`ThemeConfig.CurrentFontSize`, arriving in markup through `EQContentSize`) rather
+than from a size this window chose for itself, which was 12 px throughout — small print sitting over a game whose interface the player had already set
+to 13 pt or larger. Labels sit two steps above the base and the `-`/`+` marks seven, re-applied on each entry into configure mode so changing the font
+size in Settings needs no restart. The numbers themselves are deliberately *not* sized from the theme: they have their own scale (`FctStyle`), because
+combat text has to stay readable at a glance across a whole screen of HUD, and 13 pt of damage is illegible while 13 pt of menu text is correct.
+
+### Under View, beside the Damage Meter, behaving like it
+
+**The first time the feature is switched on, it opens on its controls.** Every default here is defensible and every one of them is this build's opinion,
+and an overlay that appears with numbers already moving keeps a player from learning that size, speed and motion are theirs to set. The demo loop shows
+all three within a couple of seconds, so enabling enters configure mode until somebody has pressed Save once — recorded as `FctOverlayConfigured`,
+written by Save alone. Cancel deliberately does *not* set it: backing out means "not today", and the offer comes back next time rather than a choice
+being forced on somebody who looked and decided. One trap lived exactly here, and deleting the `FctOverlay*` keys to re-test the first run walked
+straight into it: WPF refuses to make a window that has **never been shown** anybody's Owner, and unlock builds the settings window immediately —
+the offer used to fire before `Show()`, so a setting-less first enable died inside `EnsureSettings`. The ordering rule is now stated where it bites:
+show first, then unlock; and ownership of the panel is claimed at show-time via `PresentationSource.FromVisual` (WPF has no "has ever been shown" —
+`Hide` is as loadable as `Show` — and `ContentRendered` can lag `Show()`), so no entry path can repeat the crash.
+
+`View → Floating Combat Text` offers **Enable Floating Combat Text** (reading **Disable FCT** once running — the menu is already spelled out above, and an
+item that repeats it is a sentence), **Reset Position**, **Setup** — the same three shapes as `View → Damage Meter` two rows
+above it, using this app's convention for menu state (a check icon plus an Enable/Disable header, not a checkable item) because an
+overlay filed in a different menu with different mechanics is something players have to learn twice. Nothing FCT-related sits under
+Tools any more; the render simulation that used to live there is a development tool and starts from the command line (`/fctsim`), so a released
+build can still be measured where it misbehaves without shipping menu clutter. It took a backend argument while there were two renderers to compare.
+
+**Reset Position** closes the overlay, forgets `FctOverlayLeft/Top/Width/Height`, and rebuilds it only if it was on screen. Rebuilding
+rather than moving is deliberate: the shipped size and the centring live in one place (`RestoreSettings`), and a reset that merely
+carried the current window elsewhere would leave behind the stored size that caused the problem. The order matters too — a closing
+overlay writes where it was, so the forgetting has to happen after the close.
+
+Which connects to the reason a stored position is now validated at all. A chromeless, click-through window that lands off-screen —
+because the monitor it lived on was unplugged — is not an annoyance but a feature that silently stopped existing, with no title bar to
+drag it back by. So restored geometry must keep a quarter of its area on the desktop, the same rule `App` applies to the main window,
+measured in DIPs against `SystemParameters.VirtualScreen*` rather than `Screen.WorkingArea`, which is device pixels and drifts at any
+scaling that is not 100%. A negative `Left` — a display sitting left of primary, which the old check rejected as "unset" — is
+legitimate and passes. Resizing is bounded by the desktop for the same reason instead of by the primary monitor's work area.
+
+### Drag an edge to resize, and it lands on a size that works
+
+A transparent, chromeless window gets no resize frame from Windows, and the middle of the overlay belongs to the numbers — so the
+grip is a 12 px band along each edge: corners size both axes, edges size one. The bands are collapsed while locked, because a
+window whose clicks pass through to EverQuest must not offer anything to click, and the header's top inset was raised past them so
+no control sits where a drag for size starts.
+
+Moving it is not a treasure hunt either: while configuring, any press that no control and no resize band took moves the window. The
+header used to be the only draggable band, which meant hunting for twelve pixels of chrome while a number floated past where you were
+aiming. Controls keep their own clicks because a combo or button handles the press before it bubbles, and locked removes the whole
+question by making the window click-through.
+
+A resize is **free** (`FctResize`): the drag lands exactly where the hand stops it, each axis clamped only to the screen and to
+420×300, the smallest size probed — every style still places every number inside the window and clear of the protected strip
+there, and below it a band is shallower than a line of text. It used to settle drags onto a short list of offered sizes (a "magnet,
+not a menu"); that was deleted because it made resizing jump, and the setup panel's position fields can name any size exactly
+anyway.
+
+The default started at 980×640, came down to **800×560** as what most people need over a HUD, went back up to 1280×720 when the source labels turned out
+to be the thing being paid for, and is now **not a size at all**: a first run asks for 65% × 60% of the desktop's work area, floored at that same
+1280×720 - which on a common desktop IS the floor, with wider monitors scaling past it
+(`FctOverlayWindow.DefaultSize`). It stopped being a constant for arithmetic rather than taste. The shipped split spread books two categories on one side
+and one on the other, so the halves do not share the same room: the solo outgoing-damage column owns its whole half (lanes tile their half, above) — 640 px
+at the first-run width, past the label ceiling once its own number is out of the way, where a name's length rather than the window decides what gets cut,
+and more on wider monitors — while the two left-hand categories split their half in quarters, comfortable for a below-label seat and modest
+for an inline one. Nothing else in the
+layout moves a name's length nearly that directly, so the one setting that really decides how
+much of the screen belongs to the game also decides how much of a name a player can read — and it should answer to the monitor rather than to a number
+chosen when the layout was new. The share stops short of the whole work area on purpose (raid frames and buff lines live on those edges, and an overlay
+that begins by covering everything teaches the player to shrink it), Fit() still clamps the request to what the desktop has, and a saved size always wins:
+a first-run guess is not something to keep coming back for. What the narrow sizes cost is measured and unchanged: worst-instant pair overlap
+size (worst-instant pair overlap): fountain 3-in-flight 7.5% → 6.7%, spray 8-in-flight 8.3% → 7.7% — free of charge — while **six
+numbers held at once goes 15.5% → 20.7%**. Held text is the one thing that cannot trade space for motion, so it pays for the narrower
+window; everything else does not.
+
+**Numbers already flying move with the window.** Motion is a pure function of `(hit, age)` with no canvas argument: bands, side
+bounds, travel and the pitch a lane pays are pixels baked at spawn, so a resize that touches nothing leaves them drawing where the old
+window used to be. Probed at 980×640 → 620×400: **10 of 15** held numbers drawn outside the overlay and 4 more sitting in the protected
+strip. It healed itself as hits expired, which is a way of being wrong politely, not a fix. So `FctResize.Rescale` maps them: free text by
+the ratio of each axis (a thrown number keeps its shape relative to the window it is thrown in), a queued row's tempo re-derived from its
+new flight (`FctIngest.FinalizeRailTempo`, which is why stretching a window buys a row more time rather than more speed), and bands plus
+column bounds are re-derived from the new size by the same function `Spawn` uses, never scaled approximately. Nowhere
+above is off-screen or in the strip any more, at 620×400, 1400×900 and at the floor.
+
+Fonts are deliberately not scaled: how big a number is drawn is a style decision, not a layout one. A smaller window therefore means
+less room per number, which is absorbed by the lane cap and the life shortener — the mechanism that already decides how many numbers
+fit — rather than by type nobody can read at arm's length.
+
+### Colour answers "what", never "who"
+
+`FctStyle` used to paint the successful-defence lane blue, which put direction on colour — and blue in particular
+reads as mana, arcane damage or a friendly nameplate to anyone arriving from another MMO, so it was a wrong sign on
+top of a redundant one. Nothing is blue now: yellow dealt / deep-orange crit / red taken / green heals, with crit's
+hue pushed *deeper* than dealt damage rather than brighter (at 1.3× scale plus the pop, a light orange and the yellow
+it must stand apart from converge). The zero-damage labels are hueless — all of them ONE pale now: the former trio
+(a defence that worked, my own whiff, an amber `Invulnerable`/`Absorb` shout) merged into a single `Words` colour, because
+at overlay distance the WORD already spells out which defence happened and the one ranking still worth encoding lives in
+SIZE — loud words keep their taller tier, they just no longer shout in gold. The source line went neutral grey for the
+same reason: it must not compete with a value colour for meaning.
+
+That table is advice now rather than law, because the hues moved in: the settings window's COLOR section holds seven
+pickers — **damage out, damage in, heals, crits, special, events** (the zero-damage words: block, miss, dodge, all of
+them one hue) **and labels**, named by what the number is rather than by engine vocabulary, and deliberately without
+per-row reset arrows: Cancel returns every hue, and the pickers keep their own recent-colour memory. The hues joined the
+engine's dial family as `FctPalette`, process globals seeded from these constants and applied by the same staged-settings
+path as sizes and speed, so the old promises ride unchanged: a picked colour wears the NEXT spawned number, mid-flight
+rows keep theirs, and only Save remembers (`FctOverlayColor*` keys, eight uppercase hex digits; `#` and a dropped alpha
+survive hand-editing, nonsense lands on shipped and never on the canvas). What stays unfree is small: the crit halo's
+warmth still follows `ColorWarms`, and per-word hues stay unoffered until the seven are ironed out.
+
+Healing values additionally wear a **leading plus** ("+9,409", "+12.5k ×3") — a fifth channel that costs one glyph. It
+exists for the readers colour is already failing: red/green separation is what roughly one man in twelve cannot do at a
+glance, and for them a heal in either band is otherwise readable only by position. The sign follows the value through a fold and survives crit pooling (`FctHitState.Heal` is captured from the producing
+lane, before a heal crit lands on `FctLane.Crit`, where its lane no longer says it was a heal).
+
+Lane capacity is two-layered on purpose: `FctLifeController.Capacity` (5–7) is the *target* the adaptive lifetime
+aims at, and `FctIngest`'s hard cap (12 per lane) is the backstop for burst windows. The backstop folds a repeat into a live
+number before it drops anything, so overload compresses the display instead of eating damage. The age rules are about
+readability now rather than correctness: a fold needs a target that is under 2.5 s old *and* has 40% of its life left, so a
+count never lands on something already fading out — which matters more than it sounds, because a number that gains a "×3" as
+its opacity drops reads as a glitch. Crits refuse to fold outright: each one is the event, and a crit number standing for
+several hits is misleading, so crit overload is the case where `DroppedCount` actually moves. `FctIngestTest` pins both
+halves — 40 identical hits into one lane leave every one of them counted on screen with zero drops, and none of the numbers
+any bigger than a single hit — and 20 crits into a capped crit lane report 8 counted drops.
+
+**Time on screen belongs to the stream, not to the class.** Crits were exempt from the adaptive lifetime for as long as a crit was a rare event:
+`CritLifetimeMs`, a flat 2800 ms while everything around it compressed with load. That is not what EverQuest looks like any more — a raid-built
+toon crits most of what it deals, and in an old expansion the crits are so scarce that size and colour alone already single them out — so the
+exemption stopped being emphasis and became two overlays running on different clocks. Measured through `FctIngest` at 800 px tall, one damage
+stream, shipped speed dial, 35% of the hits critting; every figure is the median time a number was actually on screen, eviction included:
+
+| arrival cadence | ordinary number, before | crit, before | ordinary, now | crit, now |
+|---|---|---|---|---|
+| every 400 ms (calm) | 3072 ms | 2464 ms | 1760 ms | 2128 ms |
+| every 200 ms | 1328 ms | 2464 ms | 1760 ms | 2032 ms |
+| every 90 ms (raid) | 912 ms | 2464 ms | 1760 ms | 2032 ms |
+
+Before, the ratio between a crit and its neighbour swung from **0.80 to 2.70** depending on load — at calm tempo ordinary text outlived the crits,
+at raid tempo the crits outlived everything by nearly three times. Now it stays in **1.07–1.21** across every cadence and crit rate measured (the 85%-crit
+column set lands at 1.07–1.15), one rule for every class: `FctLifeController` decides
+by stream, and the badge keeps a 15% margin over its own stream (`FctIngest.CritLifeMargin`) as a congestion allowance — never more time in the calm
+case, since the baseline already outranks what the flat crit life was. What says "crit" is size, hue, halo and the top draw pass: the four things a
+player can point at on a screenshot. Path was never class-dependent (rails share one scroll rate for every row; fountain and spray buy their time from
+the choreography) and now neither is tempo. `FctScale.Time` stays the escape hatch — that is what the dial is for.
+
+Two consequences are load-bearing, both pinned in `FctIngestTest`. Occupancy is counted **by stream** (`LiveStreamCount`, keyed on
+`FctHitState.TrafficLane`, captured beside `Incoming` and `Heal` before pooling): counting by presentation class reports an empty damage column in the
+middle of a crit streak — every one of those numbers is pooled onto `FctLane.Crit` — and hands the calm-case lifetime to a screen that is already full.
+That is why ordinary text at 400 ms cadence came *down* by a third: the controller can finally see the traffic. And `FctLifeController.FloorMs`
+went **1000 → 2000**, because a floor that low bought headroom by making numbers unreadable at exactly the moment a raid asks for the most reading;
+folding repeats and evicting the least significant row are the tools for crowding. Measured at the heaviest case tried (90 ms cadence, 85% crits), the
+longer lives did not cost throughput — drops fell from 90 to 73 while landings rose from 133 to 150, because compressing time and dropping text were
+paying for the same thing. The floor is a pre-dial number:
+at the shipped `FctScale.Time` of 0.877 it reads as 1754 ms, and at the fastest setting the 900 ms `MinLifetimeMs` backstop takes over.
+
+The blowout's **collapse now runs on the hit's own fade** instead of a flat 700 ms (`CritScaleOutMs`, deleted), so size and opacity retire together: a big
+number never holds full size into its dim phase and never shrinks while still bright. The constant got both wrong at once, and specifically — at the 2800 ms
+crit life it was written for, whose fade works out at 614 ms, the shrink began **86 ms before the dimming**, so the last tenth of a second collapsed at full
+brightness; and because the window was fixed while every other blowout (a marked event, the same curve) lived on the lane's adaptive life, a special born into a
+jammed lane spent 700 ms of its 877 shrinking. The conveyor already keyed its collapse to the stretch of rail the fade spans; this is that rule on the clock the
+other styles use, which also means the swell-in (`CritScaleInMs`) and the deep 0.06 endpoint are the only crit-specific numbers left in the curve.
+
+Folding used to follow NAG's median idea instead: `FctMedianTracker` kept a rolling window per lane and a direct hit under half
+the lane's median was treated as routine noise and poured into whatever live number shared its lane. That is gone, and it went
+with summation rather than alongside it — the median answered "when is it acceptable to add this amount to somebody else's
+number", and once a fold can only collapse identical values there is nothing left to permit. It also refused the case players
+actually ask about: two 2,040s sit *at* the median of a lane that deals 2,040s, so the repeat was shown as a second number
+while five identical DoT ticks merged happily. (`periodic` DoT/HoT ticks still always fold; healing never does.) Reintroducing
+a threshold means bringing the tracker back — see the counted-ignore-tier idea in `local/fct-implementation.md` §12 F4, which
+is where a median-relative cut belongs, because it discards on purpose and has to say so.
+
+### Text sizes, and the reserve they imply
+
+The first pass used web-scale type, and every tier went up by at least two points once it was looked at how it is
+actually read: across a game window, in peripheral vision, while moving (`FctStyle`: dealt 34 / taken 32 / healing 28 /
+crit 40 / labels 24 / smallest numeric tier 23). The *ratios* were sound from the start, so treat an absolute size as a
+presentation decision and a ratio as a design one.
+
+Bigger type also made an existing bug impossible to miss: `FctHitState.Y0` is the **top** of the value text, and layouts
+that reserved one em ran descenders and the entire source line off the bottom of the overlay — permanently, because
+incoming hits travel downwards and spend their last seconds against the bottom edge. Every vertical bound now reserves
+`FctLayout.TextHeight(hit)`: value height (`TextHeightFactor`), plus the source line's height when the hit carries one,
+and nothing else: no shipped style draws above its measured font (the crit class carries its size in the font and swells in from below), so
+this is a leading factor rather than a peak-scale envelope. It is a factor rather than measured glyph metrics for the same reason
+`EstimateTextWidth` exists: bands are computed at spawn, before any backend has built text. `FctLayoutTest`
+pins it in both region schemes, with a source line present and at crit scale.
+
+### Procs are subordinate by tempo and row, never by size
+
+A proc is not the number anybody aimed at: item and spell procs fire on their own schedule, several times a pull, arriving
+on top of the swing or cast whose timing the player is reading. The first answer was to shrink them — `ProcSizeFrac`, 0.78,
+turning 34 into about 27 — and looking at it again that was the wrong instrument. A smaller glyph says *this is less important
+information*, which is true of a DoT tick and false of a proc: the proc did real damage with its own name on it. What actually
+separates the two streams is **when and where**, not how big — so procs wear their lane's full size, and subordination is left
+to the two rules that read as urgency rather than as rank: a shorter tempo, and a different row.
+
+The split of size into two dials is what made the reduction visible for what it was. Once the panel asked for *text size* beside a new
+*crit size*, "0.78 × normal" became an answer to a question the player never asked — there is no proc dial, and could not be, so
+a hidden per-kind multiplier was a fourth dial in nobody's settings.
+
+Row does the separating that size used to claim: procs also start in a different row of
+their band: `FctLayout.ProcInsetFrac` (0.15) moves them further *out* from the protected strip — my procs higher up, procs
+landing on me lower down — so the two occupy different rows of the same band and the eye can ignore one while reading the
+other. Being a share of band depth it is clamped by the band ends, so a small overlay loses separation before it loses text;
+a test stacks every combination on a 420×300 canvas to keep that true.
+`FctMotion.ProcTimeFrac` (0.7) then shortens the **whole** tempo rather than only its tail - travel, hold and fade
+together - so a proc is gone shortly after the hit that provoked it instead of hanging there while that hit fades away.
+A choreographed style scales as a unit for the same reason: shortening its life without its motion would run the arc
+in slow motion. Where the style IS a shared rail though, the discount stops: on arc and straight a proc crosses at
+exactly its lane's beat, because there the common rate is the whole reading instrument and "same speed as the column"
+outweighs "gone sooner" - split mode treats a proc as an ordinary value (measured: one scroll rate for hits, procs and
+words alike, whatever the font). Fountain keeps the full tempo discount, which is where quick reads as spam exactly the way
+the log's own noise should.
+
+A crit proc still takes no tempo discount: `FctIngest.ApplyProcTempo` tests `Blowout`, because a proc crit is the biggest single
+number in the log and running the loudest event on the shortest clock would waste the pop. The old "no shrinking a crit proc"
+carve-out went with the size rule itself — there is nothing left to exempt — and the test that pinned it now asserts the plainer
+thing: a proc and an ordinary hit of the same lane are drawn at exactly the same size, font and source line alike.
+
+What makes this legitimate rather than a guess is that a proc is a **fact** about the record rather than an interpretation
+of it: `DamageLineParser` assigns `Labels.Proc` by looking the spell up in `data/procs.txt` (EQ's own proc list, loaded in
+`EQDataStore`), not from how a line happens to read. The flag travels on `FctHitCommand.Proc` because it cannot be
+recovered downstream - by the time a canvas sees a hit it has a number, a lane and an ability name, none of which say why
+the number exists. Same reason `Periodic` is carried as a flag instead of being guessed from a spell's name.
+
+The simulation streams include a proc stream which reuses the ordinary spell names on purpose: the same word appearing at
+two sizes side by side is what makes the treatment visible, rather than comparing a proc against some other ability.
+
+### Smoothing, where animated text actually costs
+
+- **Easing is smootherstep** (`6t⁵ − 15t⁴ + 10t³`) rather than ease-out-quad. Ease-out-quad leaves at full speed, which
+  is what made a number look thrown onto the screen; smootherstep has zero velocity *and* zero acceleration at both
+  ends, which is what "floated" means. The horizontal arc uses the same curve so the path cannot bend oddly mid-flight.
+- **Skia's antialias flag defaults to off in SkiaSharp 3**, and every paint in `FctSkiaCanvas` draws glyphs or the
+  blurred crit halo, so it is set explicitly: without it a 34 px number has staircase edges.
+- **`SKFont.Hinting = None`, `SKFont.Subpixel = true`.** Hinting reshapes a glyph according to which pixel rows it lands
+  on, so text that drifts a pixel per frame silently redraws its own outline every frame — the crawl people describe as
+  jitter even though the position maths is continuous. Without subpixel positioning Skia snaps each run to a whole
+  pixel, quantising exactly the motion `FctMotion` interpolated. Both settings are right for moving text and wrong for
+  a static document, so they are commented rather than obvious: do not tidy them back to defaults.
+- Pacing counts whole ticks instead of comparing elapsed time, for the reason given in "Raster at most 60 times a
+  second": at exactly 60 Hz the old threshold skipped frames on ordinary jitter and produced an alternating cadence.
+- **Both ends of the fade are eased.** A linear ramp changes slope abruptly at `fadeStart` — steady, then suddenly
+  dimming, then gone — and a linear start is a pop. The trade is a slightly steeper mid-fade, which reads as the text
+  holding up and then dissolving rather than draining away.
+- **A folded row changes its face only when something folds in.** The first design counted the total up, which meant
+  re-measuring glyphs every frame; letting the widening number widen `ValueWidth` too widened the clamp band `ArcedX` reads,
+  so the row drifted sideways as it climbed and looked unstable. Counting was dropped rather than pinned — a folded row shows
+  one face value plus a hit count (`FctText.FormatHit`'s `×N`, asked for by `FctIngest` when a duplicate arrives) — so the
+  width is measured once per visible change and nothing chases it.
+- **The crit halo is shaped like the text it glows behind.** Its sprite is rendered with the same `Hinting = None` as
+  the crisp pass; a hinted sprite under unhinted glyphs puts the bloom a fraction off the number.
+
+### The one grammatical rule on the source line
+
+`FctManager.DisplaySource` singularises the attack verb ("Crushes" → "Crush") for melee records **and** for the
+zero-damage evade lines, because `DamageLineParser` fills `SubType` from `"X tries to crush Y, but Y dodges!"` even
+though `Type` carries the label there. Miss that and the same swing reads "Crushes" beside DODGE and "Crush" under its
+number — invisible in a log file, obvious in peripheral vision. Nothing else is ever conjugated: every other `SubType`
+is a spell name, and proper nouns keep their letters (`Crown of Stars` is not `Crown of Star`).
+
+### Click-through and persistence
+
+In game the overlay must not eat clicks or take focus, so `FctOverlayWindow` runs layered plus
+`WS_EX_TRANSPARENT`/`WS_EX_NOACTIVATE` while locked — the same recipe as the timer, text and toolbar overlays: read
+the extended styles with `NativeMethods.GetWindowLongPtr`, set or clear the bits, write them back with
+`NativeMethods.SetWindowLong` through `GetWindowLongFields.GwlExstyle`. Transparency itself is declared once in XAML
+(`AllowsTransparency`) and WPF does not rewrite those bits afterwards, so they are applied on `SourceInitialized`
+and on each lock toggle instead of from a window hook — re-writing them per mouse message costs a syscall pair for
+every hover over the overlay and buys nothing observable. Geometry persists through `ConfigUtil`
+(`FctOverlayLeft/Top/Width/Height/Enabled`) — written when a drag or resize is released, not by Save, because where you left the window
+is never ambiguous — and the overlay reopens at startup, locked, if it was open on exit. Lock state itself is stored nowhere (see
+*Two states*). The presentation switches — motion style (`FctOverlayMotion`), the three dials (`FctOverlayTextScale` for normal text,
+`FctOverlayCritScale` for crits and marked events, `FctOverlaySpeed`; multipliers
+rather than percentages because the file is somewhere a person may look, and speed rather than duration because that is what its dial measures) and
+the hide-below threshold (`FctOverlayThreshold`, stored as the plain number it shows) —
+persist through `FctOverlaySettings` and are written **only by the Save button**, along with `FctOverlayConfigured`, the one-time mark that somebody has
+actually chosen. The old `FctOverlayTimeScale` is still read once, inverted, when the speed key is absent; it is never written again. They are read by
+the overlay and by the simulation window so a freeze run and a spray
+run differ in nothing but the thing being compared. Being presentation-only, these apply immediately and need neither a lock nor a re-parse —
+which is the exception that proves the rule above: data-shaped settings have to be re-read by everything, and these are read once when a number
+is built. `FctOverlayMotion` also reads the old
+`FctOverlayFountain` boolean when its own key is absent: an upgrade should keep the choreography somebody had already
+chosen instead of silently resetting them to freeze, and because writes only ever use the new key the legacy entry fades
+out on its own rather than needing a migration.
+
+`MainWindow` mirrors the configure state so menu and window never disagree, entering configure mode calls `Activate()` so dragging is live
+immediately, and asking to configure while the overlay is hidden shows it first rather than doing nothing silently. The menu item unticking ends
+configure mode the same way Cancel does — settings back the way they were, overlay still open.
+
+`NativeMethods` exposes exactly two style vocabulary sets — `ExtendedWindowStyles` and `GetWindowLongFields` — and
+neither has a `WS_EX_APPWINDOW` member nor a plain `GWL_STYLE` accessor. Overlay windows stay toolwindows in both
+lock states, which is also what keeps them out of Alt+Tab; anything wanting app-window behavior has to add the
+constant deliberately rather than assume it is there.
+
+### What is deliberately not here yet
+
+- Party-wide and other-players' heals: fed only when group configuration exists to scope them.
+- Resist percentages as data: the parser reports partial resists as reduced totals (which display correctly) and full immunity as
+  `Labels.Invulnerable`; there is no "resisted 75%" record to show, so nothing is invented. Full resist *lines* do now reach the overlay
+  as the word `Resist` — `MiscLineParser` already recognised and stored them (`Restless Tijoely resisted your Stormjolt Vortex Effect!`)
+  but nothing was listening; a new event carries the stored record to `FctManager`, which routes it exactly like a blocked punch — my
+  spell failed goes to the Missed lane, I resisted theirs to Defensive — because a punch that gets blocked and a spell that gets resisted
+  are the same piece of information wearing different grammar. The spell name rides along as the source line (the parser's "your pet's X"
+  quirk gets "pet's " stripped on the way); party mates' resists stay out, like the rest of the feed.
+- Per-character or per-lane configuration and a reduced-motion mode. Palette customization used to sit here too, on the
+  reasoning that colour is not load-bearing for reading the overlay — direction comes from region plus travel, and the two
+  classes that could be confused (my whiff vs a defence that worked) are separated by size and word, not hue. That
+  reasoning is exactly why the seven pickers shipped: if a restage can only cost comfort, it belongs to the player; the
+  one thing the colours tab did NOT relax is the separations themselves, which are carried by non-colour channels.
+- Real GPU presentation via `D3DImage` (see above).
+
+### The purple family: special attacks wear a glyph, not a bigger number
+
+Assassinate, headshot, slay undead, finishing blow, decapitation, mana burn and life burn are the seven
+moments in a fight where the log says *something happened beyond the number*. All of them are already in
+`HitRecord`'s modifier mask — except decapitation and the two burns, which arrive as spell names. Rather than the genre default of
+a bigger, brighter, differently-coloured number (which fights the odometer: a special that changes
+the width of a value is a special that breaks the column), each wears a small glyph hanging **outside**
+the value's right edge, and all seven share one colour. A family of seven colours would have turned the
+overlay into a rainbow and made the marks impossible to learn; one purple says "special" on its own,
+and the silhouette says which.
+
+- `LineModifiersParser.SpecialFor(mask, source)` resolves the mark once, Core-side, so the parser is
+  the only place that knows what assassinate looks like in a log line. Decapitation matches on the
+  spell name and can only be reached through the parser path — `FctManager`'s direct-damage build (a
+  resist with no underlying record) has a mask but no name, so it cannot produce one.
+- **The burns ride the name rule too**: *Mana Burn* (wizard) and *Life Burn* (necromancer) are logged as
+  ordinary spell damage, so a leading-name match beside Decapitation promotes them — every ranked variant
+  ("Mana Burn XX") rides the prefix, containment is not the match, and a name that merely contains the
+  spell stays plain. The demo cues wear their ranks for the same reason the rule does: it is what the log
+  line carries.
+- The glyph is **priced into the geometry, then excluded from alignment**: `FctHitState.IconAllowance`
+  is added wherever a row's sideways appetite is measured — the pop peak, the bow cap, the drawn half —
+  and is not part of `ArcedX`. That asymmetry is the whole trick: the number's right edge still lands on
+  the rail whether or not there is an axe beside it. A mark that nudged the digits sideways would have
+  been cheaper to implement and worse to read.
+- A mark is a member of the **big class** as far as presentation goes: written at the crit size dial's font **whether or not the log
+  also called it a crit**, and riding the blowout's size-independent effects — swell-in, halo, wider spray spread, top draw pass.
+  What it keeps from its birth lane is column and direction: an assassinate still scrolls in the damage-out column — big, on top,
+  purple.
+- The glyph itself is **punctuation, deliberately**: 48 % of the digit height with a two-pixel gap, because at the
+  first try it stood nearly as tall as the number with a six-pixel gutter and read as a caption beside the sentence
+  rather than an accent on it. Both are single constants in `FctStyle`; the geometry charges for them either way.
+- The arrow glyph is a **weapon, not a direction sign** — which took three render sessions to earn. The first headshot
+  was a triangle on a stick flying to the corner and read as UI furniture; players say *bow and arrow*, so a whole longbow
+  stood behind the shot next, and at the 16–18 px marks actually ship at, bow, string and arrow merged into one blob.
+  The diagonal quiver-flight icon collapsed into a checkmark, and so did the bow's second cameo: stood VERTICAL beside
+  a standing arrow it failed from a different angle for the same arithmetic — two objects side by side each get half a
+  silhouette, and half of 17 px is outlines eating the gap (the classical split-bow-around-the-shaft icon drew
+  beautifully at 150 px and collapsed into a wreath at 18). What survives: a rounded leaf-blade broadhead on a bare
+  shaft with two vanes swept back like real feathering — every part chunky enough to hold its shape in peripheral
+  vision, because at mark size an icon is a silhouette and nothing else (the bake-off rig rendered all of them beside
+  real `9,214`s to prove it). The first survivor flared its fletch to square shoulders wider than the head and read as
+  a trophy stand on a podium; the swept-vane redraw fixed the posture, and a slimmer redraw than that lost its strokes
+  at 16 px — "nicer" is allowed to mean thinner only down to the weight budget.
+- The burns' glyphs earned their shapes the same way, in the same rig. The **wizard hat** survives on a thick
+  brim and a bent tip — the straight triangle read as an arrowhead, then as party furniture — and its dark band
+  rides MID-CONE: drawn across the cone/brim joint it re-cut the silhouette into a horn on a pill. The **skeleton**
+  is what survived of "just draw a skeleton": anatomy at 16 px rendered as a lightbulb. A reduced bone figure — skull
+  mass, eyes, ribs as dark bands across one torso — read honestly enough but looked worse than the plain skull beside
+  real numbers, and the skull plainly belongs to the necromancer anyway. So **Life Burn owns the skull** and the
+  finishing blow moved to a **tombstone**: a broad arched slab on a flat ground footer — the footer is what keeps it
+  from reading as a round blob, since the stone has no eyes — with two dark engraving bars where the eyes would do
+  their work. Two eliminations got it there: a reaper scythe fused blade-and-haft into "a slash and a checkmark" at
+  shipped size, and a sword driven point-first was the assassinate dagger's own silhouette family. One glyph per
+  event again, which is how the set wanted to be drawn.
+- Marks **never fold**, in either direction. A marked row is out of folding as a target because it blows out like
+  a crit, and `FctIngest` also compares `Special` so an incoming mark cannot quietly fold into a plain row of the
+  same number. The alternative — an assassinate swallowed into `×3` on a plain Backstab, or two identical marks
+  collapsing to one count — is invisible data loss on exactly the events worth seeing.
+- Glyphs are vector paths on a 24-unit grid rather than PNG assets: they scale with both size dials,
+  need no new deployment files, and the cut-out details (ghost eyes, skull nose) can be forced to the
+  outline colour independently of the fill.
+
+### Accumulation: the knob we built, tried, and deleted
+
+The overlay has collapsed duplicate hits since the first ingest engine — one number reading "412 ×6" instead of six 412s,
+keyed to lane, side, kind, ability and *printed* value so the count is a fact. For a while this week it also had a switch:
+an "accumulation" checkbox (settings.ini `FctOverlayAccumulate`, default off) with the argument that compacting somebody's
+fight without asking was the wrong shape for a feature about what they see. Played for a day, the verdict came back the
+other way: nobody wants the second row of an identical hit. The knob is gone — checkbox, config field, ini key — and
+duplicate collapse is unconditional again, which is also what MSBT-class overlays ship. The dial for "I want to see less"
+already exists and is honest about it: that's THRESHOLD, and it counts what it hides.
+
+What the knob's short life did settle is two policy wideners the playtest actually wanted, kept after the switch died:
+
+- **Crits collapse onto crits.** They used to refuse folding outright, which meant a crit storm could only overflow into
+  the drop counter. Identical crits now stack honestly — every crit lives in a pool lane of its own, so plain numbers can
+  join a crit stack (or receive one) by construction, not by another key clause; a taken crit still never joins a dealt
+  one because whose-story was already in the key. The overload test survives as what real storms are: differing crits
+  (900, 1.2k, 1.4k…), which nothing on screen may take, counted when the cap bites.
+- **Words collapse too.** Four identical evasions are one fact said four times ("Miss ×2"), and a word carries no value,
+  so the face-value rule that protects numbers has nothing to guard — words fold where numbers need the printed-equality
+  clause. Numbers and words still never fold across kinds: two sorts of fact keep separate rows.
+- **Never summed.** The value on screen is always one real hit's; only the count moves. (Asked again during the knob's
+  trial whether players want literal totals — "642k" for two 321k hits — the answer was no: there's no need to literally
+  add numbers together, and an amount no single hit landed for is exactly what the original design refused. The row says
+  size-of-one and how-many, every claim on screen stays a fact.)
+
+Tests moved with the deletion: the opt-in lines came out of five files, `CritOverloadIsCountedBecauseCritsNeverAbsorb`
+became `…WhenTheCritsDiffer`, the crowded-lanes word cadence went from alternating to eight distinct words (alternating
+identical words now correctly collapse), and `FctAccumulationTest` lost its two door tests and kept the shape: duplicates
+print once with a count, face value frozen, crits only onto crits, words onto words, heals and marks never. 1081/1081.
+
+### The centre gutter: forty pixels reserved for what the player is looking at
+
+Split mode's halves used to meet exactly at the middle of the overlay, which put left 2's right edge and right 1's left
+edge — the two lanes a fight actually lives in — directly on top of the spot where the target frame sits. The user's
+sentence for it: "that's where you should place the NPC." And long labels made it worse rather than better: FitSource
+budgets a label from spine to region wall, and when the wall was dead-centre, an inward-reaching `(Long Spell Name)`
+printed across the player's own target.
+
+Split halves tile the track minus a centre gutter (absolute pixels — forty after the first day's play asked for more
+air; it began at 20): left ends at (W−G)/2, right starts G past it. The width is a dial since — the LAYOUT row
+`center gutter` (settings.ini `FctOverlayGutter`, 0–800 px), because the ultrawide crowd wanted the band wider and the
+wall-to-wall crowd wanted it closed; forty remains what an unset config draws, and every stage clamps its own ask to
+four fifths of its width, so a number chosen on an ultrawide still tiles honestly in a postage stamp. Everything downstream derives from that one
+measure, so the gutter cannot exist in geometry and not in labels: spines shift equally outward (right 1's slot sits a
+hair further from the seam, which is still "beside the middle, near the fight"), lane rects and their configure-mode
+outlines show the empty band, and label walls — which ARE region walls — now stop long words short of the centre
+instead of printing over it. Bands never asks; its protected region is the horizontal strip, not a column. Tests moved
+to gutter-aware expressions (Half/Seam computed from the shipped default) rather than new magic numbers, 1081/1081.
+
+The same pass gave the demo switch a memory: SampleData saves to settings.ini like anything else, because "don't play
+sample numbers, I'm laying this out over my actual raid" was an answer that had to be re-given every session, which is
+the definition of a setting wearing furniture's clothes.
+
+### The bow that ate the label: why a spell called "Desperate Renewal XIII Rk. II" shipped as "(Des)"
+
+The user's screenshot asked the question better than the code answered it: three lanes configured, right 2 freed, and
+the left-hand heal showing `+74k (Des)` with a visible acre of empty overlay between it and the neighbour's numbers.
+"Isn't there room for more of the label than we're displaying?" — measured, yes, and the culprit was not the label code.
+
+A diagnostic run at the screenshot's width said the true arithmetic: the rail parked at x=294 in a lane whose spine is
+168. Not jitter — the arc's **bow carve**. Spawn pre-paid for the outward bend by shoving the rail 126 px inward (the
+value box hangs left of the rail, and an outward vertex needs that room or it clips), which left every right-seated
+label `SideMax − rail = 33 px` of budget. The lane's air was all there; the name just wasn't allowed to spend it, and
+the floor cut produced a bare "(Des)" — three letters wearing no mark that anything was withheld. Two wrongs stacked:
+the shove broke the spine weld FctStage promises ("a lane's spine stays welded to its slot"), and the floor dropped the
+ellipsis precisely when the cut was most dishonest.
+
+Split lanes are private — there is no neighbour stream to dodge — so "outward" was demoted from law to preference and
+replaced by the **open hand**: a split column bows toward whichever side of its spine has more air (lane-decided, equal
+for every row), bands keeps the genre rule untouched. The rail holds its slot, the bend spends the leftover, and names
+inherit the lane: the diagnostic's heal row now draws "(Desperate Renewal XIII Rk. II)" whole at 147 px of label room,
+and where a lane truly cannot carry a name, the floor wears its mark too — "(Des…)", overshoot charged to SourceWidth so
+ArcedX tucks the rail back and the ellipsis never crosses a wall.
+
+Two pinned laws came out rewritten rather than broken, which is what measuring is for: `TheArcBowsToAVertex...` now
+asserts the vertex sits over the lane's open hand instead of "away from the middle" — that rule has since been retired and the test asks
+`FctLayout.BendDirection` for the sign rather than computing one, which is the same lesson one level up — and `ANameFollowsTheRoomItHas`
+compares NAME lengths where it compared label lengths — "(Glo)" growing "(Glo…)" as a column narrows is the cut mark
+appearing, not the name growing. 1081/1081; the real question was the screenshot's, and the answer was "yes".
+
+### Which way an arc leans: `out`, `left`, `right`
+
+Three words, and `out` is the one a file with no `FctOverlayArcBend` key means: each half bows away from the middle of the overlay. **left** and
+**right** stop consulting the lane and say which way, which is the answer for an overlay parked on one side of the screen. Saved as
+`FctOverlayArcBend`; the panel puts the item beside `shape` and shows it only while the shape is `arc`, because `line` has no curve to point anywhere and
+fountain's two shapes have no spine to bend (`ClampShape` keeps that promise, `FountainIsNeverHandedAnArcToLean` asserts it).
+
+`out` is also why the row alignment had to become a consequence of the lean rather than a constant (below): a mirrored pair cannot be drawn by two columns
+whose blocks both hang left, because one half's curve is spending the hand its own digits occupy.
+
+There was a fourth word until recently — `open`, meaning "ask the lane which of its own hands is roomier and spend that on the bend". It was not a rule
+anybody would have written down if it had not already been what the code did, and measured on its own merits it does not survive:
+
+- **fountain never heard it.** Bands is not a column layout and is never handed an arc, so the word addressed one scheme only;
+- **in split it could not hold a direction still.** One category per half, damage on the right: +99.5 at 900 px, +147.0 at 1280, then **-238.0 from 1440
+  up** — resize the window and the same column's arc bends the other way, because the answer is a consequence of lane width and rail reserve rather than
+  of anybody's taste. With heals left and damage right at 1920 it put **-319.6 / +319.6**, both halves leaning inward at each other across the gutter,
+  which is precisely what a player meant by "the arc goes the wrong way";
+- **and it was not even the better curve.** With the row turned to hang in the hand its bend spends (below), `out` bows 146.2 / 210.8 / 238.0 at those same
+  widths where `open` managed 99.5 / 147.0 / 238.0.
+
+So the word is gone rather than aliased, and a `settings.txt` written while it existed reads as the default instead of as an error — which is the entire
+compatibility debt a setting that never appeared in a release owed.
+
+What reading the code needs to keep is that the retired rule is still the one most of the surrounding arithmetic was written for: `Spawn` pre-pays a bow,
+`AssignTravel` caps one, and both were built when "which hand is open" was the only question. Fountain's law (every column bows away from the shared middle
+strip, because leaning into the neighbour's stream tangles it) is what `out` hands to split — the "arc away from my target frame" look most people mean
+when they say standard — and split had been doing the opposite of it by default since before there was a dial. `FctLayout.BendDirection` is now the single
+place that answers the direction, and it reads the word and the spine's side of the middle line, nothing else; `FctArcTest` asks *that function* instead of
+restating its arithmetic so a third copy cannot drift out of existence alongside it.
+
+### The lane has to pay for the lean: `FctStage.ParkForBend`
+
+Two of the words still on the dial drew nothing when they shipped — `left` looked like a straight scroll and `out` curved on one side only (and their
+predecessor `open`, since deleted, was indistinguishable from `right`). The reason is one-sided by construction: **a rail row is right-aligned** ("right edges ride the
+rail", `f3ba116f`), so its number — plus its words when they sit left or below — hangs LEFT of the spine. Every split column therefore keeps its own
+glyphs in its left hand and its free air in its right one. Measured at 1280x1080, one category per half: **448 px of air right of the rail, 0 px left of
+it.** Not "little": zero, exactly, always — `Spawn` pins the rail to `wall + max(RailReserve, valueWidth)` and `AssignTravel` then caps a bow against
+`rail − wall − max(RailReserve, valueWidth)`, the same expression subtracted from the same wall. A leftward bend was refused the very margin spawn had
+just created for it, so it collapsed to a straight line; rightward bends were capped by `valueRight`, which is 0 for a rail row, and got the whole lane.
+That is also why `open` looked like `right`: asked which hand is open, every column answered "the right one" — except in the arrangement the tests were
+written against, where damage sits in the *outer* lane at three quarters of its half (spine 1685) and has air on both hands, so the shipped answer comes
+out inward. The word was never stable because it reads the lane, and the lane depends on which column you gave the category.
+
+So a named direction is now a promise, and the lane pays: **`ParkForBend` moves a column off the wall it leans at** until the widest row it can roll fits
+there with the full bend on top, bounded by the lane's own walls. What it has to buy is `FctLayout.RailDemands` plus `FctLayout.LabelDemands`: the hand the
+block hangs on owes `RailReserve()` (the widest block the column can ever be asked to draw, mark included) and the bare hand owes nothing; then the seated
+label's floor is added to whichever hand that seat draws on. Nothing in either bill comes from the arriving row. Measured after that first fix at 1280, one
+category per half: `out` parks the healing column from spine 155 to **375** and draws **-210.8** where it used to draw 0.0 — before the row learned to turn
+around; see below for what it costs now.
+
+That worked, and it was buying the wrong thing: it paid in column movement for air the row itself could have vacated. See the next section.
+
+Three rules keep that from becoming the park-shove that once put a column out of line with itself (`75e2992a`, which moved the rail *per row* and starved
+every right-seated name to `"(Des"`):
+
+- **the shift is a property of the lane**, never of the arriving number — slot, lane rect, `RailReserve()`, `LabelDemands` and the bow share are all
+  column-level facts, so a `7` and a `999,999` on one column still share a rail and trace one path (`EveryExplicitLeanDrawsItsFullCurve`,
+  `APaidForLeanIsTheSameCurveForEveryRowOnTheColumn`). This was a law stated rather than enforced until `out` became the default: with `open` parked nothing,
+  so nobody ever ran the park. The day the default moved, `ACritAndItsNeighbourShareOneSpineAndOneBend` failed at **206 vs 194** — `RailDemands` had been
+  asking the arriving `hit` for its measured `ValueWidth` and `IconAllowance`, which priced a crit's column further off the wall than the parry below it.
+  The signature is now `RailDemands(bool hangRight)` precisely so a row cannot be passed to it;
+- **a rail row takes no origin jitter.** `FctMotionStyles.IsRail` styles are conveyor rows and the conveyor pins every one of them to `SpineFor`, so nothing
+  shipped was scattering sideways — but a caller that spawned a rail row directly got a start point within a blowout's jitter of the spine, levelled back
+  onto it by the clamp band, which is how "one rail for the column" was passing by accident rather than by construction;
+- **every lean on the dial pays.** There is no "the layout's own answer" branch left to exempt, which is why `ParkForBend`'s gate asks only about mode and
+  style. The visible price is that a column sits further from the edge it leans away from, and its label hand shrinks by what the bend borrowed — at 1280
+  with two columns on a side, the healing column's right-hand air goes 137 px → **32 px**, so names there get cut sooner. That is the trade, not a bug; if
+  it bites, narrowing the bow is one constant (`OutPaysTheParkItNamed` pins what the debt buys);
+- **a lane too narrow to pay keeps its column where it stands and draws what fits.** At 700 px split into columns, one rail reserve (~156 px at the crit
+  ceiling) is most of the column: no park exists, and the answer is a very short curve — never a sign flip, which would hand one column two shapes
+  depending on how lucky its digits were.
+
+Rows in flight keep the bow they were born with, for the same reason a resize maps an existing bow instead of recomputing it: the vertex is arithmetic from
+the spawn, and re-bending mid-flight tears one number's path in half. Bands takes none of this — it pre-pays its bow at spawn (`FctLayout.Spawn`), and
+could not be handed an arc anyway (`ClampShape`, asserted by `FountainIsNeverHandedAnArcToLean`).
+
+### Turning the row around: `FctHitState.HangRight`
+
+The park above worked, and a reader pointed out that it was buying the wrong thing: *"could we change rows to be left aligned when arcing out to the left?
+Basically align the row as needed for the arc options, leave straight as is."* Right-alignment exists so a column is an odometer — ones digits under ones
+digits, which is the one text alignment anybody who reads parse numbers wants — and nothing in that requirement says which side of the rail the digits sit
+on. Turn a left-leaning column around and its numbers line up on their **left** edge instead, in the exact hand its own curve wanted.
+
+One flag, stamped before the spine is asked for (`FctLayout.Spawn`, and in `FctStage.SpineFor` too so a conveyor row pinned at its column's mouth agrees):
+
+- **`BlockFromRail` builds outward/inward and maps them by the hang.** Everything downstream already reads that one function — Spawn's reserved reach,
+  `AssignTravel`'s cap, `ParkForBend`'s debt, `FitSource`'s budget — so the swap propagates instead of being re-derived four times;
+- **`FctMotion.ArcedX` converts rail→centre the other way** (`rail + ValueWidth/2` rather than `rail − ValueWidth/2`), and that is the entire drawing
+  change, because the canvas places every glyph from that centre: the halo, all three label seats, the pop pivot. A turned row keeps its internal
+  arrangement exactly — a right-seated name still sits right of its amount — and only swaps which side of the rail the whole arrangement stands on;
+- **the special-event mark is the one exception**, since it hangs outside the number's *outer* edge (`FctSkiaCanvas.DrawMark`): turned rows put it on the
+  right, which is the side `BlockFromRail` charges `IconAllowance` on. Drawn box and reserved box stay one box.
+
+Who turns: an **arc** in **split** whose dial leans left of its rail (`left`, or `out` on the left half), because that is the only case where the digits
+were standing in the hand the curve needs. `line` never turns — it has no lean to make air for, and its exact geometry is the one every player already
+knows, so it draws the shipped right-alignment under every word (`AStraightRailKeepsTheShippedAlignmentUnderEveryLean`). The consequence worth stating out
+loud: on `out`, the two halves are aligned *differently from each other* — that is what a mirrored pair means once the curves are equal, and every row inside
+one column still shares one edge (`ALeftwardLeanTurnsTheRowAround`, `OutHangsEachHalfOffTheHandItsCurveLeavesFree`).
+
+Measured at 1280x1080, one category per half (spine / hang / bow), current code:
+
+| dial | damage column (right half) | healing column (left half) |
+|---|---|---|
+| `out` (default) | 1061.2 · hangs left · **+210.8** | 218.8 · **hangs right** · **-210.8** |
+| `left` | 1115.6 · **hangs right** · **-210.8** | 218.8 · **hangs right** · **-210.8** |
+| `right` | 1061.2 · hangs left · **+210.8** | 164.4 · hangs left · **+210.8** |
+
+and at 1920 the turned columns sit at 1685.0 (`left`) and **327.6** (`out`/`left`, was 484 under the reserve-sized park) for the same ±319.6, with `right`'s
+unturned healing rail still on its slot at 235.0 (`OutPaysTheParkItNamed` pins the 1920 quartet so a change to slot, reserve, bow share or hang shows up as a
+number in a failing message instead of as a quiet shift in where the numbers live). So the row turn costs the column *less* movement than the park alone did
+and buys the same depth, because `RailDemands` leaves a turned row nearly nothing to pay on the hand it bends at: `out`'s healing rail parks at **218.8**
+instead of 375 for its full **-210.8**.
+
+### A name and a lean want the same pixels, so the lane buys both
+
+Making the fixture carry source names — as ingest does, `FitSource` right after placement — turned up a bug older than any of the above: the cap sizes a bow
+against the **amount** (so all rows of a column bend identically) while `ArcedX` clamps against the whole block **including the words**, so a name standing
+in the lean's path had the bend taken out of it at draw time, *row by row*. Measured at 1024 px, one column per half, right-seated label: the vertex drew at
+**959.7** of the **1016.0** the column was given — 56.3 px of a 153.6 px bow simply absent, and absent by a different amount for `"(Crush)"` than for
+`"(Ethereal Fire XIII Rk. III)"`, which is one spine drawing two paths.
+
+`FitSource` now charges the rooms it cuts against: each hand loses what the bow spends there, so names are trimmed to what the drawn curve truly leaves.
+That was the whole answer for one build, and it turned out to be too generous to the curve: measured with `out` as the default at 1280 with right-seated
+labels, **0 of 234 live row-sightings kept a name at all** — a mirrored pair spends a hand on every half, so there was always a column whose seat stood in
+the bend, and the fix had been to delete the annotation. An arc that eats the log line is not worth drawing, so the room is now bought **before any name
+exists**, by `FctLayout.LabelDemands`: placement adds "`(00…)` at this lane's source size, plus its gap" to the demand on the hand the seat draws on, in
+`ParkForBend`'s debt and in `AssignTravel`'s cap alike. Every row keeps its name (cut to what its hand truly has — `(Probe)` arrives as `(Pro…)` where the
+lean owns that seat and whole where the lean goes the other way) *and* every row bows its full distance, at every width from 900 up (`ANameAndALeanBothGetRoom`).
+
+Both bills are column-level on purpose: they read the seat, the font and the dial, never a row's name, so reserving a label's floor cannot make one row curve
+differently from its neighbour. `FitSource` still holds the drop as a last resort — it fires only when the two measurers disagree about the room (the canvas
+has real glyphs where the spawn pass had an estimate), and the alternative, letting words stand and having `ArcedX` take the bend out per row, is the bug this
+section opened with. A column with no lean keeps the floor-plus-ellipsis answer exactly as before, where the rail's own clamp absorbs the overflow, so `line`
+and every non-arc label are untouched.
+
+`FctArcBendTest` pins the lot: that the vocabulary is **three words and no more** (`EveryLeanWordIsThreeWordsNoMore` — a fourth enum member would be silently
+looped over by every sweep in the class, which is how a retired answer comes back to life), that absent/junk/`open` all read as `out`, the mirrored signs *and
+mirrored depths* of `out` at 900/1280/1920/2560 measured against the lane's own `FullCurve`, the **full depth** each word draws on both one-column and
+two-column halves (the guard that was missing — every older assertion read a sign, and a bow clamped to exactly zero passes "not positive"), which hand a row
+hangs on in every word, the parked spines at 1920, and a sweep over widths × tiling × **every label seat** that asserts the **whole drawn box** (not the
+centre) inside `[SideMin, SideMax]` across twenty-four steps of every flight *and* that the vertex lands where the column's bow says it should. The two deeper
+ones exist because the shallower ones passed while the feature was broken: box-not-centre catches a mirror that keeps a centre honest while its digits cross a
+wall, and vertex-depth catches a curve silently eaten by a label.
+
+## Damage meter setup window
+
+Configure used to be a form painted on top of the thing it configured: pressing the cog swapped the live meter for a
+preview instance whose face carried eleven controls, three dropdowns deep, with Save/Cancel/Close buttons that enabled
+themselves only after something moved. The FCT panel had already proved the better shape — the overlay stays nothing
+but numbers while a companion window holds every decision — so the inline panel is gone and `DamageMeterSettingsWindow`
+took its job: two accordion sections that each answer one question — STYLE (thin bars, font size, rows, then bar color
+and highlight) and OPTIONS (hide other players, show % damage, streamer mode, class filter, crit rate, reset) — Save and
+Cancel as the entire exit vocabulary, everything previewed live on the sample stage and nothing written to ini until Save.
+
+The staging rides a `DamageMeterConfigState` copy that `Load()`s with exactly the overlay constructor's guards, so
+setup always opens on what is on screen. The overlay grew three internal verbs — `PreviewMeterState` (apply without
+persisting), `CommitMeterState` (apply, persist the same ini keys the old panel wrote, hand back to the game) and
+`DiscardMeterSettings` (just end: MainWindow reopens a live meter that reads the untouched values back off disk, so
+discarding restores itself and no undo code exists). The `_current*` fields stopped being half-state/half-control —
+rows, font, mini bars, percent, streamer and both colors now have working-set fields the Update methods maintain, and
+the update tick reads those instead of asking a ComboBox that no longer exists.
+
+Two deliberate inherited oddities. Geometry stays out of the staged object: dragging and resizing the stage is the
+geometry editor, and Save captures whatever rectangle the stage ended on (the `heightRectangle` measuring line is all
+of the old panel that survives). And Save closes configure rather than lingering — the old form's three exit buttons
+enabled and disabled in a dance around each other; here every change is already visible two inches away on the stage,
+so "keep these" and "walk away" are enough words.
+
+Placement follows the companion conventions: the window docks right of the meter when the work area has room and left
+when it doesn't, clamps into the screen, moves by the stage's drag delta so a pairing the user chose survives being
+moved, and closes with its owner automatically because `Owner` says so. The bar pool rebuilds only when the row count
+actually changes — measured while wiring: previewing every color-picker stop through `UpdateMaxRows` recreated and
+reseeded every `DamageBar` on each intermediate stop, which is a flicker the player never asked for.
+
+## Combat event emitters
+
+The damage meter briefly carried an event ribbon under its target row; the UI was withdrawn (a feed wants its own
+surface and design, not leftovers bolted under a ranking list). What remains is only broadcasting: parsers fire
+`DamageLineParser.EventsNewDeath` and `MiscLineParser.EventsNewMezBreak` alongside the existing taunt event wherever
+those records already hit storage, and `DamageRibbon` (Core) keeps the tested wording rules - mez break names its
+breaker, players/pets killed read as a will or a plain death, named pets shorten to their personal name
+(`Puksu`, never `Sancus`s pet Puksu`), generic unnamed pets and mob deaths never speak, taunts land on success only,
+and `PlayerRegistry.IsVerifiedPlayer` answers the player question behind a settable seam. Nothing subscribes at
+startup; whoever builds the real feed takes it from there.
+
+## Instrumenting the UI thread
+
+Reported often, impossible to reproduce on demand: the combat numbers stop for a second or two in the middle of a raid, then carry on
+without a restart. That shape is not a leak and not a crash — it is somebody occupying the application's one UI thread, and this
+application draws everything on that thread: the overlay's raster and blit (`FctSkiaCanvas.OnRender`), the damage meter's once-a-second
+bar rebuild (`DamageOverlayWindow`), every trigger text overlay (`TextOverlayWindow`, 150 ms per tick), Syncfusion grids
+(`FightTable`) and open charts, and the `settings.txt` write on the main window's half-minute timer. Any one of them holding the thread
+stops all the others, so the report a player files always names whichever window they happened to be looking at. The instrumentation
+exists to answer the question the report cannot: whose second was it.
+
+It is deliberately not a profiler. A profiler answers once, on the machine running it, and never on the one where the hitch happened;
+this lives in the product, costs tens of nanoseconds per instrumented span, and leaves its evidence in a log file that is still there
+the next morning. (Deep profiling is still available from outside — `dotnet-counters monitor -p <pid>` for live GC and thread-pool
+numbers, PerfView or WPF ETW traces for frame-level detail — none of it required, and nothing here depends on it.)
+
+### One watchdog on the thread, not one per window
+
+`UiBeatMonitor` posts a beat to the dispatcher from a pool timer. A beat that has not run after `DefaultStallMs` means the UI thread is
+somewhere else for that long, and the line it writes says what was open and which named spans were inside at the time. Instrumenting
+only the overlay would have printed an innocent "my paint took 1.2 ms" beside every freeze, which is a report with no answer in it.
+
+Four decisions in that design are load-bearing:
+
+- **The beat goes out at `Render` priority**, which is 7 on the scale WPF actually uses — `Send` 10, `Normal` 9, `DataBind` 8, `Render` 7,
+  `Background` 4 (where a `DispatcherTimer` fires by default), `ContextIdle` 3. That is above the band which starves while a window is being
+  dragged or resized, so dragging an overlay does not read as a stall, and below ordinary queued work, so a late beat's number includes time
+  spent behind work the player was also waiting for. It is also why a stall line naming `in progress nothing` has a mundane reading:
+  something outside this process's own work had the thread.
+- **A stall is counted where it is detected**, on the pool thread, not on the beat that closes it. The episode a process never recovers from
+  is precisely the one with no closing beat, and a counter that only moves when things get well again reports a clean session for the worst
+  freeze of the night.
+- **Detection happens while the process is still stuck**, on the pool thread, and again when the beat finally arrives. If the UI thread
+  never comes back the log still holds everything known at the time; waiting only for the resumed beat loses exactly the worst case.
+- **Gaps longer than `SleepGuardMs` (30 s) are discarded.** A laptop lid is not a hitch, and reporting one trains the reader to ignore
+  the lines that matter.
+
+Those priority numbers are also what make `UiBeatMonitorTest` work, and they were got wrong the first time. The test ends its message loop
+by re-posting a budget check; queued at `Normal`, that check won against the `Render` beat when a blocked sleep finished — the loop returned
+before the beat that measures the stall ever ran, and the blocked-dispatcher test reported nothing while the watchdog was working correctly.
+So work queued by a test sits below `Render` (`ContextIdle` for the busy chain) and the pump's own check between them, which is the only
+arrangement where both the beats and the end of pumping are guaranteed their turn. The numbers above read off the reference assembly rather
+than from memory for that reason.
+
+Heartbeats (one Info line every 20 s: window length, what was open, worst beat delay, render mode, GC deltas and allocation rate, and the
+cost table of instrumented spans) are written only while an instrumented surface is open. They exist to explain overlay stalls; a build
+with no overlay running has nothing to explain, and the log rolls over at a few megabytes with game-data errors sharing it — a heartbeat
+that pushes out last night's stall line is worse than no heartbeat. Even that is opt-in now: see "Off unless asked" below.
+
+### Off unless asked (`PerfReport`)
+
+Everything the instruments say leaves through **`PerfJournal`**, and `PerfJournal.Enabled` is the door. Normal use leaves it shut — `PerfReport=True` in
+`AppData\config\settings.txt` opens it, and `Debug` implies it — because the cheapest thing the watchdog does is cost 90 log lines an hour saying nothing is
+wrong, and a player's complaint has to share that file with them. When the answer is off, `App` does not start `UiBeatMonitor` at all: a watchdog with nowhere to
+report is only the timer it posts on, plus a `GC.GetGCMemoryInfo()`/pause-delta poll every twenty seconds.
+
+The switch controls **speech, not measurement**. `PerfCounters` still counts (interlocked adds on paths that were already touching those fields), and `GcTidyUp`
+still hands memory back at its three chosen moments because that is a feature rather than an instrument. Two consequences worth knowing before reading a log:
+
+```
+UI perf reporting on: beat every 20 s, stall threshold 1000 ms
+```
+
+- That line is the first thing written when the instruments are on, so silence in someone's log means either "watched and clean" or "nobody was looking", and only
+  their `settings.txt` says which. Ask for it before asking about a missing stall line.
+- Nothing is throttled while the journal is closed, so the first offender after it opens is reported immediately rather than waiting out a silence that accumulated
+  unread (`PerfJournalTest` pins both halves of that, along with `Enabled`'s default).
+
+### What a name means, and where it comes from
+
+`PerfCounters` holds three shapes of entry under one reporting table: timed spans (`Begin`/`End`, count + average + worst), counters
+(`Note`, "how many") and levels (`Gauge`, "how much right now"). Names are lowercase dotted, prefixed by the surface they belong to, and
+the prefix is also how a stall line reads: `in progress meter.loadstats 812 ms` says which window ate the second. What exists today:
+
+| name | shape | what it covers |
+|---|---|---|
+| `fct.pump` | span | a render tick that is not rasterizing — prune, demo, DPI check (its duration is also published as `LastFrameMs`) |
+| `fct.paint` | span | a whole `OnRender`: clear, every glyph pass, both copies into WPF |
+| `fct.feed` | span | the overlay window draining its queue into the canvas — per-record work on the UI thread |
+| `fct.bake` | count | halo sprites baked this window (once per distinct crit string, not per frame) |
+| `fct.surface` | count | render-surface reallocations; each one also logs its size in megabytes |
+| `fct.hits`, `fct.queue`, `fct.drop` | level | live hits on the canvas, records waiting in `FctManager`, and the lifetime sum of everything the overlay turned away (canvas refusals plus queue discards added together) |
+| `fct.dropLive` | level | how much of `fct.drop` was refused **while the canvas was still being handed frames** — text that could have been read. The number that decides whether a drop count is a bug report or a browser sitting on the overlay |
+| `fct.dropQueued` | level | the part of `fct.drop` that never left `FctManager`'s queue (age-out and cap). A level for the same reason as the two beside it: the per-window `fct.dropStale`/`fct.dropCeiling` counters can be displaced off the line, and an absent counter proves nothing |
+| `fct.backlog` | level | the deepest a lane's arrival queue has been all session (`FctConveyor.PeakWaiting`, a lifetime high-water). Read against `BacklogCap` (12), it says whether more room is the fix or the losses came from elsewhere |
+| `fct.dropMax`, `fct.dropCrit` | level | the largest number ever refused, and how many refusals were crits. A count cannot say whether anything was missed — a saturated rail turns away its newest arrival whatever that is — so these say what the losses cost. `FctOverlayWindow` prints the same worst figure in the overlay's own stats row |
+| *(log line)* `FCT refused its largest number yet: Flurry 3200300 crit` | once per advance, 5 s gate | the same refusal **named**. A bare integer cannot be chased down: a face value no spell in this game produces is either a line parsed into a number it should not be, or a lane fed the wrong figure, and the ability name is which. `FctIngest.WorstDropText`, printed by `FctOverlayWindow.OnCanvasFrame` |
+| `meter.build` | span | the stats rebuild under `StatsLock` — **registered off the UI thread**, see below |
+| `meter.loadstats` | span | rewriting every bar in both meter lists, on the UI thread, ten times a second |
+| `text.render` | span | one trigger text overlay redrawing its blocks |
+| `trig.timerTick`, `trig.timerBar` | span | the two UI-thread passes of a trigger timer overlay: rewriting every visible bar's text and progress from the 75 ms loop, and the pass that adds and collapses bars when what is firing changes |
+| `trig.timerBars` | level | `TimerBar` elements the overlay is holding, collapsed spares included — the divisor for the two spans above |
+| `trig.logGrid` | span | the refresh `TriggersLogView` asks its grid for; nearly free when the grid already sorts by time |
+| `trig.logReset` | count | whole-collection invalidations reaching that grid. Each one tells WPF nothing can be done incrementally, so a bound grid rebuilds and re-sorts itself whether or not anything asked |
+| `trig.logBatch`, `trig.logEntry` | count | trigger-log appends in the window and the entries inside them (**off the UI thread**): how often any bound grid must reload, and how many rows it has to sort |
+| `app.voices`, `app.triggerdb`, `app.mainwindow`, `app.triggmgr`, `app.firstshow` | span | the startup phases that run on the UI thread: voice load, trigger database, main window construction, trigger manager, first `Show` |
+| `ui.openlogfile`, `ui.pickfile` | span | opening a log file (restore at startup included), and the modal file dialog inside it |
+| `fct.dropLane`, `fct.dropConveyor`, `fct.dropStale`, `fct.dropCeiling` | count | numbers that never reached the screen, split by cause; their lifetime sum is still the `fct.drop` level |
+| `ui.configSave` | span | `ConfigUtil.Save()` — writing `settings.txt` from the main window's half-minute timer |
+| `ui.computeStats`, `ui.fightTable`, `chart.update` | span | stats recompute, the fights grid's row insertion, one data point into an open chart |
+| `chart.clear`, `chart.walk`, `chart.rolling`, `chart.pick`, `chart.reset`, `chart.series`, `chart.refresh` | span | the phases inside one line-chart redraw — emptying the aggregates, walking the records, the 5 s rolling window, choosing which lines to show, emptying the chart control, building its series, handing them over. See *A chart redraw is phases too* |
+| `chart.rendergap` | span | what the framework took with the chart after the series were handed to it: a callback posted at `ContextIdle`, so the gap is layout and render (and anything else queued behind it), which is work outside this codebase |
+| `chart.column` | span | one page of the players-vs-top-performer chart, which is hand-made WPF elements — a rectangle, labels and a tooltip per column — rebuilt on a 250 ms timer while that window is open |
+| `chart.updates`, `chart.plots` | count | data point events arriving versus redraws actually performed; `plots` at twice `updates` is a cascade (a view option changing re-plots before the data even arrives) |
+| `chart.backlog` | count | redraw requests that arrived while one was already waiting on the dispatcher — the shape one merged redraw would remove |
+| `chart.records`, `chart.lines`, `chart.points` | level | what a redraw was asked to draw: records walked, lines built, data points handed to the control |
+| `trig.line` | span | evaluating one log line against every active trigger, on the trigger thread (**off the UI thread**) — count is lines, average is what a line costs |
+| `trig.tests` | count | patterns that pass asked for: multiplied out, this is the matching bill (an imported set of 4,227 enabled triggers tests every raid line against all of them) |
+| `trig.active` | level | how many triggers every live `TriggerProcessor` is testing lines against, summed (one processor per watched log plus the tester; whichever one wrote last used to print an idle character's 0 over the 608 that were running) — the number that separates a clean soak from somebody's freeze |
+| `audio.synth` | span | turning text into samples, measured inside `EQLogParser.Audio` and reported through `AudioManager.PerfSink` because that assembly references no counter code (**off the UI thread**). This is where the engines differ: a neural model on one machine, SAPI or WinRT on the next, and the same build either way |
+| `audio.file` | span | reading and decoding a sound file for a player, including the cache miss that has to open it (**off the UI thread**) |
+| `ui.worldstop` | span | how late the watchdog's own pool timer ran behind its interval, recorded only past 500 ms — the one in-app figure that sees a stop-the-world, since the collection freezes the watchdog too (**off the UI thread**) |
+
+`Register` is called once per span in a field initializer and the handle is kept, because this runs inside frame paths and looking a name
+up per call is the kind of thing that would create the hitch it measures. `Register(name, uiThread: false)` keeps a span's cost on the
+heartbeat while keeping its name out of "in progress": the meter's rebuild genuinely runs on a pool thread, and a stall line that blamed it
+would point at a window that was holding nothing.
+
+Values are best-effort: fields are plain writes rather than interlocked, two threads colliding on one counter loses a sample of a
+diagnostic and nothing else. Do not "fix" that with locking — an instrumented span that can block is worse than an unmeasured one.
+
+`fct.paint` exists because it did not: the canvas has always published pump time (prune, demo, DPI), which never included rasterizing or
+the two copies into WPF, so the expensive half of an overlay frame — the half that scales with pixel area rather than with how many
+numbers are on screen — was invisible from outside. `FctSkiaCanvas` now reports both, and the simulation header prints them side by side;
+`EnsureSurface` writes one line per reallocation, which is how a 3840 × 2160 overlay admitting to a 33 MB memset per frame reaches the log
+without anybody having to guess at the size.
+
+**A nonzero drop count is the normal state of an overlay, which is why its accounting is levels.** An overlay refuses a number rather than draw it on top of
+another — every combat-text overlay does, and `FctConveyor.BacklogCap` (12) is where ours says no — and it refuses with identical arithmetic whether or not
+anybody can see the window, so "564 drops" on its own is neither a bug nor an all-clear. What it takes to read one is: was anybody positioned to see the
+number (`fct.dropLive`), did anything die on the way rather than at the rail (`fct.dropQueued`), and how full was the queue that said no (`fct.backlog`).
+Those three are levels because of what the counter budget does to a diagnosis: over an eleven-minute session with a browser partly covering the overlay, the
+per-window cause counters were **absent from nine of its thirty-three heartbeats** — four counted names share a line, and `fct.dropConveyor`, `trig.logBatch`,
+`trig.logEntry` and `trig.tests` filled it nearly every time. A cause split that cannot be *absent* without meaning nothing is not a cause split, and it was the
+reason a rewrite of the render pump got proposed and withdrawn in one conversation. The arithmetic now closes on one line: `fct.drop` is the sum, minus
+`fct.dropQueued` what the rails refused, of which `fct.dropLive` is the part that happened under a running pump — text somebody could have read. If that last
+figure climbs while somebody is watching, `fct.backlog` picks the fix off the page: parked at 12, the rail was too short for that fight (more queue, or shorter
+rows); well below it, these losses came from somewhere else.
+
+A follow-up session is what those levels were for, and it settled the diagnosis while leaving the judgement open: 572 refusals, `fct.dropLive` at **572**
+(every one with the canvas painting, ~57 fps), `fct.dropQueued` at **0** across eleven minutes, and `fct.backlog` pinned at **12 from the first second of
+combat to the last**. That is a rail running with no slack whatsoever — roughly one arrival refused per second, indefinitely — reported by a player who watched
+the overlay the whole time and saw nothing wrong. Both statements are correct: a refused row never appears, so saturation has no visible signature, and "it
+seemed fine" is not evidence of anything. Those zeroes also buried the other theory this log had already produced — the queue never starved and the compositor
+was never missing, and without `fct.dropLive` on the page a rewrite of the render pump would have been written against a mechanism the measurement rules out.
+
+The run with those fields filled in said more than the question it was asked. Refusals carried on at the same rate (~560 per ten minutes, `fct.dropQueued`
+still 0, `fct.backlog` still reaching the cap), so spending the accelerator was neither the whole cause nor the whole cure — and `fct.dropMax` came back at
+**3,200,300**, with `fct.dropCrit` at **306 of 564**. Two findings sit in those numbers and neither is about tempo. More than half of what the rail throws
+away is crits, which is the half a player is reading; and something is arriving on a damage lane with a value no cast in this game does, which is why the
+worst refusal now names itself rather than leaving an integer to be argued about — and why that chase leaves the overlay behind, since the same parse feeds
+the damage tables.
+What saturation costs is the remaining question, and it is a question about size rather than count: a hundred white swings refused a minute is what every
+overlay does and what the melee filters exist for, while one big cast refused every few minutes is a rail that needs room.
+
+### Startup and log loading are phases, not windows
+
+Every name above, until this section, belonged to a window a player can see. The startup spans were added because the first measured session
+produced two stalls and attributed neither: `UI STALL closed: beat ran 2922 ms late | open none | in progress nothing`, then 1563 ms more a
+few seconds later. Both sat in code that had no name — the trigger database opened on the UI thread, the main window's XAML construction,
+the trigger manager starting, a log file being restored from the last session — and "nothing" is the one answer a stall line should never
+have to give about work this codebase does.
+
+Two consequences worth knowing before reading a startup log:
+
+- `app.firstshow` ends at the call that queues the first layout, not at the pixels. A stall naming `nothing` immediately after it closed is
+  the main window's first paint, which is framework work between operations; instrumenting the render pass itself is the next step if the
+  evidence says so rather than the guess being made now.
+- A span held open across an `await` (the voice load, the trigger manager) reads as running while the thread is idle at the await point. That
+  costs nothing here: a beat posted at `Render` runs the moment the thread is free, so if it was late, the thread really was inside that phase.
+
+The file dialog has its own name for a reason too. Whether a modal Win32 dialog starves the beat is a question about WPF's dispatcher, not a
+fact anybody should assert; `ui.pickfile` names it as the occupant if it does, and if it never appears in a stall line after a season of use
+then a dialog is provably not the freeze and nobody has to wonder again.
+
+The trigger paths were named next, because a measured session had eliminated everything that *was* instrumented — rasterizing at 1.3 ms a
+frame, the meter's rebuild at under a millisecond against eight hours of records, a 31 s log load that never delayed a beat by more than
+31 ms, GC costing 0.3 s per ten minutes at a 2 GB heap — and still had explained nothing. Two windows a player opens during a raid had no
+number against their names: the timer overlay, which redraws every visible bar from a 75 ms loop for as long as any timer is live inside an
+`AllowsTransparency` window; and the trigger log, which is bound to a live collection whose batches arrive as whole-collection `Reset`
+notifications. Both register in the `open …` field too (`tmr:<title>-<id>`, `triglog`), since "was that window up when the beat went
+unanswered?" is half the question and the heartbeat cannot answer what it cannot see.
+
+The `open …` field carries the same improvement: a text overlay used to register as `text` plus its database id, which produced lines like
+`open meter+fct+text29d9e8ff-ac7b-…` — true, and useless to read during a raid. It registers under the overlay's own title now, with the
+first characters of the id kept so two overlays sharing a title stay two names (`TextOverlaySurfaceNameTest` holds that shape, including the
+separators: the title must not be able to write a `+` or a `|` into the line).
+
+### A chart redraw is phases too
+
+The heartbeat that led here said `chart.update n=9 avg 410 max 1693 ms`: nine redraws of an open chart in a twenty second window, one of them
+second and a half long, which is a player staring at a chart that will not change while their combat numbers are stopped. That name is the whole
+pipeline though — empty the aggregates, walk every record, roll a 5 s window over them, pick the top lines, clear the control, build series,
+hand them over — and only one or two of those steps can be the expensive one. Averaging them together measures nothing useful: the fix for a slow
+record walk (build it on a pool thread) is the opposite of the fix for a slow control (draw fewer lines), and picking between them by guessing
+buys the wrong refactor.
+
+So `PerfBreakdown` registers each phase as its own span — the heartbeat keeps averaging them all session, which is a stronger statement than any
+single redraw's line — and writes one line for a pass over 300 ms with the phases beside the sizes that explain them:
+
+```
+chart.update 1694 ms | DamageChart UPDATE | walked 41233 records -> 7 lines, 84000 points | plots 2 | chart.clear 0.4 ms chart.walk 310 ms … chart.refresh 1289 ms | budget 300 ms
+```
+
+Three things about it are deliberate:
+
+- **Phases never nest; opening one closes the one before it.** A phase abandoned by an exception would keep naming itself in `in progress` for
+  the rest of the session (the same hazard `PerfCounters` warns about), and a caller's `finally` calling `Complete`/`Abort` clears whatever is
+  open. `APhaseNobodyClosedStopsNamingItself` holds that, and `APhaseOpenedTwiceAddsUp` holds the other half: one redraw that plots twice must
+  add its two runs into one phase rather than showing only the last and accounting for less than the total.
+- **A redraw asked for by a dropdown or a selection opens a pass of its own**, under the same phase names, so "the chart is slow" is answerable
+  whatever the player just clicked and not only when a data point arrives.
+- **`chart.rendergap` measures the part that is not ours.** Right after `sfLineChart.Series = series` a callback goes out at `ContextIdle`, which
+  sits below WPF's layout and render priorities; the time until it runs is what the framework did with the chart. It is coarse on purpose — it
+  also counts anything else queued behind, and the beat lines already say how loaded that queue was — which is why it is reported beside the
+  phases rather than inside their sum. A `chart.refresh` of 2 ms next to a `chart.rendergap` of 900 ms says the cost is the control's, and this
+  file should stop looking for it in itself.
+- Lines are throttled to one per five seconds per breakdown, with what was swallowed counted and printed on the next one, because a redraw that is
+  slow three times a second is one solved problem and three hundred lines hides the next thing. Throttling costs no measurement: the spans record
+  whether or not a sentence came out (`ASecondSlowPassIsSuppressedAndCounted` asserts both halves).
+
+What is already visible by reading the code, and is what these phases exist to confirm or kill: one `UPDATE` empties the chart control twice and
+then replaces it — `Clear()` ends in `Series.Clear()`, `Plot()` ends in `Reset()` which is `Series.Clear()` again, then a fresh collection is
+assigned — so three full invalidations of a Syncfusion chart per data point event, every one of them landing on the UI thread. Whether those three
+cost 3 ms or 1,300 ms is precisely what `chart.reset` and `chart.refresh` are now instrumented to say.
+
+The three builders each raise their own event and `MainWindow.QueueChartUpdate` dispatches a redraw per event, so a rebuild storm queues redraws
+back to back; `chart.backlog` counts how often a request found one already waiting. That is the number that decides between "make a redraw
+cheaper" and "ask for fewer of them", which is a decision nobody should make without it.
+
+The number arrived, and it retired an idea. Across a session that opened the tanking and damage charts and selected every fight - 4.66M records
+walked, redraws of 1,369 ms - `chart.backlog` never fired once: requests came about 1.3 s apart and each one drew before the next arrived
+(`chart.updates×17` against `chart.plots×16`). Redraws do not queue behind each other in normal use, so the merge-queued-UPDATEs change that shipped
+on the strength of the measurement above had nothing to merge, and was reverted rather than kept as unearned complexity. Keep `chart.backlog`:
+zero is a result worth still seeing.
+
+What that session did say about cost: `chart.rendergap` - Syncfusion laying out what we handed it, measured at `ContextIdle` - averages 84-96 ms on
+ordinary redraws against our own 18-25 ms in `chart.update`, and ran 1,737 ms after a select-all walk of 1,341 ms. A select-all view hands over
+36,163 points across five lines for a chart about 1,700 px wide, so the remaining lever is drawing fewer points, not asking for fewer redraws.
+
+The first run of this caught two things, one of them a bug this commit itself shipped.
+
+`chart.column` came back at `n=2 avg 0.3 max 0.6 ms`: the players-vs-top-performer page costs about nothing, so that blind spot is closed and
+can stop being wondered about.
+
+And the chart phases printed **nothing at all**, because counting the backlog had moved a property read across threads. The three subscriptions
+used to read `data => Dispatcher.InvokeAsync(() => HandleChartUpdate(icon.Tag as string, data))`, which evaluates `icon.Tag` *inside* the
+dispatched callback, on the UI thread — not an accident of style. Writing `data => QueueChartUpdate(icon.Tag as string, data)` evaluates it on
+whatever thread the stats builder reached, and a `FrameworkElement` answers that with `InvalidOperationException: the calling thread cannot
+access this object because a different thread owns it`, thrown inside `FireChartEvent`, logged by whichever builder was holding it — 27 stack
+traces — with the result that no chart ever received an event, so there was no redraw left to measure. The fix passes the icon as an object and
+reads `Tag` in the callback: handing a reference between threads is fine, touching its properties is not.
+
+It cost nothing else, which is worth knowing how to read: `FireChartEvent` is the last statement in each builder's try block, after
+`_lastStatsEvent = genEvent` and `EventsGenerationStatus`, so the meter, the grids and the stored results all completed — a frozen chart with a
+healthy damage table is the signature of a subscriber that threw, not of a builder that failed.
+
+### What the walk spends its time on, proven without Windows
+
+The walk kept asking for the same information it had already read: `diffs` was a whole dictionary written three times per record and re-read by
+each of the four series; `Aggregate` looked up that *and* `lastTimes` again by name; two modifier bit tests and a miss lookup ran once per series
+instead of once per record; and `playerName + " +Pets"` allocated a fresh string for every one of those 4.66M records — a cost charged to the
+whole application's collector, not just to this loop. Those lookups are now read once in the caller and passed as arguments, the tests run once,
+and the `+Pets` name is memoized per run of records. `_hasPets` became a set of names because the byte its inner dictionary carried was never
+read.
+
+That is a change to arithmetic inside a UI control that no Linux-runnable test can reach, so it was checked by *executing both versions side by
+side* rather than by review: `local/walk-equiv/` (not committed) slices the walk out of `git show HEAD:…` and out of the working tree, compiles
+them into one program against `EQLogParser.Core`, feeds both walkers the same synthetic stream, and reflects over every property of every plotted
+point in all four series plus the pet map. Identical output on 1M records / 73k points, at 945.6 ms → 847.7 ms (**1.12×**); identical on a
+gap-heavy stream at **1.00×**. Keeping a change like this because it is *cleaner* would be guesswork — the harness is what says whether it paid.
+
+### TimeRange: what it means, whether it is correct, and where its time actually goes
+
+`TimeRange` is the activity model behind every "was this player here" question: all the log ever says is that something happened at an exact second,
+so spans are laid down as `[begin,end]`, merged when they overlap or touch, and `GetTotal()` answers "how long was this one active". Its `Offset` of 6
+closes silences shorter than that — two attacks six seconds apart read as one continuous engagement, **including the silent seconds between them**
+(`[0,0] + [6,6]` totals 7), while seven seconds apart totals 2. That fudge is the point of the class, not an accident: a player who pauses between
+casts was still in the fight.
+
+**The answers are right.** `EQLogParser.Test/src/util/TimeRangeSpecTest.cs` tests meaning rather than API shape against a brute-force model written
+two different ways (a `HashSet` of active seconds; spans joined across short silences, transitively), including adds arriving out of order — which is
+what happens when fight ranges get merged into raid ranges or rebuilt by `FilterTimeRange`. A scratch harness (`local/timerange-lab/`, not committed)
+pushed harder: 200,712 adds at absolute random positions with `GetTotal()` read after every one, comparing the live class against both an independent
+model and a prototype. Zero disagreements. Two things that looked like bugs are not: the bridging pass in `GetTotal()` reaches the full transitive
+closure in one pass (verified, not assumed), and **how often you read the range cannot change its total** — closing a silence merges a run's *outer*
+bounds only, so materialising a bridge early moves no endpoint a later `Add` could have reached. That independence is pinned by two tests.
+
+**Four sharp edges are real**, all asserted as-they-behave in that file so a fix fails loudly instead of moving numbers quietly: the single-segment
+constructor bypasses both guards `Add` has (an inverted span gets in and makes the total *negative*, which then flows out as `TotalSeconds` into every
+per-second number; `null` gets in and detonates later as a `NullReferenceException`, as does `new TimeRange((List<TimeSegment>)null)`); that same
+constructor stores the caller's `TimeSegment` while the list constructor copies, so a caller moving its own object moves the range (11 seconds becomes
+891); `GetTotal()` on an empty range returns 0 and the app divides by totals in about ten places — 5,000 damage over no seconds does not throw, it
+saturates to `long.MaxValue`, a chart spike tall enough to flatten everything else; and `TimeCheck(line, start, range, out exceeds)` throws on an
+empty range via `TimeSegments.Last()`, which is fine only because its single caller (`MainActions`' save-selected-fights) checks `Count > 0` first —
+that check is load bearing and undocumented.
+
+**My earlier blame was wrong.** I wrote that the superlinear chart redraw (20k / 40k / 80k records → 146 / 370 / 1,477 ms) was `GetTotal()`, called once
+per inserted point. Measured directly on a LineChart-shaped stream — 400k records, five plotted names, ~6k fight boundaries, 193,745 real
+`Add`+`GetTotal` pairs — the whole thing costs **46.5 ms** in the current class. Because `Aggregate` adds `[previousCrossing, now]` every time, each
+name's spans chain into **one span** and stay there: a list of one is walked for free, so `GetTotal()` runs about 0.2 µs. The remaining superlinearity
+lives somewhere else in the walk and is still unexplained.
+
+What *is* quadratic is **`Add`**: a linear scan from index 0 to find its place, then `List.Insert` shifting everything after it. Fold every fight of a
+long log into one range per name (spans stay separate — fights are minutes apart) and the cost climbs with the square: for 40 names carrying
+50 / 200 / 800 fight spans apiece, building the ranges takes **3.7 / 21.5 / 166.5 ms**, of which the totals are under 1.5 ms. That is the shape used by
+`FightTable` and `EQLogViewer` over all fights, by `DamageOverlayStatsBuilder`'s `allTime` plus one range per name, and by `StatsUtil` inside loops
+over names and sub-stats.
+
+**Shipped: `Add` finds its place by halving instead of walking from zero.** The spans are sorted and disjoint, so `EndTime` rises along with
+`BeginTime`, and "which span could this merge with" is a binary search (`FirstSpanReaching`) rather than up to *n* iterations of six predicates. From
+there it is two facts: widen the found span, then swallow the ones on its right in one pass and drop them with a single `RemoveRange`. Six ordered
+predicates reduce to two questions, and six helpers (`CollapseLeft`, `CollapseRight`, `IsSurrounding`, `IsWithin`, `IsLeftOf`, `IsRightOf`) went away
+rather than being wrapped. The `Equals` short-circuit is gone because merging with a span of identical bounds *is* the same nothing, done by arithmetic.
+Nothing collapses left any more - the span before the found index ends before our begin by definition, and a disjoint list cannot touch a span we only
+widen rightward - which is the one place the old code could recurse and this one cannot.
+
+Measured on the shape above (40 names, one range each, every fight of the log folded in): **2.4 to 0.5 ms at 50 fights, 24.7 to 0.6 ms at 200,
+165.9 to 1.7 ms at 800 - 100x**. `GetTotal()` was not touched, nor its bridging, nor anything else in the class.
+
+Correctness was demonstrated rather than argued, twice over. The previous implementation is frozen in `local/timerange-lab/OldTimeRange.cs` and both run
+side by side in `local/timerange-lab` (`-- equivA`, `-- equivBig`): **1.9M ops** with the *whole segment list* compared after every add - in order, out of
+order, exact duplicates, touching endpoints, single-second points, inverted spans, nulls, and reads interleaved at random - plus **300k adds into ranges
+of about 2,000 spans**, the size where walking from zero hurt. Zero differences in lists or totals. And because that harness is not part of the build, the
+guard that ships is `TimeRangeSpecTest.ManyOutOfOrderAddsProduceExactlyTheBruteForceRuns`, which builds 400 randomly placed spans per trial and compares
+every span of the result against a run list computed the obvious way. (It was `...BruteForceUnion` until the tick rule moved into `Add`; see "TimeRange: the
+tick rule lives in Add" below.)
+
+**Not shipped: making `GetTotal()` O(1) by carrying the total around.** Worth knowing because it is where the next speed-up lives, and it was prototyped.
+A bridged run's length is additive - total = sum of span lengths + sum of (`gap - 1`) over consecutive pairs closer than `Offset` - so an insert only
+disturbs the links at its own neighbourhood: keep a running length-sum and a running bridge-bonus and the answer needs no list walk, no allocation, and no
+mutation. The prototype agreed with the live class and with an independent model on 200,712 out-of-order adds. Its own bugs are the argument for
+differential testing over review: it counted a self-link when appending past the end (one second short), removed a link twice when a merge swallowed a
+neighbour (five seconds short), and kept counting a pair that stopped being adjacent after an insert landed between them (four seconds *long*) - each
+found by shrinking the failing history to three adds. Shipping it changes one observable thing beyond speed: `GetTotal()` would stop rewriting the segment
+list. The *numbers* are provably unaffected (closing a silence moves no outer bound), but `LineChart.UpdateRemaining` reads `TimeSegments.Last().BeginTime`
+back into an `Add`, and 15 call sites share this class, so it is a decision rather than an edit. (Superseded on the mutation half: the thing that made a
+non-mutating read unsafe was an external segment removal in `DamageSummary`, and that cache is gone - see "TimeRange: merging copies, adding adopts" below.)
+The counter itself is still not shipped, and the reason is staleness rather than speed: `TimeSegment`'s bounds are public setters and `TimeSegments` is a
+public list, so any cached sum can be quietly invalidated by a caller the class cannot see. `GetTotal()` sums instead - no allocation, no mutation, about
+0.1 ms for five asks on an 800-span range - which is most of the win with none of the ways to be wrong.
+
+### Blocked or busy: what the thread was doing while nobody answered
+
+A stall line proves the thread did not run a beat for N milliseconds and, when it says `in progress nothing`, that none of our passes held
+it. That is as far as anything inside the process can go on its own, and it leaves two explanations pointing at different code. Either the
+thread was *running* — draining framework work nobody times here, layout, binding refresh, rasterizing a window — or it was *waiting*, held
+by something outside itself: a lock another thread owns, the render thread, a driver call. No span can separate them, because in the second
+case the span would have to surround code this codebase does not contain.
+
+The kernel already tracks the distinction per thread, so `UiThreadProbe` asks it. While an episode lasts the watchdog samples the UI
+thread's state on its own 200 ms cadence — `Run`, or `Wait` with a reason (`UserRequest`, `LpcReceive`, `EventPairPort`) — and the closing
+line carries the tally with the CPU actually burned:
+
+```
+UI STALL closed: beat ran 46031 ms late (first seen at 1000 ms) | open fct+triglog | in progress nothing | ui thread: blocked 229/230 samples waiting (UserRequest), cpu 40 ms
+```
+
+Blocked with almost no CPU is a wait, and the hunt is a lock or a call into something outside us; running with wall-matching CPU is work,
+and the next step is an external trace (`dotnet-trace collect -p <pid>`) against code we will then know is hot. Sampling only happens during
+an episode, and every call is guarded: a probe that threw while reporting a frozen interface would replace a symptom with a crash — the
+watchdog's own poll handler stops monitoring when a poll throws, which is the one outcome worse than an unmeasured stall.
+
+Two things learned by running this rather than reasoning about it. `ProcessThread` answers each property from a fresh query instead of one
+snapshot, so asking for `WaitReason` a moment after the thread wakes throws ("only available if the ThreadState is Wait") — that is the
+common case in a thread that flaps, not the exotic one, so the reason comes back `unknown` and the sample still counts. And `n/a` on its own
+could not be told apart from a probe that quietly stopped listening, so the line now names which half failed: no thread id captured, or an id
+this process's thread list does not contain. `TheProbeNamesTheThreadItIsStandingOn` checks those two halves separately for the same reason.
+
+A second trap in the same API, found by a test failing on Windows and passing here: **the thread list a `Process` hands back is a snapshot of
+the moment that object first read it**. Holding one Process to "avoid the cost" of fetching another makes every thread created afterwards
+invisible to it — a worker started five seconds later simply is not in the list, and reports as "not in this process" forever. Measured on a
+scratch program before changing anything: absent from the held Process, present after `Refresh()`, present in a fresh `GetCurrentProcess()`.
+So each observation takes a fresh Process, reads state, reason and CPU inside it, and keeps nothing; the cost is microseconds once per 200 ms
+of an episode, and `AThreadCreatedAfterTheFirstLookIsStillFound` is there to keep it that way. The symptoms of getting this wrong were exactly
+the misleading kind: the id was correct, the thread was alive and readable, and the only wrong answer came from the reader's own stale copy.
+
+The threshold that opens an episode is settable — `PerfStallMs` in `AppData\config\settings.txt`, default 1000 ms, floor 100 ms — because one second is the
+right number for reporting and the wrong one for measuring. A first run with every surface open showed beat delays of 90 to 235 ms with
+nothing of ours running: the same event as a multi-second stall at a fifth of the size, and easiest to catch while it is small. Nobody should
+run a raid at 150 ms — the log would fill with passes no player felt — but a measurement session that leaves the default will never see the
+probe fire except on a freeze, and freezes are the rare half of this.
+
+### What a clean run looks like, because it is worth knowing one
+
+A 21 minute replay soak with `PerfStallMs=200` — FCT, trigger log, meter and four overlays open, the same raid log played twice — produced
+**no stall at all after the first eight seconds**: across 63 heartbeats the worst beat delay outside startup was 47 ms. The three episodes on
+record are all launch, and all of them read *running* with CPU close to their wall time, so they are our own slowness rather than a wait:
+`app.mainwindow` 3856 ms, `app.firstshow` 1749 ms, `app.voices` 1089 ms (enumerating voices), `app.triggerdb` 227 ms. Every instrumented pass
+held its shape while the raid streamed — `fct.paint` ~1.3 ms worst 30 ms, `trig.timerTick` ~36 a second at 0.1 ms, `ui.fightTable` once a second
+at ~1 ms (worst 18 ms) — and `trig.logReset` shows up nine to twenty times a window instead of the two it managed
+when the log held 605 entries, at 0 ms: the frequency question from an earlier soak, answered by a counter that was already there.
+
+What that run did produce is a memory figure, and it is the one to compare against a machine that really does freeze. The replay allocated
+66.9 GB, ran at 619–869 MB/s while parsing with 2,218 gen0 collections in its first minute, then **kept 2.7 GB of heap resident for the
+remaining nineteen minutes** at a flat 3.4 GB working set — not climbing, not released. A process sitting at 3.4 GB next to EverQuest on a 16 GB
+machine is page-file territory, and paging reads as a freeze with almost no CPU: the shape the probe calls *blocked*, caused by neither a lock
+nor our code. Two limits on this measurement, stated plainly: the machine had memory to spare, and the runtime's pause counter (22.4 s over the
+run, 10.7 s of it inside minute one, up to 281 ms in a single second) counted collector work that never once stopped our thread — and the `paused`
+reading printed in that transcript was the runtime's `PauseTimePercentage`, which this note went on to describe wrongly for a while as "a lifetime share that
+dilutes toward zero". It is not a lifetime share; see below, where the figure is built here instead. Read it against the allocation rate either way, never as
+this window's cost. GC is cleared for this
+run and no other. One correction, since this paragraph sent somebody chasing a flag that does not exist: there is no `EventSource` in this
+codebase — `PerfCounters` lives in-process and its only outlet is the heartbeat line — so `-c System.Runtime,EQLogParser` collects nothing of
+ours. The pairing that works is the app's own log beside `dotnet-counters -c System.Runtime --sample-interval 1`, matched by wall clock; and the
+heartbeat now carries the collector's pause itself, which is half of why that pairing was needed.
+
+Speech is on that timeline now too, because two players on one build can disagree about nearly everything except the log they leave behind, and
+audio was the widest gap of that kind. The engine is chosen at startup from which packs happen to exist, so one machine synthesizes through a local
+neural model and the next through SAPI or WinRT while both print nothing about it — the announcement used to fire only for the neural engines, on
+the reasoning that the boring default needs no introduction. It names all three now, since "kokoro" and silence were two different facts wearing
+the same clothes. `audio.synth` and `audio.file` arrive through a hook rather than a span: `EQLogParser.Audio` references no counter code and stays
+that way, so durations cross the boundary as numbers (`AudioManager.PerfSink` into `PerfCounters.Record`, which is `End` without the timestamps —
+a span cannot straddle an `await` inside another assembly).
+
+### The freeze the watchdog cannot see, and now can
+
+The run that was meant to settle the memory question settled something sharper first: the app watched a two second freeze go by and reported
+nothing. An outside collector (`dotnet-counters`, 1 s samples, `dotnet.gc.pause.time`) shows **2,292 ms of pause inside the single second at
+19:03:47** — while the heartbeat covering that window reads `beat delay max 0 ms`, `stalls 3` (all three from launch), `gc2 +1`, and heap
+falling 2,784 MB → 1,998 MB. A second one, 699 ms at 19:06:34, is the `dotnet-gcdump` suspending the process to walk the heap.
+
+The reason is structural rather than a bug in the watchdog: a full collection stops *every* managed thread, the pool timer that posts beats
+included. The beat that gets posted after the world resumes is punctual, so "beat delay" measures what the UI thread owed the interface and
+never whether the process existed during the gap. Anything that suspends a whole process — a blocking collection, a gcdump or trace start/stop,
+a debugger break — is invisible to a probe living inside it. Two numbers close that hole:
+
+- **`stopped N ms`** on every heartbeat: the window's own stop time, from `GC.GetTotalPauseDuration()`, which is cumulative and keeps no
+  appointment, so subtracting two readings recovers pauses no beat ever witnessed.
+- **`paused N% since start`** on the same line, which used to be `GC.GetGCMemoryInfo().PauseTimePercentage` and is now the sum of those same window figures
+  over the time they cover. The runtime's number was removed because two measurements of one thing disagreed on one line: over a 69 minute run it held exactly
+  `5.15%` across three heartbeats spanning 46 quiet minutes, one of which reports 762 ms of collector stop inside it — it is a snapshot as of whichever
+  collection the runtime last reported rather than a running total, so between collections it is not a stale measurement, it is no measurement at all — and
+  where it did speak it read `0.32%` against 35.5 s of pause across 4,166 s of life, which is 0.85% by the arithmetic of its own neighbouring column: a factor
+  of 2.7 between two numbers one clause apart. A reader cannot use a figure beside another that contradicts it, and the one we add up cannot contradict itself.
+  Both halves are summed outside the "is a surface open" test — beats are suppressed while the overlays are closed but the monitor's window keeps closing,
+  so those minutes enter numerator and denominator together — and neither is zeroed when a log loads, because a ratio that rewinds on every file open is how an
+  hour of collector work disappears from its own log.
+
+  **And the replacement was wrong on its first run, by exactly 1000.** The next capture came back `paused 3956.6% since start`, easing down to `345.36%` over
+  twelve minutes: the numerator was milliseconds and the denominator was the window length in seconds — a value already sitting in scope for the rest of that
+  line — so it computed `pauseMs / seconds`. Summing that same file's figures gives 2,421 ms stopped over 720 s = **0.336%**, which is printed/1000 to four
+  digits. The shape is the lesson rather than the arithmetic: a percentage that decays smoothly as uptime grows is a denominator in the wrong unit, not a
+  collector calming down, and few things look more believable in a log than a number falling monotonically. The span is a `TimeSpan` now, so the wrong unit does
+  not compile; `PausePercent` deliberately does not clamp at 100, because a figure above 100% is the evidence and clamping throws it away; and
+  `TheLifetimeSpanAdvancesWithRealTime` asserts that the span gains roughly as much time as actually passed — which needs the beat length to be a parameter of
+  `Start`, since a test cannot wait twenty seconds for a window to close.
+- **`ui.worldstop`** plus a `STOP-THE-WORLD …` warning: the watchdog now times the interval between its *own* callbacks. A gap of
+  `GapReportMs` (500 ms, two and a half polls) counts and maxes into that row; once it reaches the stall threshold it writes its own line,
+  attributed by `PerfGap.Classify` against the collector's cumulative pause — "collector (gen2, the full collection), it held every thread for
+  2200 of the 2292 ms", or "no collection in that gap: stopped from outside the runtime (profiler or gcdump, power management, or no CPU for
+  anybody)". That second wording matters: a measurement freeze caused by our own tools must not arrive looking like our code.
+
+**…except it did, in that sentence's own favour.** The counters can be late. A blocking collection publishes its count and its pause *after* the runtime lets
+the other threads run again, so a gap classified inside that window reads "no collection happened": at **11:53:34** a `gc.tidy log loaded` that had held every
+thread for **794 ms** printed in the same millisecond as `STOP-THE-WORLD 969 ms … profiler or gcdump, power management, or no CPU for anybody`. No arithmetic
+over cumulative counters could have caught that — but the code calling `GC.Collect` knows what it is doing, so it writes it down: `PerfGc.NoteStopStart(reason)`
+before the call and `NoteStopEnd()` after (`IntentionalStop`, readable *while* the collection runs, which is exactly when a gap gets classified around it), and
+`UiBeatMonitor` asks only whether that stop overlaps the gap before handing it to `PerfGap.Classify`, which puts ours ahead of the counters: "our own gc.tidy
+(log loaded) held every thread in that gap: 794 of the 969 ms, timed by the code that asked for it; the pause counter agrees" — or "the counters had not caught
+up with it", which is the case that shipped blameless before. A stop still in flight says "still running as this line was written" rather than quoting a
+duration nobody measured. An unexplained gap keeps its external suspects and now names its own weakness too ("…or a collection whose count the runtime had not
+published when this line was read"), because somebody hunting a profiler deserves to know which way the doubt falls.
+
+What the heap dump says, since 2 GB of it had been unexplained for three soaks: `dotnet-gcdump report` on a 320 MB capture (heap ~2.06 GB, 9.36 M
+objects sampled) puts it in the parsed fight records — `DamageRecord` 2.44 M instances / 186 MB, `HealRecord` 1.92 M / 117 MB, `IAction[]` 63 MB
+across 37,641 arrays, `SpellData[]` 44 MB, `ReceivedSpell` 679 k / 31 MB, `SpellCast` 551 k / 25 MB. About 484 MB of the sample is
+`EQLogParser.Core` types; **WPF and Syncfusion together are under 25 MB**, and nothing audio-related appears at all. So the resident gigabytes are
+the data the tabs draw, proportional to the log, not a UI leak — which also explains the pause: a full collection's cost scales with that heap, and
+launch pays for it in advance (minute one of this run spent **11.2 s** paused while the heap went 624 → 2,997 MB, ~280 ms at a time — a real share
+of a 54 second load). The levers are allocating less during the parse or telling the collector not to compact mid-replay
+(`GCSettings.LatencyMode = SustainedLowLatency`); neither is measured, so neither is done.
+
+The trigger path, from the same run at **608 active triggers** with logsim feeding ~2,350 lines/s: `trig.line` held `avg 0.10 ms` every single
+window for eleven minutes, worst 6–21 ms, with `trig.tests` at 19–30 M patterns per 20 s window — roughly 1.2 M pattern tests a second, about a
+quarter of one core. Linear in the set size, that is ~0.7 ms per line at their 4,227: a few percent of a core in a live raid at 60 lines/s, but
+**seven times the parse cost when a whole file is loaded or replayed**. That is a load-time and memory story, not a dropped-frame story, which is
+worth saying to a player who reports freezes while *opening* a log versus during a fight.
+
+And audio, on `Using windows-tts`: `audio.synth` at n=5–18 a window, **avg 0.7–2.9 ms, worst 9.5 ms**, no warm-up spike anywhere (the startup
+voice enumeration is the 213 ms figure, not a speak call), and no `audio.file` calls at all in eleven minutes. On this machine SAPI synthesis is
+not a freeze source. It is still unmeasured under a set that speaks as often as the imported one, so the hypothesis is unfalsified rather than dead.
+
+One instrument was lying, found only because two numbers disagreed: `trig.active` printed 608 on the first heartbeat and then **0 for ten minutes**
+in windows whose `trig.tests ÷ trig.line` was exactly 608. There is one `TriggerProcessor` per watched log plus the tester, and a level written by
+whichever of them last rebuilt its set prints an idle character's zero over the set that is actually running. It sums across live instances now and
+takes each share back on dispose.
+
+One of those sentences shipped broken, in a way worth recording because it is not really about pluralization. `UiBeatMonitor.ClassifyGap` built
+`"{collections} collection(s) account for only …"` while its test asserted `"3 collections"`, and both went in the same commit — so what failed was
+the assertion nobody on that machine could run. Wording tests for app-side code live in `EQLogParser.Wpf.Test`, which *builds* everywhere but whose
+tests need Windows; "the suite passes" meant 1,168 tests in a different assembly and said nothing about these.
+
+The message now reads as a sentence ("1 collection accounts", "3 collections account"), which is what the test wanted. The durable fix is where it
+lives: the classifier moved to `EQLogParser.Core/src/perf/PerfGap.cs` as `PerfGap.Classify`, taking its four numbers as arguments exactly as before,
+and its wording tests to `EQLogParser.Test/src/perf/PerfGapTest.cs` — ten of them, in 25 ms, on every machine that runs the suite rather than on one with
+a Windows desktop runtime. It was worth more than the typo fix: the half-the-gap threshold is now pinned so changing that ratio has to be a decision,
+and two tests hold the floor on negative counter deltas, one of them on the branch whose sentence contains a hyphen anyway.
+
+The rule this leaves behind: **pure classifiers and formatters go in Core, where they can be tested; only things that need a dispatcher, a window or
+a thread probe belong to the Windows-only assembly.** A test that cannot run on the machine making the change is not a guard rail — it is the reason
+the change ships.
+
+### Asking the collector for memory back at chosen moments
+
+No GC setting was changed, because measuring them found nothing left to change. A 10,015,348-line replay with records retained the way the app
+retains them (4.80 M damage events → 2.53 M distinct, 2.67 M heals → 627 k distinct, ~600 MB peak), watched by a thread pumping at 16 ms and
+reporting every wake that arrived late:
+
+| configuration | wall | gen0/gen1/gen2 | peak RSS | wakes ≥25 ms late |
+|---|---|---|---|---|
+| shipping default (workstation) | 7,942 ms | 828 / 202 / 6 | 611 MB | none |
+| `Concurrent=false` (runtime then reports latency mode `Batch`) | 8,303 ms | 776 / 210 / 7 | 589 MB | 2 (137, 89 ms) |
+| `Concurrent=true` | 7,779 ms | 827 / 200 / 6 | 618 MB | none |
+| Server GC | 8,083 ms | 98 / 38 / 13 | **916 MB** | none |
+| `SustainedLowLatency` | 7,983 ms | 828 / 204 / 6 | 610 MB | none |
+
+The default *is* concurrent background collection — the first and third rows are the same run twice over — and turning concurrency off is the
+only thing in the matrix that made the pump arrive late. "More aggressive" has no headroom either: 828 gen0 collections in 7.9 s is one every
+9.6 ms and not one of them was noticeable. Server GC buys the same interface for 50% more memory, so it does not ship.
+
+What is left is *when*, which the runtime cannot know and this program can: `GcTidyUp.Request` asks for one full, compacting collection at three
+moments a player is not asking the interface for anything — a log file finished loading (`MainWindow.UpdateLoadingProgress`), the fight list was
+cleared (`FightTable.ClearClick`, where the record cache and every parsed event drop together), and a stats rebuild finished (all three builders,
+after their locks rather than inside them). Two rules make it safe. **A request never collects on the caller's thread**: it waits 1.5 s (`SettleMs`)
+so the trigger's own layout finishes, then collects on a pool thread. **And it is rate-limited** to one per `MinIntervalMs` (60 s), counted in
+`SuppressedCount`, because flapping a time filter five times is ordinary and five forced compactions would be worse than none — which is also why
+there is no timer here, since every forced collection promotes young survivors and a storm makes the heap bigger and the next unasked-for
+collection longer.
+
+The cost, measured rather than assumed: an aggressive compacting pass on a ~4.8 GB heap stopped every thread for **3,065 ms**, which is roughly
+what a raid-session heap will pay, in a moment chosen to hurt nobody. That the pass reclaims anything was shown in a quiet process — 100 MB of
+released large arrays taking the heap from 30 MB to 5 — and cannot be asserted inside a test run, where `HeapSizeBytes` is dominated by unrelated
+live data (a suite at 4.8 GB swallowed the signal entirely). Every tidy writes one line so the claim stays checkable:
+`gc.tidy log loaded: heap 2901 to 742 MB, working set 3120 to 905 MB, gen2 +1, stopped 812 ms, wall 813 ms`.
+
+A request expires, because the settle delay makes it a promise about a moment that can go away. `Reset()` bumps an epoch, and a task still settling when that
+happens stands down instead of collecting: the slot was handed to whoever reset, so collecting would stop the world on behalf of state nobody is waiting for any
+more — and it would also take back a slot that belongs to somebody else now. Proven rather than assumed: with the guard removed, a request retired by `Reset()`
+still ran its collection (two collections where one was asked for). This is what made `GcTidyUpTest` order-dependent — a stats builder finishing its work asks
+for a tidy 1.5 s hence, and in a suite that runs sequentially that timer goes off inside whichever test comes next.
+
+Same file, the tests' own waits: they used to be one condition, `TidyCount == n && Idle`, which cannot distinguish "this machine is slow at compacting" from
+"the tidy finished and never released its slot" — the second is a real bug (every later request refused forever), the first is arithmetic, since one pass costs
+**3,065 ms** on a 4.8 GB heap and a test host's heap is whatever the rest of the suite has been parsing. Five seconds was measured insufficient on Windows for
+the two throttle tests while passing on Linux, so each half now waits and fails separately with a generous budget, quoting counts, whether the slot is claimed
+and how big the heap was.
+
+Two details that are decisions rather than accidents. There is deliberately **no "is a fight active" guard**: a loaded file leaves its last fight
+marked active until further log lines arrive to expire it, so such a guard would quietly veto the most useful trigger, and the interval bounds what
+the stats trigger can cost anyway. And `LargeObjectHeapCompactionMode.CompactOnce` is set on every pass because the runtime clears it afterwards —
+leaving compaction permanently on would slow the collections the runtime picks for itself, which a test now refuses to let happen silently.
+
+### What a loaded raid costs in memory
+
+A loaded capture keeps its records, so a raid night that restates the same swing ten thousand times can hold ten thousand objects saying one thing.
+Two caches have always existed against that — `FightManager._damageCache` for damage, `HealingLineParser._healCache` for heals — and both were
+`Dictionary<Record, Record>` keyed to themselves. Getting this right took measuring the wrong beliefs out of them rather than adding a third cache.
+The two pieces are `RepeatStore<T>` (the shared instances) and `RepeatFilter` (a Bloom filter over value hashes), both in
+`EQLogParser.Utils/src/`, named next to `StringCache` because they solve the same problem one level up.
+
+Measured on one player's capture — `eqlog_Kizant_xegony.txt`, 6,066,108 lines, 3,359,001 damage events and 461,467 heals, 26 Apr → 6 May 2026 —
+driven through the real pipeline (`DamageLineParser`/`HealingLineParser` and the real `FightManager`, so the `Attacker` rewrite happens too), keeping
+every damage record reachable the way grids and fight blocks do, then a full blocking collection with LOH compaction and the heap that survives read
+back. One process per variant; the variants differ only in the cache:
+
+| what the cache does | damage entries held | heal entries held | heap after GC | RSS | parse wall |
+|---|---|---|---|---|---|
+| today: `Dictionary<Record, Record>`, every distinct value entered | 1,612,020 | 380,315 | 622 MB | ~720 MB | 14.5 s |
+| **A**: `HashSet<Record>` — what a self-keyed dictionary already is | 1,612,020 | 380,315 | **600 MB** | ~713 MB | 14.6 s |
+| **B**: plus the gate — a value takes an entry only once it has been seen before | 261,947 | 81,213 | **545 MB** | ~627 MB | 14.8 s |
+
+A is worth 22 MB and B another 55, for 77 MB of heap and roughly 95 MB of working set on a night like this one, bought with 6.25 MB of bits
+(`ExpectedDamageOffers` 4 M, `ExpectedHealOffers` 1 M) and about 2% of parse wall. This capture is *not* the 10,015,348-line file the GC matrix above was
+measured on — that one is no longer on disk — so its percentages are not comparable with the 47.3% damage dedup rate quoted there; it is a smaller
+capture (3.36 M damage events against 4.80 M) and every number in this section belongs to it alone.
+
+**The belief A killed: a shared record does not save a list slot.** The price of dropping a duplicate was being quoted as "record + list slot, ~104 B".
+The store keeps an entry for every event whether or not the record behind it is shared, so the 40 B of list slot is a floor no cache can touch, and what
+a deduped repeat actually reclaims is the object: measured 64 B. That is also why deleting the caches outright was never on the table — but it is worth
+saying how narrow that was.
+
+**The belief B killed: that the entries were the cheap half.** `FightManager`'s comment claimed "about a hundred MB of entries against the two hundred
+the dropped records save". Priced properly and measured, an entry costs about as much as the object it protects — 50 B in a self-keyed dictionary, 36 B
+in a `HashSet`, with 22.8 B of `Dictionary` internals measured per entry against 6.9 B of bucket array for a set — and the cache's *hit rate* decides
+whether it pays. Of 1,609,080 distinct damage records in this capture, **1,348,947 (83.8%) are never restated**: their entries answer no lookup ever
+again while the records stay in the store regardless. Ungated, all that machinery beat *no cache at all* by 16 MB. Declining to remember a value until it
+repeats is where the memory actually was.
+
+Why a Bloom filter can sit next to a cache that must not merge events: it is wrong in only one direction, and neither direction touches a record's
+content. A false "seen" buys an entry nobody needed, which is exactly what the cache did before this class existed; a false "new" would cost one shared
+instance for a repeat — while its bits stand it does not happen, which `RepeatFilterTest.NeverForgetsWhatItMarked` pins over 10k values. Nothing reads
+a value out of the filter, and no answer here changes what a grid totals: sharing is invisible because the records are equal by value, and
+`TryGet_NeverHandsOutADifferentValue` holds that line — whatever comes back is the caller's own instance or one equal to it.
+
+Two decisions inside it, both about not growing. When a window of sightings runs out the filter **begins again instead of doubling**: memory is what it
+exists to protect, and forgetting costs at most one shared instance per value that happens to straddle the reset. Clearing cached data clears the history
+with it (`ClearCaches` → `RepeatStore.Clear`) rather than leaving stale bits that would make every sighting in the next session look like a repeat.
+And the window is counted in *sightings*, not bits — ten bits and four probes reach the design's ~1-in-a-thousand false-positive rate exactly at the end
+of it, which is where the reset is set; counting bits instead would run it deep past saturation, where it says "seen" to everything and the cache
+silently degrades into the ungated one.
+
+**The behavior change players can see**: sharing now starts on a value's *third* sighting, not its second. The first two occurrences of a heal are
+distinct objects — one extra object per distinct record, which is what the 84% of never-restated values save many times over. The old test asserted
+`AreSame` on the second line and was renamed to `Process_RepeatedHeal_SharesOneRecordInstanceFromTheThirdSighting` rather than quietly loosened.
+The heal cache and its filter are static, so that test also became order-dependent in a way nothing else in the suite was: whichever class reached
+`HealingLineParser` first decided whether a heal looked like a repeat. `LineParsersTest` now calls `ClearCaches()` in setup and cleanup; any new test
+that asserts on shared instances has to do the same, or it passes only in its own position in the run order.
+
+**Accepted wart, unfixed**: `HandleDamageProcessed` rewrites `record.Attacker` to `Labels.Unk` about a hundred lines *after* the record was offered to
+the cache (the unknown-spell fix), so for those events the entry just taken can never be found by hash again, and every earlier event sharing the
+instance reads back `Unk`. It is visible in the numbers above: the ungated runs hold 1,612,020 damage entries where this capture has 1,609,080 distinct
+damage values, so about 2,900 entries are ones no lookup can reach — small here, and it grows with however many unknown-spell events a night carries.
+It predates this change and behaves identically under it; un-tangling it means settling the record before offering it, which would change what earlier
+unknown-spell rows display. Not a memory decision — whoever takes it up should decide it as a display one.
+
+What did *not* change, deliberately: the name ids stay. Converting `HitRecord`'s `int` ids to pre-hashed values, or freezing records so they cannot be
+rewritten after caching, measured larger than A+B together, but `StringCache.GetOrAdd` title-cases the spelling every view and export shows — a damage
+row would keep its raw `foob's sword` where it used to read `Foob's Sword`. That is a rename of other people's data to save bytes, and it needs its own
+decision. And the interning inside `GetCachedDamageRecord` is not part of the memory story at all: it is a spelling service that happens to live in the
+miss path, which is why the lookup and the offer are two calls rather than one helper that would settle names for a value already held.
+
+### Reading a report
+
+One real line, every twenty seconds while an instrumented window is open, taken from the end of a 69 minute session:
+
+```
+UI perf 20 s | open fct+tmr:CooldownOverlay-413c | beat delay max 0 ms, stalls 3 worst 2297 ms | render:auto |
+gc0 1 gc1 0 gc2 0 stopped 5 ms | heap 202 MB ws 554 MB alloc 0.6 MB/s paused 0.32% since start |
+trig.timerTick n=220 avg 0.1 max 0.4 ms, trig.timerBar n=45 avg 0.1 max 0.1 ms, fct.feed n=1492 avg 0 max 0 ms,
+ui.fightTable n=20 avg 0 max 0 ms, trig.logBatch×1, trig.logEntry×1, fct.queue=0, fct.drop=567, fct.hits=0, trig.timerBars=11
+```
+
+Wrapped here for the page; it is one line in the log, and the surface name carries a window hash. Everything up to `render:auto` is the watchdog: which
+windows were open, how late the last beat's callback actually was, how many stalls the process has ever detected, and whether WPF fell back to software
+rendering. The `gc …` clause is the window's own collector figures — one gen0 in twenty seconds, nothing stopped, the quiet case — and `paused` is the one lifetime
+figure on the line. Quoted exactly as that build wrote it: it reads 0.32% where summing this file's own `stopped` column gives 35.48 s over 4,166 s of life,
+which is why that figure is computed here now (0.85% for this moment) and why both it and the stall counters carry a `since start` label this transcript
+predates. The tail is `PerfCounters.FormatWindow()`: per-span counts and times for the window, then the gauges — and `fct.hits=0` with `fct.feed n=1492` is
+worth pausing on, because it says the overlay pumped 1,492 times in twenty seconds and had nothing alive to draw.
+
+`UI STALL (open)` and `UI STALL closed` bracket one episode; the closed line's number is how late the beat ran, which is a lower bound on
+how long the thread was unavailable. Read them in order:
+
+1. `in progress …` — a span named there is the occupant, and the slow-pass warning for that same name (`slow UI pass meter.loadstats:
+   812 ms (threshold 150 ms)`) will usually already be in the log, because any span over `PerfJournal.SlowPassMs` (150 ms: nine frames at
+   60 Hz) complains on its own account, throttled to once per five seconds per name. A stall that names `nothing` is not a named span: it is
+   something outside the instrumented paths — the framework, another window nobody timed, or native code.
+2. `ui thread: blocked …` / `running …` — which of the two it was, since "nothing of ours ran" reads both ways. Blocked sends you looking
+   for a wait (a lock, the render thread, a driver); running sends you looking for a pass nobody timed, in a trace.
+3. `open …` — if the stall's window is not in that list, it is not the cause.
+4. The heartbeat's cost table — worst spans first, so one 40 ms pass outranks nine hundred 0.2 ms ones, since the question is who held the
+   thread and not who is chattiest. Each kind gets its own room on the line: with eight surfaces open the spans alone filled ten rows and
+   every counter fell off, including the drop counters — the line has to carry what arrived and what was discarded during it, not just what
+   ran.
+5. `gc2`, `stopped N ms` and `alloc` in the same window — a gen2 collection in the window of a stall is memory pressure and wants different code;
+   a stall with no collections is somebody's loop. And if a freeze is reported by neither the stall lines nor `beat delay`, look for
+   `ui.worldstop` / `STOP-THE-WORLD` before believing the run was clean: those are the ones where nothing inside the process could watch — unless the line
+   says `our own gc.tidy`, which means we stopped it ourselves and the counters were merely late.
+6. `render:software` — a machine that fell back to software rendering changes what every other number on the page means.
+
+The session that followed, run specifically to have everything open at once — overlay, meter, text overlay, trigger log and four timer
+overlays, with the live log file opened *while* two simulated clients were still writing to it — cleared the rest of the list, so none of it
+gets re-examined. Four timer overlays cost 31.5 passes a second averaging 0.08 ms and the trigger grid's refresh 0.4 a second averaging
+0.04 ms: a few milliseconds of UI time per second summed. The concurrent load allocated at up to 925 MB/s for 38 s and never delayed a beat
+by more than 31 ms, so loading costs memory rather than responsiveness — heap 0.3 GB to 2.4 GB and flat from then on, no leak with every
+surface open. After that the longest beat delay in nine and a half minutes was 31 ms. Whatever the reported freezes are, they are not any
+pass this code measures, which is why the probe above is the next instrument rather than another span.
+
+### Instrumenting something new
+
+Register a handle in a field initializer, wrap the work in `Begin`/`End` inside a `finally`, and use `PerfCounters.Run` where a
+try/finally would be noise. Two rules: a pass left marked running by an exception keeps naming itself in every stall line afterwards, so
+the `finally` is not optional (`AFaultedPassStopsNamingItself` holds the seam honest); and add the name to this section, because a stall
+line that points at a span nobody can find in the docs is a dead end.
+
+An event raised by a builder arrives on that builder's thread, so anything measured there must not read a property of a UI element before
+handing work to the dispatcher. Pass the element over and read it inside the callback; the reference crosses threads safely, its properties do
+not.
+
+When the thing being measured is a pipeline rather than a pass — several steps whose split decides which one to fix — use `PerfBreakdown`
+rather than registering half a dozen spans by hand: it names them as a set, keeps them sequential, prints the phase breakdown with the sizes,
+and hands its line back to the caller instead of only logging it, because a rule nobody can assert is a rule that quietly changes.
+
+### Taking the instruments back out
+
+This much measuring was borrowed to answer specific questions, and none of it is what the application is for. When the questions stop arriving, delete it as one
+pass rather than letting it age into scenery — a heartbeat nobody reads still costs a `GC.GetGCMemoryInfo()` every twenty seconds and still teaches a new
+reader that this is how the codebase writes logs.
+
+What goes, in the order that leaves the tree compiling:
+
+1. The instrumented spans: every `PerfCounters.Register` in a field initialiser and its `Begin`/`End`/`Record`/`Note`/`Gauge` calls in frame paths —
+   `trig.*`, `meter.*`, `chart.*`, `fct.*`, `audio.synth`, `ui.fightTable`. These are the hundreds of lines, and they are the reason the frame code reads
+   harder than it does.
+2. `EQLogParser.Core/src/perf/PerfCounters.cs`, `PerfGc.cs`, `PerfGap.cs`, `PerfBreakdown.cs`, and `EQLogParser/src/ui/perf/UiBeatMonitor.cs` plus its thread
+   probe, with the tests beside them (`PerfCountersTest`, `PerfGcTest`, `PerfGapTest`, `PerfBreakdownTest`, `PerfJournalTest`, `UiBeatMonitorTest` and the Wpf
+   beat/gap tests), the `PerfJournal.Enabled` gate and the `PerfReport` read in `App`. The wording assertions go with the sentences they pin — do not keep them as
+   a museum.
+3. What stays: **`GcTidyUp` is not an instrument, it is a feature** (it hands gigabytes back at three chosen moments), so `PerfJournal` stays alive for its
+   one line — move that to the ordinary logger if deleting `PerfJournal` with the rest. Likewise `FctFramePacer` paces the display and `FctIngest`'s
+   drop counters answer "did the overlay have room", which is a product decision, not a measurement.
+4. What stays as knowledge: this section, the heap dump, and the two sentences worth remembering from the whole exercise — that a stop-the-world stops the
+   watchdog so `beat delay` cannot see it, and that allocation during a parse (not rendering) is what stops this interface.
+
+
+Everything below was measured against `local/eqlog_Kizant_xegony-09-03-26.txt`: 10,015,348 lines, two full raid nights plus some solo
+killing, which is about what a heavy player loads in one sitting. Instance sizes came from filling an array with half a million records and
+reading `GC.GetTotalAllocatedBytes`; the counts came from feeding the file through `DamageLineParser` and `HealingLineParser`.
+
+| | events produced | distinct by value | repeats |
+|---|---|---|---|
+| damage | 4,799,101 | 2,530,156 | 47.3% |
+| heal | 2,670,820 | 626,506 | 76.5% |
+
+The whole file uses **1,002 distinct names and types**. That is the number that decides what a record should look like: four or five name
+fields per event, drawn from a thousand values, do not want to be references.
+
+**Repeats.** Damage already collapses onto one instance per distinct value in `FightManager.GetCachedDamageRecord`, which keeps 2.27M objects
+off the heap for that file. Heals had nothing of the sort — three quarters of a night's heal lines restate a heal already seen and each one
+reached the store as its own object until `HealingLineParser` grew the same cache. A heal is worth caching harder than a damage event because
+it repeats more often, and `HealRecord` is now equal by value in the same way `DamageRecord` is; both compare the stored ids, so hashing one
+costs four integer compares instead of six string walks.
+
+**Names are ids.** `HitRecord`, `HealRecord` and `DamageRecord` store a `StringCache` id per name (four bytes) where they used to store a
+reference (eight), which is most of the difference below; the text they stand for was already shared by interning, so the pointers were the
+only thing the record owned.
+
+| | before | now |
+|---|---|---|
+| `DamageRecord` | 88 B | 56 B |
+| `HealRecord` | 72 B | 48 B |
+
+Together with the heal cache that is roughly **240 MB of a ~500 MB record footprint** for the file above, and about 2.7M fewer live objects
+for the collector to walk — which matters more than the bytes, since pause length tracks the graph it has to mark.
+
+Two invariants hold this up and both are load-bearing:
+
+- **ids are assigned ordinally.** `StringCache.GetId` matches exactly, so ids partition names precisely the way references did — `"spell"` and
+  `"Spell"` stay two symbols. Whatever normalization a caller wanted before still happens where it happened (`GetOrAdd` title-cases damage
+  names in `GetCachedDamageRecord`, and heals call it themselves). What that interning now decides is *spelling*: a record hands back the text
+  that was stored, so grids, exports and the log viewers see what they saw before. It is no longer what makes repeats cheap to keep — the value
+  lookup above does that — which means the damage cache could one day be judged on its own merits without renaming anything.
+- **ids are never reused and never cleared.** `StringCache.Clear()` still drops the dedup dictionary, but the id tables outlive it: records
+  already stored carry ids, and letting names go mid-session would silently rename them. The cost is bounded by however many distinct names and
+  spells the process ever sees, which on two raid nights is four digits.
+- **resolving a name takes no lock.** A read used to be a field load and is now an index into state the parser thread appends to, on the UI thread,
+  inside loops over millions of records — so `StringCache` keeps names in fixed pages rather than one growing list. Growth allocates a fresh page and
+  reveals it by publishing a longer directory in one write; nothing is ever moved, so a reader either sees a name or sees nothing, never a list
+  half-grown underneath it. Putting a `List<string>` here would have worked on paper through the happens-before of whoever published the record and
+  would have been the worst kind of thing to rely on: correct until some later caller stores a record somewhere unsynchronized. The parse of the file
+  above ran the same in nine seconds either way, so the pages cost nothing to keep.
+
+**What is still on this road.** Records being small is step one; the layout step is storing a fight's hits in flat arrays instead of a
+`List<IAction>` of heap objects, which would take the damage side from ~140 MB to something like 60-80 MB and let the `_damageCache` dictionary
+(order of 100 MB of entries at 2.5M keys) go away entirely, since a repeat stored inline costs bytes rather than an object. It is blocked on one
+thing worth knowing before anyone starts: `StatsUtil.UpdateStats(PlayerSubStats, HitRecord, …)` and `LineModifiersParser.UpdateStats` are shared
+by damage *and* heals, so a struct-per-hit representation either forks that stat logic in two or materializes records again on every summary
+rebuild — and the summary rebuilds every few seconds during a fight. The two ways past it are to hoist that logic onto the fields themselves (an
+interface over "a hit", with rows implementing it by index rather than by identity) or to give heals their own row shape and let each keep its own
+copy of the rules. Either is a branch of its own; measure with `stopped` and `gc2` before believing any claim about it.
+### TimeRange: merging copies, adding adopts
+
+Two rules live in this class and only one of them was ever written down. **`Add(List<TimeSegment>)` adopts**: the segments handed to it become part of
+the list, and the next overlapping `Add` welds them *in place* (`BeginTime`/`EndTime` are public setters). **`new TimeRange(segments)` copies.** The two
+look alike and behave differently, so the safe rule is: anything merging a range it does not own uses `Add(TimeRange)`, added here for exactly that
+reason - it copies one segment at a time.
+
+The leak was not hypothetical. Computing a group's uptime rewrote the players it summarised: `DamageSummary` collected `stats.Ranges.TimeSegments`
+*references* into a per-group cache, then merged that cache into a throwaway range and asked for a total - which welded span objects still owned by live
+players. Reproduced in minutes with today's API before any fix was written (a test that has since gone: three spans for A, B sitting on A's weld point,
+sum the group, and A's own spans had changed length).
+
+**Shipped: a group derives its seconds from its members.** `StatsUtil.MergeMemberRanges(members)` unions each member's `Ranges` into a fresh range by
+copying, and `BuildGroupedPlayers` calls it on every pass. That deletes the cache (`GroupEntry.TimeSegments`), the collection that filled it, and the one
+external removal in the tree:
+
+```csharp
+oldGroup.TimeSegments.RemoveAll(t => player.Ranges.TimeSegments.Contains(t));   // gone
+```
+
+That line was a hand-patched cache update, needed only because moving a player between groups takes an incremental path that skips
+`InitializeGroupTracking`. It depended on `List.Contains`, which for `TimeSegment` is **reference** equality - the class declares `Equals(TimeSegment)` but
+implements neither `IEquatable<TimeSegment>` nor `Object.Equals`/`GetHashCode` - so it worked only while the exact objects survived in the player's list.
+Removals from a segment list happen inside `Add` (`RemoveRange`), and one reachable-by-inspection path replaces a player's ranges with value copies
+(`DamageStatsBuilder`: `stats.Ranges = new TimeRange(range.TimeSegments)`); if that ran between collecting and removing, `Contains` would match nothing and
+the old group would keep 100% of the departed player's uptime. Whether it does run in that order was never traced, because it no longer matters: there is
+no snapshot to invalidate. Guards: `EQLogParser.Test/src/util/MergedTimeRangesTest.cs` - union covers every member, overlapping members count once (which is
+why a group cannot sum its members' `TotalSeconds`), order independence, rebuild-twice stability, and the aliasing guard that fails if `MergeMemberRanges`
+or `Add(TimeRange)` is switched back to adoption. Verified to bite: reintroducing adoption fails 3 of the 11.
+
+**The tick rule, stated.** `GetTotal()` treats silence as activity: a bridge span is inserted for every pair closer than `Offset = 6`, which is why asking
+for a total mutates the list. Because `TimeSegment.Total` is `End - Begin + 1`, the unit is off by one from wall clock: gap 1 means *no* silence, so the
+rule fills **up to 5 seconds of actual dead air, inclusive at 5** (measured: gap 6 → 21 s reported; gap 7 → 15 s reported). Chains compound without limit -
+five 3-second spans with 4 s between each report 31 s from 15 real ones. Constant since the initial import, no comment on it; neighbouring conventions are
+`SpellCountBuilder.DmgOffset = 5` and `StatsUtil.SpecialOffset/DeathOffset = 15`.
+
+**Open at the time: folding that rule into `Add` so reads stop writing.** Prototyped in `local/timerange-lab/FastRange.cs` (`bridgeGap`) and measured against
+the live class over **95,389 accepted adds**: totals differed 0 *and* the welded lists differed 0 - applying a "within 6 s" closure at insert reaches exactly
+the list that read-time bridging reaches, and shape stops depending on who asked first. `GetTotal()` is idempotent today (ask1 = ask2 over ~160k asks), so
+there is no compounding bug to preserve. Two things I got wrong on the way and fixed by measurement: my first fuzz reported a 14% mismatch, which was the
+harness feeding the two structures different inputs (an "inverted" span with `begin == end` is a legal one-second point that `Add` accepts); and I flagged
+the per-span consumers as a risk when they are provably unaffected - `SpellCountBuilder` queries `[begin-30, end+15]` and `StatsUtil` ±15, and two spans
+within 6 s already have overlapping query windows (6 <= 45, 6 <= 30), so welding them cannot change what those loops ask for.
+
+### TimeRange: the tick rule lives in Add
+
+**Shipped.** `Add` welds a span that lands within `Offset = 6` of an existing run - the search starts at "first span whose `EndTime` reaches `begin - Offset`",
+the overlap test carries `+ Offset`, and the rightward swallow does too. `GetTotal()` is now a sum over the spans: no bridge list, no `Add` called from a
+getter, no rewrite of the thing it was asked about. The invariant is *runs in a range are always more than `Offset` apart*, and `Add` is the only door -
+the `List` overload, both constructors and `Add(TimeRange)` all come through it.
+
+Proven three ways rather than by review, in `local/timerange-lab` (`-- equivB`, not part of the build): **162,447 accepted adds** across four input shapes
+(in order, out of order, single-second points, endpoints touching, inverted spans, nulls), with the frozen `OldTimeRange` read after every add, the live
+class, and an independent model computed from the added spans themselves:
+
+```
+  totals disagreed with old      : 0            (and the same counter covers the independent model: all three always agree)
+  live list != old's post-read   : 0            <- the shape the rule-at-insert produces is exactly the shape a bridging read produced
+  invariant broken in live       : 0            <- sorted, disjoint, every pair more than a tick apart
+  live list != old's UNREAD list : 120,708      (74.3% of steps - the intended change: silences are welded from the start)
+```
+
+The consequence nobody can see in those numbers is the good one. `StatsUtil.UpdateMinMaxTimes` buys "the last N seconds" by walking spans and spending their
+lengths, and it was spending *raw* lengths while `TotalSeconds` reported *bridged* ones - the two definitions of a second disagreeing inside one filter.
+Synthetic hour of bursts, asked for the last 600 seconds:
+
+| quiet stretches | window the old walk returned | what the meter reported for it | after |
+|---|---|---|---|
+| up to 4 s | started at 2,849 | **753 s** for a 600 s filter | starts at 3,001, **601 s** |
+| up to 8 s | started at 2,704 | **894 s** | 2,884, **714 s** |
+| up to 11 s | started at 2,511 | **1,080 s** | 2,701, **890 s** |
+
+So the "last N seconds"/"first N seconds" filters now hand back what they were asked for instead of up to 80% more, and a filtered select's `TotalSeconds`
+agrees with the number in its own name. Cost moved the same way as the search did: 40 names x 800 fight spans build **25.4 → 2.6 ms**, five totals
+**6.4 → 0.1 ms**, same answer; 200,000 casting ticks three seconds apart now sit in **one span** from the first insert instead of waiting for a read.
+
+**What changed meaning** (the honest list, since this is the part a diff cannot show):
+- `TimeSegments` is welded *always*, so membership tests change side: `TimeCheck(line, ...)` - which decides whether a clicked line falls in a player's
+  activity - now says yes inside a ≤ 5 s silence whether or not anybody asked for a number first. Previously the answer depended on call order, which is the
+  hidden bug in the question.
+- Two spec tests pinned the old behaviour and were replaced, not deleted: `GetTotalBridgesTheSegmentListAsASideEffectOfBeingRead` became
+  `AddingWithinATickWeldsTheRunAtInsert` + `ReadingTheTotalLeavesTheListAlone`, and the brute-force run model in
+  `ManyOutOfOrderAddsProduceExactlyTheBruteForceRuns` now folds short silences because `Add` does. Those were the only 2 failures in 1,209 tests when the rule
+  moved; both were assertions about mechanism. `AssertSortedAndDisjoint` gained the gap rule, so every sweep in that file proves the invariant for free, and
+  `ExactlyATickOfSilenceWeldsAndOneSecondMoreDoesNot` pins the boundary (6 welds, 7 does not).
+- The lab's older comparison `-- equivA` is **red by design** now: 310,086 whole-list disagreements over 1.92M ops, **0** in totals, every one of them a pair
+  of runs ≤ 6 s apart welded early. `-- equivB` is the authoritative comparison from here on.
+- `StatsUtil.FilterTimeRange` copies the spans it clips instead of handing the caller's own `TimeSegment` objects to `Add`, which welds what it is given -
+  adoption was already a leak and the rule made it reach further. Guarded by `MergedTimeRangesTest.FilteringARangeNeverEditsTheSource`.
+- Hand-built lists are now a shape the class cannot produce. `TimeSegments` is public, so a caller appending directly (three test fixtures did) skips the
+  rule and gets a total that misses the silences their own data implies; all three go through `Add` now. Production code never bypassed it - the only
+  `.TimeSegments.Add(` in the tree was already `TimeRange.Add`.
+
+**Auditing it on a real log**: `StatsUtil` logs one Debug line per windowed build, which is where before/after runs can be compared without opening two
+windows - `Stats window: asked min 0 max 300 -> 12345 .. 12645; 7 spans, 300.0 counted seconds (raw extent 412)`. On the old build the counted seconds exceed
+the requested maximum; on this one they land on it. Everything else in the two builds should be letter-identical.
+
+## Timer overlays: how a bar gets taken away
+
+A countdown row is drawn because something put it in `TimerOverlayWindow._timerList`, and three things are supposed to take it out: the row's own scheduled
+removal, a line matching "end early", and the overlay dropping rows whose model says `IsRemoved`. Every stuck-bar complaint is one of those failing, and each
+had a hole. The rules that decide when a row may leave live in **`EQLogParser.Core/src/control/util/TimerLifecycle.cs`** — on plain numbers rather than on a
+window, because every one was found by measuring an arithmetic result:
+
+```
+dotnet test EQLogParser.Test/EQLogParser.Test.csproj --filter TimerLifecycle     # cross-platform, no STA, no window
+```
+
+- **A duration cannot be trusted.** The length comes from the trigger config or a `TS` capture through `DateUtil.SimpleTimeToSeconds`, which answers in **uint**
+  seconds; the only test on the whole path was `> 0`. A capture of `999999999` makes the removal delay `(int)(seconds * 1000)` **saturate** to `int.MaxValue`
+  without throwing, so the task whose entire job is deleting the bar sleeps 24.8 days and the row sits at `0:00` for the session — keeping the render loop (which
+  stops only on an empty list) alive with it. Further out, a typed `1e12` wraps `begin + TPS*seconds` into the **past**: nothing is drawn (`remaining` is guarded
+  `>= 0`), so the row can never be offered for removal, and in "standard time" mode its `DurationTicks` is the divisor that flattens every other bar. Durations are
+  clamped where they enter (`MaxDurationSeconds`, a day) and all the arithmetic saturates instead of wrapping (`EndTicks`, `TPS`, and `DelayMs`, which can never be
+  negative — `Task.Delay` throws on that, in a task nobody observes).
+- **A row arrives with no future.** Start is fire-and-forget while Stop waits on the overlay's render semaphore, so nothing anywhere keeps Add before Stop, and a
+  Stop only removes what is already in the list. A short countdown whose removal task wakes while its own row is still queued loses that way, and so does the
+  "restart timer" option under a burst: three lines matching one trigger, message two cancelling message one's row before that row's insert lands. Either way the
+  insert lands a row past its end — which produces no model, so nothing can ever take it away, and whatever the bar last showed stays up. `AcceptsRow` refuses it
+  at the door. `ThreeMessagesAtOnceNeverLeaveARowBehind` enumerates all 720 service orders of `A1 S1 A2 S2 A3 S3`: **630 stranded a row as shipped, none do now.**
+- **A row has no length at all** — the shape that reads as *"a timer appeared at 0:00 and never left"* for a two-minute spell, which is not a race at all. The
+  display cannot draw "nothing": `DateUtil.FormatTicks` answers `00:00` for zero *and* for every negative value (`ARowWithNoLengthNeverBecomesAForeverZeroBar`
+  pins those strings). One wrong frame in the normal mode; in **show reset** mode permanent, because the cooldown/idle text *is* `FormatTime(DurationTicks)` with
+  `IsRemoved` false by design. The display keeps that behaviour (a real cooldown placeholder has no time left to show) and a lengthless row never reaches an
+  overlay — from `TriggerProcessor` it is not offered at all, though the trigger still fires, speaks, logs and repeats exactly as before, none of which needed a
+  painted bar. What to tell a player reporting this: fill in the trigger's duration.
+- **Idle rows only aged when the whole overlay went quiet.** The shipped rule at the foot of the render loop clears greyed cooldown rows once *every* timer has
+  finished and an idle timeout is configured, which in a raid — where something is always counting down — is never, so they accumulated all night. They now age
+  per row from when that row stopped being live (`RetainIdleRow`; the later of the countdown and its reset). With no idle timeout configured, `IdleNever` keeps
+  the shipped "idle forever".
+- **A fault in the render loop used to be permanent.** `StartRenderingAsync` could fault with `_isRendering` still `true`, and a loop is started only
+  `if (!_isRendering)` — so every later timer joined a list nothing painted: the overlay froze on its last frame, which for a bar caught at its end reads `0:00`.
+  The wrapper now clears the flag in a `finally`, so the next timer re-arms it. `StartTimerAsync`'s catch unwinds only the loop *it* armed; clearing one other
+  rows are still using was itself a way to freeze an overlay.
+
+The backstop is `ReapForgottenRows`, called under the render lock from the long tick: it drops live rows whose end plus `ReapGraceTicks` (2 s) has passed, which
+is how a stop lost against a closing dispatcher, or routed to a window the trigger no longer uses, gets cleaned up in seconds instead of never. The grace is what
+keeps the design intact — an owner that stops its own timers always wins, and the `0:00` frame still gets painted. **Zero reaping is the healthy expectation**; a
+row that has to be reclaimed had no owner.
+
+**Do not "simplify" these away.** `RetainRow` ignoring the reset phase looks wrong and is not: a row in the *live* list long past its end has no owner, and letting
+the cooldown display vouch for it is how the leak stays. `DelayMs` returning 0 rather than -1 for an empty timer is not a rounding choice — `Task.Delay` throws on
+negative, in a task nobody observes. And the clamp belongs at creation, not in the display: every consumer of these numbers has to be unable to overflow, not only
+the one showing a bar. Keep the short tick in the `else` of the long-tick test in `RenderTimerLoopAsync`: the long tick runs when `_tickCounter` wraps to zero, so
+anything that can skip the reset while cooldown rows are up stops the overlay rebuilding bars at all.
+
+## Timeline rows: what a saved layout keeps, and how a row comes back
+
+A timeline layout stores `SpellOrder` and nothing else about visibility: the list is exactly the rows that were showing,
+in the order they were showing. The ✕ at the head of a row drops the spell out of `_keyOrder`, so before the rows
+dropdown there were no bytes anywhere distinguishing *"you turned this off three fights ago"* from *"this fight never
+contained it"* — and no way back short of rebuilding the layout. The fix is deliberately **not** a hidden list in the
+file. The universe of rows is the fight itself (`_spellRanges`) filtered by the same `IsOffered` test `Display()` draws
+with, so the dropdown can show what is switched off as unchecked rows without any new state: **absent from `SpellOrder`
+means off, never lost.** Old layouts load untouched. `HiddenSpells` is gone with it — `SaveLayout` filled it from
+`_selfOnly.Keys` (the self-only lookup, which is about *which* messages a spell has, not whether you want its row) and
+`ApplyLayout` never read a byte of it; System.Text.Json ignores the stale member in files already on disk.
+
+Two rules worth keeping:
+
+- **`_rowsSeeded`, not `Count == 0`, decides whether the order list still needs seeding.** `Display()` used to read an
+  empty list as "nobody initialised me" and refill it with every spell alphabetically. With a switch-board dropdown
+  that is a bug rather than a convenience: Unselect All empties the list on purpose, and the next redraw would have
+  resurrected all of it. An empty row list is a choice.
+- **A row ticked back on lands at the bottom and gets dragged home.** Nothing remembers the slot a row held before its
+  ✕ took it out; remembering would mean storing hidden rows *with positions*, plus a version marker for files written
+  without them — the file change this whole design exists to avoid. `TimelineRows.Apply` keeps that rule out of the
+  UserControl so it can be asserted (`EQLogParser.Wpf.Test/src/ui/chart/TimelineRowsTest.cs`; Windows-only assembly,
+  so it builds everywhere and runs there).
+
+`Select All` / `Unselect All` in this dropdown are momentary buttons rather than the latching pair from
+`UiElementUtil.PreviewSelectAllComboBox`, because that helper reads backwards once anything has been ticked: a click on
+a *Select All* whose box is empty routes to `Toggle("Unselect All", false)`, which unchecks every row and lights the
+*Unselect All* latch. In the class filters nobody noticed because `SharedControls` starts everything checked — two
+clicks on their Select All simply clears the list. Here both action boxes stay empty (`e.Handled` on the container's
+preview, so the inner checkbox never sees the click) and the closed combo carries the state instead: **"12 of 40 Rows"**,
+which is also the only hint a player gets that a layout — or an old ✕ — is holding rows back. `ChatViewer`'s channel
+pair already keeps its own local version for the same reason; the shared helper still serves the class lists, which are
+all-on by design, and is left alone.
+
+## Choosing a file: one engine, and what it swallows
+
+Three implementations of the same three jobs lived here until recently: the Windows API Code Pack
+(`CommonOpenFileDialog`, also doing folders with `IsFolderPicker`), `Microsoft.Win32.OpenFileDialog` /
+`SaveFileDialog`, and a `System.Windows.Forms.FolderBrowserDialog` for the NAG database folder. The reason for
+three was nobody's. Add up every chooser in the app — 19 of them — and the whole feature set is a filter, a
+suggested filename, a title, a default extension and a starting folder: no multi-select, no custom places, no
+shell items, nothing that one engine can do and another cannot. What three engines did buy was three ways to
+fail, because each validated `InitialDirectory` in its own manner and only some of them threw.
+
+They are one file now: `EQLogParser/src/ui/util/FileDialogUtil.cs`, the only place a dialog gets constructed
+(`PickFile`, `PickFolder`, `SaveFile`), on the dialogs that ship inside .NET — `OpenFileDialog`, `SaveFileDialog`,
+`OpenFolderDialog`. The folder dialog arriving in .NET 8 is what made consolidation possible at all; while the
+replacement was missing, "use the Code Pack" had a reason. The package went out with it: reference gone, both dlls
+out of `sign.cmd` and the installer, `[InstallDelete]` entries added so an upgraded install takes the stale copies
+with it too.
+
+What every call keeps, and why:
+
+- **A starting directory is only used while it exists.** `ResolveDirectory` takes a folder or a full file path and
+  answers with the folder, or null for "Windows decides". Saved paths go stale — drive unmounted, EQ folder
+  renamed, `Logs` moved into OneDrive — and a chooser pointed at a folder that isn't there answers with whatever
+  exception that shell call felt like throwing.
+- **Nothing escapes to the click handler.** Two attempts: the caller's folder, then no folder at all so Windows
+  opens wherever it keeps that kind of dialog. Then null, which all 19 callers already treat as "nothing
+  happened". That is not politeness. `App.xaml.cs:73` handles `DispatcherUnhandledException` and sets `Handled`,
+  so a *managed* exception at Export was never what closed the window — which means "the app vanished" describes a
+  native fault, somewhere no `catch` reaches. Dropping the interop wrapper we do not control is the strongest fix
+  available for a crash we cannot reproduce; an injected third-party shell extension is the other candidate, and it
+  names itself in Event Viewer → Windows Logs → Application → Application Error, faulting module.
+- **A chooser that failed twice says so out loud.** Cancel and failure both arrive as null, which is precisely what
+  a caller wants and precisely what a player cannot tell apart. So `Show` ends with a `MessageWindow` — inside its
+  own try, because an error path that can throw is not an error path — and the log carries the control's name:
+  *"the spell count import chooser failed from 'D:\Logs'"*. Before this, "clicked Export, nothing happened" was the
+  entire user experience of a broken chooser.
+- **Owner windows are real, and one of them can throw.** Several sites called `ShowDialog()` with nobody to own the
+  dialog, which is how a picker ends up behind the window it belongs to and un-clickable — so every call passes an
+  owner now. Handing `CommonDialog.ShowDialog(owner)` a null owner is fine (it falls back to the active window), but
+  handing it a *window whose handle does not exist yet* throws `InvalidOperationException`: `WindowInteropHelper.Handle`
+  is zero until that window has been shown. A click inside a visible window cannot hit this, so it stays theoretical —
+  which is exactly why the second attempt drops the owner along with the folder rather than throwing the same way twice.
+
+Where a chooser *starts* is deliberately unchanged for saves: every save call passes null and so keeps Windows'
+remembered location, exactly as each of them behaved before. The log picker is the exception that was asked for —
+this character's log folder, then the newest recent file whose folder still exists, then whatever Windows wants to
+show — and `OpenLogFile` no longer rethrows on the way past it, which was the only bare `throw;` in the app.
+
+### The sound path cell answers a click, and keeps its text selectable
+
+`TextSoundEditor` shows a sound file picked out of the file system in a read-only text box, and that box used to be a
+dead display: the only way back to the chooser was to move the options dropdown off "Browse for Sound File" and pick
+it again, because re-picking the item already on show raises no `SelectionChanged` at all. Clicking the path opens the
+chooser now — which is one mouse button doing two jobs, so `EQLogParser/src/ui/util/ClickNotDrag.cs` decides between
+them:
+
+- **The excursion latches.** A selection drag that wanders off and happens to come back over its own press point is
+  still a drag. Comparing the press point against the release point called that a click and opened a dialog on top of
+  the text being selected.
+- **The tail of a double-click never arms**, so the word-select gesture does not stack a second chooser behind the
+  first one.
+- **A release with no armed press answers false**: focus landing in the cell cannot summon a dialog.
+- **The release handler listens with `handledEventsToo`.** The text box owns this click — caret and selection — and
+  marks it handled when it is done, so a plain `+=` on the bubbling event risks never running at all, which a player
+  experiences as "clicking the path does nothing". Listening after the control keeps its half of the gesture and
+  still gets the chooser.
+- The tolerance is six device-independent units rather than `SystemParameters.MinimumHorizontalDragDistance`, because
+  that dial is the shell's user-tweakable `SM_CXDRAG` and a test written against it changes results when somebody
+  adjusts their mouse. `EQLogParser.Wpf.Test/src/ui/util/ClickNotDragTest.cs` holds each of these, and needs Windows to
+  run like the rest of that assembly.
+
+The box stays read-only but carries a visible caret and an inactive selection highlight, so the path can still be
+selected by drag, by Shift and the arrows, and copied while the chooser has focus. Where the chooser *starts* follows
+the rule above: the folder of the path on screen, or nothing at all when no path is showing — "pick a different one"
+usually means another file in this folder. The dropdown itself is untouched: re-picking "Browse for Sound File" still
+does nothing, and the path is the door.

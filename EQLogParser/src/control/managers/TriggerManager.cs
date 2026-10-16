@@ -1,4 +1,4 @@
-﻿using log4net;
+using log4net;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -41,6 +41,12 @@ namespace EQLogParser
 
     internal async Task StartAsync()
     {
+      /*
+       * Resume (MainWindow's PowerModes.Resume handler) restarts a manager that Suspend disposed through DisposeAsync. The flag has to
+       * come back with the manager: nothing else ever clears it, so once it survived a resume every later DisposeAsync — including the
+       * one App makes at shutdown — returned early at its own guard and silently skipped taking the log readers and overlay windows down.
+       */
+      _isDisposed = false;
       CreateTimers();
       await TriggerUtil.LoadOverlayStyles();
       TriggerStateDB.Instance.OverlayImportEvent += OverlayImportEvent;
@@ -60,6 +66,19 @@ namespace EQLogParser
       }
 
       TriggerOverlayManager.Instance.StopOverlays();
+    }
+
+    /// <summary>
+    /// Clears all variables, counters, and expiry times across all trigger processors.
+    /// Called by {EQLP:CLEAR} to reset variable state without stopping triggers.
+    /// </summary>
+    internal async Task ClearVariablesAsync()
+    {
+      var processors = await GetProcessorsAsync();
+      foreach (var processor in processors)
+      {
+        processor.ClearVariables();
+      }
     }
 
     internal async Task<List<LogReader>> GetLogReadersAsync()

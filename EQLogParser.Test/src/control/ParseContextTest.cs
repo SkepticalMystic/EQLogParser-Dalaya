@@ -239,7 +239,31 @@ namespace EQLogParserTest
       // Before the fix, SeedFrom copied verified players/pets/mercs but NOT the class maps, so
       // every merged player showed a blank Class. The main DPS/Tanking tabs read the live
       // registry directly and were unaffected, which is why only Raid Damage was blank.
-      var className = EQDataStore.Instance.GetClassList().FirstOrDefault();
+      // Core resolves class labels / class validation through host-wired CombatRecordLookup hooks (App.xaml.cs
+      // wires them at startup). Wire the same ones here, against a fresh store, and restore afterwards.
+      var originalLabels = CombatRecordLookup.ClassLabelByEnumName;
+      var originalIsValid = CombatRecordLookup.IsValidClassName;
+      var originalEnum = CombatRecordLookup.ClassEnumByName;
+      var originalStore = EQDataStore.Instance;
+      try
+      {
+        CombatRecordLookup.ClassLabelByEnumName = name => Resource.ResourceManager.GetString(name, System.Globalization.CultureInfo.InvariantCulture);
+        EQDataStore.Instance = new EQDataStore();
+        CombatRecordLookup.IsValidClassName = name => EQDataStore.Instance.IsValidClassName(name);
+        CombatRecordLookup.ClassEnumByName = name => EQDataStore.Instance.GetClassEnum(name);
+        AssertSeedFromCopiesClass(EQDataStore.Instance.GetClassList().FirstOrDefault());
+      }
+      finally
+      {
+        CombatRecordLookup.ClassLabelByEnumName = originalLabels;
+        CombatRecordLookup.IsValidClassName = originalIsValid;
+        CombatRecordLookup.ClassEnumByName = originalEnum;
+        EQDataStore.Instance = originalStore;
+      }
+    }
+
+    private static void AssertSeedFromCopiesClass(string className)
+    {
       Assert.IsFalse(string.IsNullOrEmpty(className), "Expected at least one class name from EQDataStore");
 
       var source = ParseContext.CreateIsolated();

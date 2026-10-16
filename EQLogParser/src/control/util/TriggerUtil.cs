@@ -1,6 +1,6 @@
-﻿using EQLogParser.Audio;
+using EQLogParser.Audio;
 using log4net;
-using Microsoft.Win32;
+using log4net.Appender;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -24,8 +24,223 @@ namespace EQLogParser
   {
     public const string ShareOverlay = "EQLPO";
     public const string ShareTrigger = "EQLPT";
+
+    // Legacy: shows file dialog and processes in one call
     internal static async Task ImportTriggers(TriggerNode parent) => await Import(parent);
     internal static async Task ImportOverlays(TriggerNode triggerNode) => await Import(triggerNode, false);
+
+    // Pick a NAG database directory via folder dialog; returns the path or null if cancelled
+    internal static string SelectNagDatabaseDirectory()
+    {
+      // This one was a WinForms FolderBrowserDialog: a third implementation of the same job, with no owner window
+      // and nothing around it. The app picks folders one way now.
+      return FileDialogUtil.PickFolder(MainActions.GetOwner(), null, "NAG database",
+        "Select the directory containing your NAG database files. (*.json)");
+    }
+
+    internal static string SelectImportFile(TriggerNode parent, bool triggers = true)
+    {
+      var defExt = triggers ? $".{ExtTrigger}.gz" : $".{ExtOverlay}.gz";
+      var filter = triggers ? $"All Supported Files|*.{ExtTrigger}.gz;*.gtp" : $"All Supported Files|*.{ExtOverlay}.gz";
+
+      return FileDialogUtil.PickFile(MainActions.GetOwner(), null, triggers ? "trigger import" : "overlay import", filter, defaultExt: defExt);
+    }
+
+    // Import overlays from a NAG database directory (reads overlays-database.json and parses via NagUtil).
+    // Returns the number of imported overlays, the number of skipped FCT overlays (unsupported),
+    // and notes for overlays imported with reduced fidelity (e.g. reversed timer sort order).
+    internal static async Task<(int Imported, int SkippedFct, List<string> Notes)> ImportNagOverlays(string databaseDirectory)
+    {
+      try
+      {
+        var filePath = Path.Combine(databaseDirectory, "overlays-database.json");
+        if (!File.Exists(filePath))
+        {
+          return (0, 0, []);
+        }
+
+        var json = await File.ReadAllTextAsync(filePath);
+        var imported = NagUtil.ConvertOverlays(json, out var skippedFct, out var notes);
+        if (imported?.Count > 0)
+        {
+          await TriggerStateDB.Instance.ImportOverlays(imported);
+        }
+
+        return (imported?.Count ?? 0, skippedFct, notes);
+      }
+      catch (Exception ex)
+      {
+        Log.Error("Error importing NAG overlays", ex);
+      }
+
+      return (0, 0, []);
+    }
+
+    // Prefix for NAG import root folders ("NAG Ingest - <timestamp>"). Each import creates a new
+    // root so re-imports never update earlier imports — the user deletes what they don't need.
+    private const string NagImportRootPrefix = "NAG Ingest - ";
+
+    // Import triggers from a NAG database directory (reads trigger-database.json and parses via NagUtil)
+    internal static async Task ImportNagTriggers(string databaseDirectory)
+    {
+      try
+      {
+        var filePath = Path.Combine(databaseDirectory, "trigger-database.json");
+        if (!File.Exists(filePath))
+        {
+          await UiUtil.InvokeAsync(() =>
+          {
+            new MessageWindow("Trigger-database.json not found in selected directory.", Resource.IMPORT_ERROR).ShowDialog();
+          });
+          return;
+        }
+
+        var json = await File.ReadAllTextAsync(filePath);
+        // Conversion is CPU-bound (JSON + regex work over the whole database) — run it off the UI thread.
+        var (nodes, results) = await Task.Run(() => NagUtil.ConvertTriggers(json, databaseDirectory));
+
+        // Import overlays BEFORE triggers so that ValidateOverlays() can find them
+        // when triggers reference overlay IDs. Triggers must be imported after overlays.
+        var (overlayCount, fctSkipped, overlayNotes) = await ImportNagOverlays(databaseDirectory);
+
+        // NAG actions reference overlays by their NAG id, but EQLP node ids are store-generated
+        // UUIDs (matched back through OverlayData.Source) — rewrite the references now or
+        // ValidateOverlays strips every one during the trigger import.
+        var overlayRemap = NagUtil.BuildOverlayIdRemap(await TriggerStateDB.Instance.GetAllOverlays());
+        NagUtil.RemapOverlayReferences(nodes, overlayRemap);
+
+        // Count earlier NAG imports so the summary can warn this adds another copy.
+        var priorImports = await TriggerStateDB.Instance.CountChildren(TriggerStateDB.Triggers, NagImportRootPrefix);
+
+        if (nodes?.Count > 0)
+        {
+          var folderName = $"{NagImportRootPrefix}{DateTime.Now:yyyy-MM-dd HH:mm}";
+          // Imported triggers intentionally start disabled — NAG per-character enable states are
+          // not imported; the user enables what they want in the Triggers view.
+          await TriggerStateDB.Instance.ImportTriggers(folderName, nodes);
+        }
+
+        // Generate HTML import report — save in the EQLP log directory
+        // (where the error log lives). This keeps the NAG database
+        // directory clean for users who may want to delete it entirely.
+        var htmlReportPath = string.Empty;
+        try
+        {
+          var logDir = GetLogDirectory();
+          if (!string.IsNullOrEmpty(logDir))
+          {
+            htmlReportPath = Path.Combine(logDir, "nag-import.html");
+            NagUtil.WriteImportReportHtml(results ?? [], htmlReportPath, fctSkipped, overlayNotes);
+          }
+        }
+        catch (Exception ex)
+        {
+          Log.Warn("Could not write import report", ex);
+          htmlReportPath = null;
+        }
+
+        // Show summary dialog
+        await UiUtil.InvokeAsync(() =>
+        {
+          if (results is null || results.Count == 0)
+          {
+            new MessageWindow($"No triggers were processed.\nOverlays imported: {overlayCount}", "NAG Ingest Complete").ShowDialog();
+            return;
+          }
+
+          var imported = results.Count(r => r.ImportStatus == NagImportStatus.Imported);
+          var partial = results.Count(r => r.ImportStatus == NagImportStatus.Partial);
+          var skipped = results.Count(r => r.ImportStatus == NagImportStatus.Skipped);
+
+          var overlayLine = $"Overlays imported: {overlayCount}" + (fctSkipped > 0 ? $" ({fctSkipped} FCT skipped — unsupported)" : "");
+          var message = $"NAG Ingest Complete\n\n" +
+            $"{overlayLine}\n" +
+            $"Triggers processed: {results.Count}\n" +
+            $"Imported: {imported}\n" +
+            $"Partial (some features dropped): {partial}\n" +
+            $"Skipped: {skipped}\n\n";
+
+          if (skipped > 0)
+          {
+            var skipReasons = results.Where(r => r.ImportStatus == NagImportStatus.Skipped)
+              .GroupBy(r => r.Reason)
+              .Select(g => $"{g.Key}: {g.Count()}")
+              .ToList();
+            message += "Skipped triggers:\n" + string.Join("\n", skipReasons.Take(10)) + "\n";
+          }
+
+          if (overlayNotes.Count > 0)
+          {
+            message += $"Note: {overlayNotes.Count} overlay(s) display timers in reversed order vs NAG (no equivalent sort option) — see the report.\n\n";
+          }
+
+          if (priorImports > 0)
+          {
+            message += $"\nNote: {priorImports} earlier NAG import(s) already exist — this import adds a separate copy. Delete any you no longer need.\n";
+          }
+
+          // Missing audio files are listed in the HTML report, not here,
+          // to keep the dialog concise.
+
+          if (!string.IsNullOrEmpty(htmlReportPath))
+          {
+            message += $"\nReport: {htmlReportPath}";
+
+            var msg = new MessageWindow(message, "NAG Ingest Complete", MessageWindow.IconType.Info, "Open Report");
+            msg.ShowDialog();
+            if (msg.IsYes1Clicked)
+            {
+              MainActions.OpenFileWithDefault("\"" + htmlReportPath + "\"");
+            }
+          }
+          else
+          {
+            new MessageWindow(message, "NAG Ingest Complete").ShowDialog();
+          }
+        });
+      }
+      catch (Exception ex)
+      {
+        Log.Error("Error importing NAG triggers", ex);
+        await UiUtil.InvokeAsync(() =>
+        {
+          new MessageWindow("Problem importing NAG triggers. Check Error Log for details.", Resource.IMPORT_ERROR).ShowDialog();
+        });
+      }
+    }
+
+    // Process a previously-selected import file (caller shows progress UI around this)
+    internal static async Task ProcessImportFile(string filePath, TriggerNode parent, bool triggers = true)
+    {
+      var fileInfo = new FileInfo(filePath);
+      if (!fileInfo.Exists || fileInfo.Length >= 100000000) return;
+
+      if (filePath.EndsWith($"{ExtTrigger}.gz", StringComparison.OrdinalIgnoreCase) ||
+        filePath.EndsWith($"{ExtOverlay}.gz", StringComparison.OrdinalIgnoreCase))
+      {
+        await using var fs = fileInfo.OpenRead();
+        using var decompressionStream = new GZipStream(fs, CompressionMode.Decompress);
+        using var reader = new StreamReader(decompressionStream);
+        var json = await reader.ReadToEndAsync();
+        var data = JsonSerializer.Deserialize<List<ExportTriggerNode>>(json, SerializationOptions);
+        if (triggers)
+          await TriggerStateDB.Instance.ImportTriggers(parent, data);
+        else
+          await TriggerStateDB.Instance.ImportOverlays(data);
+      }
+      else if (filePath.EndsWith(".gtp", StringComparison.OrdinalIgnoreCase))
+      {
+        await using var fs = fileInfo.OpenRead();
+        using var ms = new MemoryStream();
+        await fs.CopyToAsync(ms);
+        var data = ms.ToArray();
+        if (data.Length > 0)
+        {
+          var imported = GinaUtil.ConvertToTriggerNodes(data);
+          await TriggerStateDB.Instance.ImportTriggers(parent, imported);
+        }
+      }
+    }
 
     private const string ExtTrigger = "tgf";
     private const string ExtOverlay = "ogf";
@@ -35,8 +250,6 @@ namespace EQLogParser
     private static readonly ConcurrentDictionary<string, CharacterData> QuickShareCache = new();
     private static readonly JsonSerializerOptions SerializationOptions = new JsonSerializerOptions { IncludeFields = true };
     private static readonly Size OriginalResolution = new(1920, 1080); // Hard-coded original screen resolution
-    private static readonly Regex ShareRegex = new(@"\{(" + ShareTrigger + "|" + ShareOverlay + @"):([^\{\}]+)\}", RegexOptions.Compiled |
-      RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static Point CalculateDefaultTextOverlayPosition()
     {
@@ -67,17 +280,26 @@ namespace EQLogParser
       return isValid;
     }
 
+    internal static bool TestConditionProperty(string condition, ConditionEditor editor)
+    {
+      var isValid = string.IsNullOrWhiteSpace(condition) || ConditionParser.Parse(condition) != null;
+      editor.SetForeground(isValid ? "ContentForeground" : "EQStopForegroundBrush");
+      return isValid;
+    }
+
     internal static async Task Copy(object to, object from)
     {
       if (to is Trigger toTrigger && from is Trigger fromTrigger)
       {
         toTrigger.Private = fromTrigger.Private;
         toTrigger.AltTimerName = TextUtils.Trim(fromTrigger.AltTimerName);
+        toTrigger.TimerNameDynamic = fromTrigger.TimerNameDynamic;
         toTrigger.Comments = TextUtils.Trim(fromTrigger.Comments);
         toTrigger.DurationSeconds = fromTrigger.DurationSeconds;
         toTrigger.Pattern = TextUtils.Trim(fromTrigger.Pattern);
         toTrigger.PreviousPattern = TextUtils.Trim(fromTrigger.PreviousPattern);
         toTrigger.PreviousLineWindowSeconds = fromTrigger.PreviousLineWindowSeconds;
+        toTrigger.MatchVariableCondition = TextUtils.Trim(fromTrigger.MatchVariableCondition);
         toTrigger.EndEarlyPattern = TextUtils.Trim(fromTrigger.EndEarlyPattern);
         toTrigger.EndEarlyPattern2 = TextUtils.Trim(fromTrigger.EndEarlyPattern2);
         toTrigger.EndEarlyPattern3 = TextUtils.Trim(fromTrigger.EndEarlyPattern3);
@@ -90,7 +312,14 @@ namespace EQLogParser
         toTrigger.Priority = fromTrigger.Priority;
         toTrigger.RepeatedResetTime = fromTrigger.RepeatedResetTime;
         toTrigger.LockoutTime = fromTrigger.LockoutTime;
-        toTrigger.SelectedOverlays = fromTrigger.SelectedOverlays;
+        toTrigger.EnableTimer = fromTrigger.EnableTimer;
+        toTrigger.SelectedOverlays = fromTrigger.SelectedOverlays is { Count: > 0 } srcOverlays
+          ? [.. srcOverlays]
+          : [];
+        toTrigger.ActiveColor = fromTrigger.ActiveColor;
+        toTrigger.IdleColor = fromTrigger.IdleColor;
+        toTrigger.ResetColor = fromTrigger.ResetColor;
+        toTrigger.FontColor = fromTrigger.FontColor;
         toTrigger.TriggerAgainOption = fromTrigger.TriggerAgainOption;
         toTrigger.TimerType = fromTrigger.TimerType;
         toTrigger.UseRegex = fromTrigger.UseRegex;
@@ -113,10 +342,23 @@ namespace EQLogParser
         toTrigger.EndEarlySoundToPlay = TextUtils.Trim(fromTrigger.EndEarlySoundToPlay);
         toTrigger.EndSoundToPlay = TextUtils.Trim(fromTrigger.EndSoundToPlay);
         toTrigger.WarningSoundToPlay = TextUtils.Trim(fromTrigger.WarningSoundToPlay);
+        toTrigger.EndTimerClearVariables = TextUtils.Trim(fromTrigger.EndTimerClearVariables);
         toTrigger.IconSource = fromTrigger.IconSource;
         toTrigger.VoiceRate = fromTrigger.VoiceRate;
         toTrigger.Volume = fromTrigger.Volume;
         toTrigger.SpellNameLookup = fromTrigger.SpellNameLookup;
+        toTrigger.VariableActions = fromTrigger.VariableActions is { Count: > 0 } srcActions
+          ? srcActions.Select(va => new VariableAction
+          {
+            ActionType = va.ActionType,
+            DataType = va.DataType,
+            VariableName = va.VariableName,
+            Value = va.Value,
+            Step = va.Step,
+            InitialValue = va.InitialValue,
+            TimeToLiveSeconds = va.TimeToLiveSeconds
+          }).ToList()
+          : [];
 
         if (toTrigger is TriggerPropertyModel toModel)
         {
@@ -142,6 +384,9 @@ namespace EQLogParser
         }
         else if (fromTrigger is TriggerPropertyModel fromModel)
         {
+          // The property model's brushes are authoritative for these: they were loaded from the
+          // stored colors when the trigger was selected, so a null brush means the user reset the
+          // color and the stored value must be cleared, not kept.
           toTrigger.ActiveColor = fromModel.TriggerActiveBrush?.Color.ToHexString();
           toTrigger.IdleColor = fromModel.TriggerIdleBrush?.Color.ToHexString();
           toTrigger.ResetColor = fromModel.TriggerResetBrush?.Color.ToHexString();
@@ -200,6 +445,7 @@ namespace EQLogParser
         toOverlay.Width = fromOverlay.Width;
         toOverlay.HorizontalAlignment = fromOverlay.HorizontalAlignment;
         toOverlay.VerticalAlignment = fromOverlay.VerticalAlignment;
+        toOverlay.TextOverlayWrap = fromOverlay.TextOverlayWrap;
         toOverlay.ClosePattern = TextUtils.Trim(fromOverlay.ClosePattern);
         toOverlay.UseCloseRegex = fromOverlay.UseCloseRegex;
 
@@ -251,6 +497,7 @@ namespace EQLogParser
           // make sure old default data is no longer set (should be fixed during startup)
           Application.Current.Resources["OverlayVerticalAlignment-" + toTextModel.Node.Id] = (VerticalAlignment)toTextModel.VerticalAlignment;
           Application.Current.Resources["OverlayTextEffect-" + toTextModel.Node.Id] = toTextModel.UseTextDropShadow ? ThemeConfig.OverlayTextEffect : null;
+          Application.Current.Resources["TextOverlayTextWrapping-" + toTextModel.Node.Id] = toTextModel.Node.OverlayData.TextOverlayWrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
 
           AssignBrushResource(toTextModel, fromOverlay, "OverlayColor", "OverlayBrush", "OverlayBrushColor");
           AssignBrushResource(toTextModel, fromOverlay, "FontColor", "FontBrush", "TextOverlayFontColor");
@@ -362,6 +609,28 @@ namespace EQLogParser
       return text;
     }
 
+    // Resolves a sound file reference to a full path. If the filename contains
+    // a path separator, it is treated as an explicit (absolute or relative) path.
+    // Otherwise, it is resolved from the default data/sounds directory.
+    internal static string ResolveSoundPath(string soundFile)
+    {
+      if (string.IsNullOrEmpty(soundFile))
+      {
+        return null;
+      }
+
+      // If it contains a path separator, treat as an explicit path
+      if (soundFile.Contains('\\') || soundFile.Contains('/'))
+      {
+        return Path.IsPathRooted(soundFile)
+          ? soundFile
+          : Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, soundFile));
+      }
+
+      // Otherwise, look in the default sounds directory
+      return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "sounds", soundFile);
+    }
+
     internal static bool SoundFileExists(string text)
     {
       if (string.IsNullOrEmpty(text))
@@ -369,7 +638,7 @@ namespace EQLogParser
         return false;
       }
 
-      return File.Exists(@"data/sounds/" + text);
+      return File.Exists(ResolveSoundPath(text));
     }
 
     internal static bool MatchSoundFile(string text, out string file, out string notFile)
@@ -583,13 +852,13 @@ namespace EQLogParser
           {
             var isTriggers = exportList[0].Name == TriggerStateDB.Triggers;
             var result = JsonSerializer.Serialize(exportList);
-            var saveFileDialog = new SaveFileDialog();
             var filter = isTriggers ? $"Triggers File (*.{ExtTrigger}.gz)|*.{ExtTrigger}.gz" : $"Overlays File (*.{ExtOverlay}.gz)|*.{ExtOverlay}.gz";
-            saveFileDialog.Filter = filter;
+            var pickedFile = FileDialogUtil.SaveFile(MainActions.GetOwner(), null,
+              isTriggers ? "triggers export" : "overlays export", filter);
 
-            if (saveFileDialog.ShowDialog() == true)
+            if (pickedFile != null)
             {
-              var gzipFileName = new FileInfo(saveFileDialog.FileName);
+              var gzipFileName = new FileInfo(pickedFile);
               var gzipTargetAsStream = gzipFileName.Create();
               var gzipStream = new GZipStream(gzipTargetAsStream, CompressionMode.Compress);
               var writer = new StreamWriter(gzipStream);
@@ -610,18 +879,27 @@ namespace EQLogParser
       }
     }
 
-    internal static async void CheckForStop(ChatType chatType, string action)
+    /// <summary>Check for embedded EQLP commands ({EQLP:STOP}, {EQLP:CLEAR}) and execute them.</summary>
+    /// <remarks>Called fire-and-forget from the chat processing loop (Task.Run context). Uses async void intentionally.</remarks>
+    internal static async void CheckCommands(ChatType chatType, string action)
     {
-      if (chatType.Sender == null || action == null)
-      {
+      if (chatType?.Sender == null || action == null || !chatType.SenderIsYou)
         return;
-      }
 
-      // handle stop command
-      if (chatType.SenderIsYou && (chatType.TextStart - 27) is var s and > 0 && action.Length > s
-          && action.AsSpan()[s..].StartsWith("{EQLP:STOP}", StringComparison.OrdinalIgnoreCase))
+      // TextStart is an absolute position in the full log line (includes 27-char timestamp prefix).
+      // Since 'action' has the timestamp stripped, subtract 27 to get the correct offset.
+      var offset = chatType.TextStart - 27;
+      if (offset > 0 && action.Length > offset)
       {
-        await TriggerManager.Instance.StopTriggersAsync();
+        var tail = action[offset..];
+        if (tail.StartsWith("{EQLP:STOP}", StringComparison.OrdinalIgnoreCase))
+        {
+          await TriggerManager.Instance.StopTriggersAsync();
+        }
+        else if (tail.StartsWith("{EQLP:CLEAR}", StringComparison.OrdinalIgnoreCase))
+        {
+          await TriggerManager.Instance.ClearVariablesAsync();
+        }
       }
     }
 
@@ -641,17 +919,7 @@ namespace EQLogParser
       var type = match.Groups[1].Value.Trim();
       var quickShareKey = match.Groups[2].Value.Trim();
       var fullKey = $"{{{type}:{quickShareKey}}}";
-      var to = chatType.Channel == ChatChannels.Tell ? "You" : chatType.Channel;
-
-      var record = new QuickShareRecord
-      {
-        BeginTime = dateTime,
-        Key = fullKey,
-        From = chatType.Sender,
-        To = (to == "You" && processorName != null && characterId != TriggerStateDB.DefaultUser) ? processorName : TextUtils.ToUpper(to),
-        IsMine = chatType.SenderIsYou,
-        Type = type
-      };
+      var record = QuickShareRecord.FromChat(chatType, type, fullKey, dateTime, characterId, processorName);
 
       QuickShareManager.Instance.Add(record);
 
@@ -789,7 +1057,9 @@ namespace EQLogParser
     internal static async Task OpenQuickShareStatusAsync(string selected)
     {
       List<string> keys = [];
-      foreach (var share in QuickShareManager.Instance.Records)
+      // Snapshot of the shared state rather than the window's bound collection: this runs off the UI
+      // thread and wants a point-in-time view, not a live WPF collection that may be updating.
+      foreach (var share in QuickShareState.Instance.Snapshot())
       {
         if (MatchQuickShare(share.Key) is { } match)
         {
@@ -826,7 +1096,7 @@ namespace EQLogParser
 
     private static Match MatchQuickShare(string text)
     {
-      var match = ShareRegex.Match(text);
+      var match = ShareRegex().Match(text);
       if (match.Success && match.Groups.Count == 3)
       {
         return match;
@@ -852,7 +1122,7 @@ namespace EQLogParser
       try
       {
         var url = $"http://share.kizant.net:8080/download/{quickShareKey}";
-        var response = MainActions.TheHttpClient.GetAsync(url).Result;
+        var response = await MainActions.TheHttpClient.GetAsync(url);
         if (response.IsSuccessStatusCode)
         {
           await using var decompressionStream = new GZipStream(await response.Content.ReadAsStreamAsync(), CompressionMode.Decompress);
@@ -1017,52 +1287,9 @@ namespace EQLogParser
     {
       try
       {
-        var defExt = triggers ? $".{ExtTrigger}.gz" : $".{ExtOverlay}.gz";
-        var filter = triggers ? $"All Supported Files|*.{ExtTrigger}.gz;*.gtp" : $"All Supported Files|*.{ExtOverlay}.gz";
-
-        // WPF doesn't have its own file chooser so use Win32 Version
-        var dialog = new OpenFileDialog
-        {
-          // filter to txt files
-          DefaultExt = defExt,
-          Filter = filter
-        };
-
-        if (dialog.ShowDialog() == true)
-        {
-          // limit to 100 megs just in case
-          var fileInfo = new FileInfo(dialog.FileName);
-          if (fileInfo.Exists && fileInfo.Length < 100000000)
-          {
-            if (dialog.FileName.EndsWith($"{ExtTrigger}.gz", StringComparison.OrdinalIgnoreCase) ||
-              dialog.FileName.EndsWith($"{ExtOverlay}.gz", StringComparison.OrdinalIgnoreCase))
-            {
-              var decompressionStream = new GZipStream(fileInfo.OpenRead(), CompressionMode.Decompress);
-              var reader = new StreamReader(decompressionStream);
-              var json = await reader.ReadToEndAsync();
-              reader.Close();
-              var data = JsonSerializer.Deserialize<List<ExportTriggerNode>>(json, SerializationOptions);
-              if (triggers)
-              {
-                await TriggerStateDB.Instance.ImportTriggers(parent, data);
-              }
-              else
-              {
-                await TriggerStateDB.Instance.ImportOverlays(data);
-              }
-            }
-            else if (dialog.FileName.EndsWith(".gtp", StringComparison.InvariantCulture))
-            {
-              var data = new byte[fileInfo.Length];
-              var read = fileInfo.OpenRead().Read(data);
-              if (read > 0)
-              {
-                var imported = GinaUtil.CovertToTriggerNodes(data);
-                await TriggerStateDB.Instance.ImportTriggers(parent, imported);
-              }
-            }
-          }
-        }
+        var filePath = SelectImportFile(parent, triggers);
+        if (filePath is not null)
+          await ProcessImportFile(filePath, parent, triggers);
       }
       catch (Exception ex)
       {
@@ -1121,6 +1348,10 @@ namespace EQLogParser
       }
     }
 
+    // quick share payload marker: {EQLPT:...} or {EQLPO:...}
+    [GeneratedRegex(@"\{(" + ShareTrigger + "|" + ShareOverlay + @"):([^\{\}]+)\}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ShareRegex();
+
     [GeneratedRegex(@"<<(.*\.(wav|mp3))>>$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SoundFileTextRegex();
 
@@ -1129,13 +1360,30 @@ namespace EQLogParser
 
     [GeneratedRegex(@"\{(TS|[sn](?:\s*[0-9]+\s*|\s*[><]=?\s*[0-9]+\s*|=\s*[0-9]+\s*)?)\}", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TestRegex();
+
+    /// <summary>
+    /// Returns the directory of the EQLP log file (where the error log lives),
+    /// or null if it cannot be determined.
+    /// </summary>
+    private static string GetLogDirectory()
+    {
+      try
+      {
+        var fileAppender = Log.Logger.Repository.GetAppenders()
+          .OfType<FileAppender>()
+          .FirstOrDefault(fa => !string.IsNullOrEmpty(fa.File));
+        if (fileAppender is not null)
+        {
+          return Path.GetDirectoryName(fileAppender.File);
+        }
+      }
+      catch (Exception ex)
+      {
+        Log.Warn("Could not determine log directory", ex);
+      }
+
+      return null;
+    }
   }
 
-  internal class CharacterData
-  {
-    public string Sender { get; set; }
-    public HashSet<string> CharacterIds { get; set; } = [];
-    public bool AutoMerge { get; set; }
-    public bool IsTrigger { get; set; }
-  }
 }
