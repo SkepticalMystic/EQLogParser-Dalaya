@@ -1,4 +1,4 @@
-﻿<UserControl x:Class="EQLogParser.TriggersView"
+<UserControl x:Class="EQLogParser.TriggersView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
@@ -6,10 +6,18 @@
              xmlns:syncfusion="http://schemas.syncfusion.com/wpf"
              xmlns:fa="http://schemas.fontawesome.com/icons/"
              xmlns:local="clr-namespace:EQLogParser"
+             xmlns:NumberFormat="clr-namespace:System.Globalization;assembly=mscorlib"
+             xmlns:sys="clr-namespace:System;assembly=mscorlib"
              Initialized="TriggersViewOnInitialized"
              Loaded="ContentLoaded"
              mc:Ignorable="d" 
              d:DesignHeight="450" d:DesignWidth="800">
+  <UserControl.Resources>
+    <!-- Variable input width - can be themed if needed -->
+    <sys:Double x:Key="VariableInputWidth">160</sys:Double>
+    <local:VoiceNameConverter x:Key="VoiceNameConverter" />
+  </UserControl.Resources>
+
   <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="{DynamicResource EQGridTitleHeight}"></RowDefinition>
@@ -31,7 +39,13 @@
           <TextBlock x:Name="advancedText" Text="Switch to Advanced" Cursor="Hand" TextWrapping="Wrap" FontSize="{DynamicResource EQContentSize}" Foreground="{DynamicResource EQWarnForegroundBrush}" VerticalAlignment="Bottom" Padding="0,0,0,1"/>
         </Border>
       </Grid>
-      <ComboBox x:Name="voices" SelectedIndex="0" Margin="0,0,8,2" SelectionChanged="OptionsChanged" />
+      <ComboBox x:Name="voices" SelectedIndex="0" Margin="0,0,8,2" SelectionChanged="OptionsChanged">
+        <ComboBox.ItemTemplate>
+          <DataTemplate>
+            <TextBlock Text="{Binding Converter={StaticResource VoiceNameConverter}}" />
+          </DataTemplate>
+        </ComboBox.ItemTemplate>
+      </ComboBox>
       <ComboBox x:Name="rateOption" SelectedIndex="0" Margin="0,0,8,2" SelectionChanged="OptionsChanged">
         <ComboBoxItem>Default Voice Rate</ComboBoxItem>
         <ComboBoxItem>Increased Rate 1</ComboBoxItem>
@@ -48,8 +62,15 @@
           <syncfusion:SfRangeSlider Name="volumeSlider" Height="300" Minimum="0" Maximum="100" LabelOrientation="Horizontal" TickFrequency="10" ValuePlacement="BottomRight" ShowValueLabels="True" Orientation="Vertical" PreviewMouseLeftButtonUp="VolumeSliderChanged"/>
         </Border>
       </Popup>
-      <Button x:Name="dictButton" Margin="0,0,4,1" Padding="8,0,8,0" IsEnabled="True" Height="{DynamicResource EQButtonHeight}"  ToolTip="Phonetic Dictionary" Click="DictionaryClick">Dictionary</Button>
-      <Button x:Name="quickShareButton" Margin="0,0,8,1" Padding="8,0,8,0" IsEnabled="True" Height="{DynamicResource EQButtonHeight}"  ToolTip="Quick Share Settings and Received Log" Click="QuickShareClick">Quick Shares</Button>
+      <!-- What were the TTS Engine / Dictionary / Quick Shares buttons; the items keep those tooltips and reuse their Click handlers. -->
+      <syncfusion:DropDownButtonAdv Label="Tools" IconHeight="0" IconWidth="5" Height="{DynamicResource EQButtonHeight}" Padding="4,0,4,0" Margin="0,0,8,1"
+                                    ToolTip="Open the Phonetic Dictionary, Quick Share settings, or choose the TTS engine">
+        <syncfusion:DropDownMenuGroup>
+          <syncfusion:DropDownMenuItem Header="Dictionary" ToolTip="Phonetic Dictionary" Click="DictionaryClick" />
+          <syncfusion:DropDownMenuItem Header="Quick Shares" ToolTip="Quick Share Settings and Log of received Quick Shares" Click="QuickShareClick" />
+          <syncfusion:DropDownMenuItem Header="TTS Engine" ToolTip="Choose the Text-to-Speech engine" Click="TtsEngineClick" />
+        </syncfusion:DropDownMenuGroup>
+      </syncfusion:DropDownButtonAdv>
     </StackPanel>
     <Grid x:Name="mainGrid" Grid.Row="1">
       <Grid.ColumnDefinitions>
@@ -90,7 +111,7 @@
           </Border>
         </Grid>
         <syncfusion:TabControlExt Grid.Row="1" x:Name="propertyTabControl" Margin="4,0,0,0" TabStripPlacement="Top" CloseButtonType="Hide" EnableLabelEdit="False" AllowDragDrop="False" ShowTabItemContextMenu="False" TabListContextMenuOptions="None">
-          <syncfusion:TabItemExt x:Name="generalPropertyGridTab" Header="Trigger Properties" Height="30" FontSize="{DynamicResource EQTitleSize}">
+          <syncfusion:TabItemExt x:Name="generalPropertyGridTab" Header="Trigger Properties" Height="28" FontSize="{DynamicResource EQTitleSize}">
             <syncfusion:PropertyGrid
               x:Name="generalPropertyGrid"
               BorderBrush="{DynamicResource ContentBackgroundAlt2}"
@@ -117,6 +138,7 @@
                 <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" x:Name="patternItem" PropertyName="Pattern" DisplayName="Match Pattern" Description="Text to match on. It is not case-sensitive. See the documentation on Using Trigger Variables for additional information."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" x:Name="previousPatternItem" PropertyName="PreviousPattern" DisplayName="Match Previous Line" Description="Text of the previous line to match on. By default this is only the line directly before the current line in the log file. Set Previous Line Window to scan further back. See the documentation on Using Trigger Variables for additional information."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" PropertyName="PreviousLineWindowSeconds" DisplayName="Previous Line Window (s)" Description="Seconds back from the current line to scan for the Match Previous Line pattern. Useful to bind a spell cast line to its later landing or damage line, where intervening log lines would otherwise break a strict immediate-prior match. The most recent matching line within the window wins. Set to 0 (default) to inspect only the line directly before the current one."/>
+                <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" x:Name="matchVariableConditionItem" PropertyName="MatchVariableCondition" DisplayName="Match Variables" Description="Optional condition evaluated after the pattern matches. The trigger only fires if this expression is true. Examples: {hp} == 50, {name} contains dragon, {s} > 10. See documentation for full syntax."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" PropertyName="Priority" DisplayName="Priority" Description="Priority used to determine if speech for a Trigger may be interrupted. The highest priority is 1 and lowest is 5. Interruptions may happen any time a higher priority trigger needs to play while a lower priority trigger has not finished."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" PropertyName="RepeatedResetTime" DisplayName="Repeated Reset Time (s)" Description="The time in seconds when the {repeated} count and {counter} are reset. See the documentation on Using Trigger Variables for additional information."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Trigger Options" x:Name="timerTypeItem" PropertyName="TimerType" DisplayName="Start a Timer" Description="Select the Type of Timer to associate with this Trigger. Countdown is a standard Timer. Fast Countdown has fewer options but is optimized for short time intervals. Progress Timers increase in value as time passes but work the same as standard Countdown timers in other aspects."/>
@@ -156,6 +178,7 @@
                 <syncfusion:PropertyGridItem CategoryName="Text Options" x:Name="closePatternItem" PropertyName="ClosePattern" DisplayName="Match Close Pattern" Description="Text to match on to make this Overlay close. It is not case-sensitive and does not support any special trigger variables."/>
                 <syncfusion:PropertyGridItem CategoryName="Text Options" x:Name="fadeDelayItem" PropertyName="FadeDelay" DisplayName="Fade Delay (s)" Visibility="Collapsed" Description="Seconds before Text fades from screen."/>
                 <syncfusion:PropertyGridItem CategoryName="Text Options" x:Name="horizontalAlignmentItem" PropertyName="HorizontalAlignment" DisplayName="Alignment Horizontal" IsReadOnly="False" Visibility="Collapsed" Description="Display Text Overlay contents on the Left side of the window, Center, or Right." />
+                <syncfusion:PropertyGridItem CategoryName="Text Options" x:Name="noTextWrapItem" PropertyName="TextOverlayWrap" DisplayName="Text Wrap" IsReadOnly="False" Visibility="Collapsed" Description="When disabled, text will not wrap and will be clipped at the overlay boundary instead." />
 
                 <syncfusion:PropertyGridItem CategoryName="Timer Options" x:Name="activeBrushItem" PropertyName="ActiveBrush" DisplayName="Active Color" Visibility="Collapsed" Description="Color used for the Timer countdown bars representing the time left." />
                 <syncfusion:PropertyGridItem CategoryName="Timer Options" x:Name="backgroundBrushItem" PropertyName="BackgroundBrush" DisplayName="Background Color" Visibility="Collapsed" Description="Color used for the Timer Bars representing the time used." />
@@ -168,7 +191,248 @@
               </syncfusion:PropertyGrid.Items>
             </syncfusion:PropertyGrid>
           </syncfusion:TabItemExt>
-          <syncfusion:TabItemExt x:Name="secondaryPropertyGridTab" Header="Trigger Timer Properties" Height="30" FontSize="{DynamicResource EQTitleSize}" Visibility="Collapsed">
+          <syncfusion:TabItemExt x:Name="variableActionsTab" Header="Trigger Variables" Height="28" FontSize="{DynamicResource EQTitleSize}" Visibility="Collapsed">
+            <ScrollViewer Padding="8" VerticalScrollBarVisibility="Auto">
+              <StackPanel>
+                <!-- #12: Explain variable scope -->
+                <Border Margin="0,0,0,12" BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="8,6">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                      </Grid.ColumnDefinitions>
+                      <fa:ImageAwesome Grid.Column="0" Icon="Solid_InfoCircle" Foreground="{DynamicResource EQMenuIconBrush}"
+                        VerticalAlignment="Center" Width="16" Height="16" Margin="0,0,12,0" />
+                    <TextBlock Grid.Column="1" Text="Variables let triggers pass values to other triggers. Here you can add multiple variables, each with a different name, and set or clear their values. You can then reference these variables in Sound, Text to Display, and other fields. See the Documentation for more info."
+                        TextWrapping="Wrap" VerticalAlignment="Center"
+                        FontSize="{DynamicResource EQContentSizePlus}" />
+                    </Grid>
+                  </Border>
+
+                <!-- Empty State (hidden when starter card is shown) -->
+                <StackPanel x:Name="variableActionsEmptyState" Visibility="Collapsed" Margin="0,24,0,12">
+                  <TextBlock Text="No variables configured."
+                    HorizontalAlignment="Center" FontSize="{DynamicResource EQTitleSize}"
+                    FontWeight="Bold" Margin="0,0,0,8" />
+                  <TextBlock Text="Variables allow this trigger to pass values to other triggers."
+                    HorizontalAlignment="Center" TextWrapping="Wrap"
+                    FontSize="{DynamicResource EQContentSize}" Margin="0,0,0,16" />
+                  <Button Content="+ Add Variable" Click="AddVariableActionClick"
+                    HorizontalAlignment="Center" Padding="24,0,24,0"
+                    Height="{DynamicResource EQButtonHeight}" />
+                </StackPanel>
+
+                <!-- Variable Action Cards: wrap with max-width -->
+                <ItemsControl x:Name="variableActionsList">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <WrapPanel />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <!-- Each variable is a card with max width -->
+                      <Border BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="12" Margin="0,0,8,8" MinWidth="340" MaxWidth="680"
+                              Loaded="VariableActionRowLoaded">
+                        <StackPanel>
+                          <!-- Visual variable syntax with decorative braces -->
+                          <StackPanel Margin="0,0,0,8">
+                            <TextBlock Text="Variable Name" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                              Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                            <Border BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="6,2">
+                              <StackPanel Orientation="Horizontal">
+                                <TextBlock VerticalAlignment="Center" FontSize="{DynamicResource EQTitleSize}" FontWeight="Bold"
+                                  Foreground="{DynamicResource ContentForeground}" Margin="0,0,2,0">
+                                  <TextBlock.Text>
+                                    <sys:String>{</sys:String>
+                                  </TextBlock.Text>
+                                </TextBlock>
+                                <TextBox x:Name="variableNameBox" Width="{DynamicResource VariableInputWidth}" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center"
+                                  Text="{Binding VariableName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                  PreviewTextInput="VariableNamePreviewTextInput" />
+                                <TextBlock VerticalAlignment="Center" FontSize="{DynamicResource EQTitleSize}" FontWeight="Bold"
+                                  Foreground="{DynamicResource ContentForeground}" Margin="2,0,0,0">
+                                  <TextBlock.Text>
+                                    <sys:String>}</sys:String>
+                                  </TextBlock.Text>
+                                </TextBlock>
+                              </StackPanel>
+                            </Border>
+                          </StackPanel>
+
+                          <!-- Action selector -->
+                          <StackPanel Margin="0,2,0,8">
+                            <TextBlock Text="Action" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                              Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding ActionTypes}" 
+                              SelectedItem="{Binding ActionTypeDisplay, Mode=TwoWay}" Padding="6,4" />
+                          </StackPanel>
+
+                          <!-- Type selector (visible when Action=Set) -->
+                          <StackPanel x:Name="typePanel" Margin="0,2,0,8">
+                            <TextBlock Text="Type" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                              Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding DataTypes}" 
+                              SelectedItem="{Binding DataTypeDisplay, Mode=TwoWay}" Padding="6,4" />
+                            <StackPanel.Style>
+                              <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                  <DataTrigger Binding="{Binding IsSetAction}" Value="True">
+                                    <Setter Property="Visibility" Value="Visible" />
+                                  </DataTrigger>
+                                </Style.Triggers>
+                              </Style>
+                            </StackPanel.Style>
+                          </StackPanel>
+
+                          <!-- Value field (visible when Action=Set and Type=Value) -->
+                          <StackPanel x:Name="valuePanel" Margin="0,2,0,8">
+                            <TextBlock x:Name="valueLabel" Text="Fixed Value (text/number)" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                              Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                            <Border BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="6,0">
+                              <Grid>
+                                <TextBox x:Name="valueTextBox"
+                                  Text="{Binding Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                  ToolTip="Enter text or use {s1}, {n1}, ${varName} to reference capture groups or other variables"
+                                  BorderThickness="0" Padding="0,4" />
+                                <TextBlock Text="example value {s1}"
+                                  Margin="2,0,0,0"
+                                  VerticalAlignment="Center"
+                                  Foreground="{DynamicResource PlaceholderForeground}"
+                                  FontStyle="Italic"
+                                  IsHitTestVisible="False"
+                                  Panel.ZIndex="1">
+                                  <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                      <Setter Property="Visibility" Value="Collapsed" />
+                                      <Style.Triggers>
+                                        <MultiDataTrigger>
+                                          <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding IsValueEmpty}" Value="True" />
+                                            <Condition Binding="{Binding ElementName=valueTextBox, Path=IsFocused}" Value="False" />
+                                          </MultiDataTrigger.Conditions>
+                                          <Setter Property="Visibility" Value="Visible" />
+                                        </MultiDataTrigger>
+                                      </Style.Triggers>
+                                    </Style>
+                                  </TextBlock.Style>
+                                </TextBlock>
+                              </Grid>
+                            </Border>
+                            <StackPanel.Style>
+                              <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                  <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                      <Condition Binding="{Binding IsSetAction}" Value="True" />
+                                      <Condition Binding="{Binding IsValueType}" Value="True" />
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Visibility" Value="Visible" />
+                                  </MultiDataTrigger>
+                                </Style.Triggers>
+                              </Style>
+                            </StackPanel.Style>
+                          </StackPanel>
+
+                          <!-- Counter fields (visible when Action=Set and Type=Counter) -->
+                          <StackPanel x:Name="counterFieldsPanel" Margin="0,2,0,8">
+                            <Grid>
+                              <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                              </Grid.ColumnDefinitions>
+                              <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                <TextBlock Text="Start At" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                                  Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                                <Border BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="6,0">
+                                  <syncfusion:UpDown x:Name="initialValueBox" Value="{Binding InitialValue, Mode=TwoWay}" Padding="0,2"
+                                  MinValue="-999999" MaxValue="999999" BorderThickness="0"
+                                  ApplyZeroColor="False"  Margin="0">
+                                    <syncfusion:UpDown.NumberFormatInfo>
+                                      <NumberFormat:NumberFormatInfo NumberDecimalDigits="0" />
+                                    </syncfusion:UpDown.NumberFormatInfo>
+                                  </syncfusion:UpDown>
+                                </Border>
+                              </StackPanel>
+                              <StackPanel Grid.Column="1" Margin="4,0,0,0">
+                                <TextBlock Text="Increment By" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                                  Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                                <Border BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="6,0">
+                                  <syncfusion:UpDown x:Name="stepBox" Value="{Binding Step, Mode=TwoWay}" Padding="0,2"
+                                  MinValue="-999999" MaxValue="999999" BorderThickness="0" ApplyZeroColor="False" Margin="0">
+                                    <syncfusion:UpDown.NumberFormatInfo>
+                                      <NumberFormat:NumberFormatInfo NumberDecimalDigits="0" />
+                                    </syncfusion:UpDown.NumberFormatInfo>
+                                  </syncfusion:UpDown>
+                                </Border>
+                              </StackPanel>
+                            </Grid>
+                            <StackPanel.Style>
+                              <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                  <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                      <Condition Binding="{Binding IsSetAction}" Value="True" />
+                                      <Condition Binding="{Binding IsCounterType}" Value="True" />
+                                    </MultiDataTrigger.Conditions>
+                                    <MultiDataTrigger.Setters>
+                                      <Setter Property="Visibility" Value="Visible" />
+                                    </MultiDataTrigger.Setters>
+                                  </MultiDataTrigger>
+                                </Style.Triggers>
+                              </Style>
+                            </StackPanel.Style>
+                          </StackPanel>
+
+                          <!-- Time to Live field (visible when Action=Set, for both Value and Counter) -->
+                          <StackPanel x:Name="ttlPanel" Margin="0,2,0,8">
+                            <TextBlock Text="Time to Live (seconds, 0=never expires)" FontWeight="SemiBold" FontSize="{DynamicResource EQContentSize}"
+                              Foreground="{DynamicResource ContentForeground}" Margin="0,0,0,4" />
+                            <Border BorderThickness="1" BorderBrush="{DynamicResource ContentBackgroundAlt2}" Padding="6,0">
+                              <syncfusion:UpDown x:Name="ttlBox" Value="{Binding TimeToLiveSeconds, Mode=TwoWay}" Padding="0,2"
+                              MinValue="0" MaxValue="999999" BorderThickness="0" ApplyZeroColor="False" Margin="0">
+                                <syncfusion:UpDown.NumberFormatInfo>
+                                  <NumberFormat:NumberFormatInfo NumberDecimalDigits="0" />
+                                </syncfusion:UpDown.NumberFormatInfo>
+                              </syncfusion:UpDown>
+                            </Border>
+                            <StackPanel.Style>
+                              <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                  <DataTrigger Binding="{Binding IsSetAction}" Value="True">
+                                    <Setter Property="Visibility" Value="Visible" />
+                                  </DataTrigger>
+                                </Style.Triggers>
+                              </Style>
+                            </StackPanel.Style>
+                          </StackPanel>
+
+                          <!-- Remove button at bottom -->
+                          <Button Content="Remove"
+                            Click="DeleteVariableActionClick"
+                            Tag="{Binding}"
+                            HorizontalAlignment="Right" Padding="10,0,10,0" Margin="0,8,0,0"
+                            Height="{DynamicResource EQButtonHeight}" />
+                        </StackPanel>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <!-- Add Variable button under the cards -->
+                <Button x:Name="addVariableButton" Content="+ Add Variable"
+                  Click="AddVariableActionClick"
+                  HorizontalAlignment="Left" Padding="10,0,10,0" Margin="0,8,0,0"
+                  Height="{DynamicResource EQButtonHeight}" />
+
+              </StackPanel>
+            </ScrollViewer>
+          </syncfusion:TabItemExt>
+          <syncfusion:TabItemExt x:Name="secondaryPropertyGridTab" Header="Trigger Timer Properties" Height="28" FontSize="{DynamicResource EQTitleSize}" Visibility="Collapsed">
             <syncfusion:PropertyGrid
               x:Name="secondaryPropertyGrid"
               BorderBrush="{DynamicResource ContentBackgroundAlt2}"
@@ -199,9 +463,12 @@
                 
                 <!-- Trigger Timer Options -->
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" PropertyName="AltTimerName" DisplayName="Alternate Timer Name"  Visibility="Collapsed" Description="The Name of the Timer defaults to the name of the Trigger. Set this property if an Alternate Name is required. See the documentation on Using Trigger Variables for additional information."/>
+                <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" PropertyName="TimerNameDynamic" DisplayName="Dynamic Timer Name" Visibility="Collapsed"
+                  Description="If the Timer name uses a trigger variable, the name updates whenever that variable changes while the Timer is running. Uncheck this option to keep the value captured when the Timer started."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" x:Name="timerDurationItem" PropertyName="DurationSeconds" DisplayName="Duration" Visibility="Collapsed" Description="Time after the Trigger fires before the Timer completes. Below 60 seconds, enter as decimal seconds (e.g. 3.3 or 59.9); from 60 seconds upward, enter as hh:mm:ss." />
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" PropertyName="EndSoundOrText" DisplayName="End Sound/Text to Speak"  Visibility="Collapsed" Description="The Phrase to be spoken or sound file to play at completion of the Timer. For additional wav files, copy them to Program Files\EQLogParser\data\sounds. Also, see the documentation on Using Trigger Variables for additional information."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" PropertyName="EndTextToDisplay" DisplayName="End Text to Display" Description="The Text to Display in a Text Overlay at completion of the Timer. See the documentation on Using Trigger Variables for additional information."/>
+                <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" PropertyName="EndTimerClearVariables" DisplayName="End Clear Variables" Description="Comma or space separated list of variable names to clear when the Timer ends (both normally and early). Accepts formats like 'test', '{test}', '${test}', or 'var1, var2'. Variables are cleared after End Text is evaluated so display text can still reference them. See the documentation on Using Trigger Variables for additional information."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" PropertyName="TriggerAgainOption" DisplayName="If Triggered Again" Visibility="Collapsed" Description="What to do if the Trigger is matched a second time but the original Timer has not completed."/>
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" x:Name="resetDurationItem" PropertyName="ResetDurationTimeSpan" DisplayName="Reset Duration (hh:mm:ss)" Visibility="Collapsed" Description="Number of Minutes/Seconds required for the Timer to fully Reset if using a Timer Overlay configured as Cooldown. This is Primary Trigger Optionsly your cooldown time on an ability. Cooldown Overlays allow for a Timer that cycles through three states. Active, Reset, and and Idle/Waiting where each may have different colors." />
                 <syncfusion:PropertyGridItem CategoryName="Basic Timer Options" x:Name="loopingTimerItem" PropertyName="TimesToLoop" DisplayName="Times to Loop" Visibility="Collapsed" Description="Number of times the Timer should loop or automatically restart." />

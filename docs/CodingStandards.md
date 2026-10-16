@@ -1,6 +1,9 @@
 # EQLogParser C# Coding Standards
 
 > **Purpose:** Detailed C# style and convention reference for this project (encoding, formatting, naming, patterns). Consult before writing or modifying C# code; the short-form checklist lives in [`../AGENTS.md`](../AGENTS.md).
+> Behaviour that is deliberate but not obvious from the code is recorded in
+> [DesignNotes.md](DesignNotes.md). Read the relevant section before changing import, sharing or
+> migration behaviour, and add to it when a decision is worth remembering.
 
 ## File Encoding
 
@@ -10,12 +13,23 @@
 ## Indentation and Formatting
 
 - **2-space indentation** throughout all files
-- Braces on same line for class/method declarations
-- Braces on new line for control structures (if/else/for/while)
+- Allman braces: the opening brace goes on its own line for classes, methods and control structures alike (`.editorconfig` `csharp_new_line_before_open_brace = all`)
 - **Never use single-line try/catch blocks** — always use multi-line brace style, even for simple bodies
 - Consistent spacing around operators and after commas
 - Logical grouping of related methods with blank lines
 - Line length limited to ~120 characters
+
+### Visual Studio Cleanup Code
+
+The root `.editorconfig` is the single source of truth for style. Run Visual Studio's **Cleanup Code** (or `dotnet format`) on every file you touch and commit the result rather than hand-formatting around it. The enforced choices that differ from what most editors default to:
+
+- **No space after a cast**: `(ITtsEngine)null`, not `(ITtsEngine) null` (`csharp_space_after_cast = false`).
+- **`var` wherever the type is apparent** — including built-in types and `out` arguments: `var total = 0L;`, `if (cache.TryGetValue(key, out var entry))`.
+- **Local functions get `static`** when they do not use instance state: `static int CountAll(List<ExportTriggerNode> list) => ...`.
+- **Parentheses for clarity** in mixed arithmetic: `_from + ((_to - _from) * Math.Clamp(fraction, 0f, 1f))`.
+- **Collection expressions and `new(...)`** where the type matches loosely: `Nodes = [.. children]`, `= new(180 + ...)`, `?? []` for an empty collection.
+- **Operators start the continuation line** when a statement wraps (`dotnet_style_operator_placement_when_wrapping = beginning_of_line`).
+- **Unused `using` directives are removed** (IDE0005); keep only the directives the file actually needs.
 
 ## Naming Conventions
 
@@ -29,7 +43,7 @@
 - Async suffix: `Async` for asynchronous methods
 
 ### Variables
-- prefer use of var over naming the type when possible
+- use `var` whenever the type is apparent from the right-hand side, including built-in types and `out` arguments — see **Visual Studio Cleanup Code**
 - camelCase (e.g., `_assassinateEnabled`, `_mainWindow`)
 - Short, meaningful names (e.g., `wrapper`, `lineData`, `matches`)
 - Descriptive names for complex data (e.g., `dynamicDuration`, `swTime`)
@@ -58,8 +72,9 @@
 
 ## Code Organization
 
-- XML documentation comments are used for public members
-- **Remove unused `using` statements** — run `dotnet format` or your IDE's cleanup to auto-remove them before committing
+- Use `/* ... */` comment blocks for method, class, enum, and field documentation
+- XML documentation comments (`/// <summary>`) are **only** for WPF component class headers (e.g., `TriggersView`, `ConditionEditor`) where tooling or designers may consume them
+- **Remove unused `using` statements** (IDE0005) — see **Visual Studio Cleanup Code**; the cleanup runs on every touched file before commit
 - Methods are ordered by visibility (public first, then internal, then private)
 - Related methods are grouped together
 - Lifecycle methods grouped together
@@ -93,7 +108,7 @@ Each interface has only the methods relevant to its responsibility. Classes that
 - `ValueTask` is used for performance-critical async operations
 - Try-catch blocks with empty catch blocks are only used for expected exceptions
 - Graceful degradation when errors occur
-- Logging for important events and errors
+- Logging is reserved for exceptions plus a few startup milestones (see **Logging**)
 - Null checks before accessing properties/methods
 
 ### Implementation Patterns
@@ -114,6 +129,31 @@ To maintain a consistent tone and professional feel, all messages in `MessageWin
 - **Standard Phrases**:
     - Instead of "Error loading...", use `"Problem loading [Component]. Check Error Log for details."`
     - Instead of "Failed to save...", use `"Problem saving [Component]. Check Error Log for details."`
+
+### Logging
+Logging exists to explain failures and identify a session, not to narrate normal operation. It is reserved for:
+- **Exceptions**: every caught exception, via `Log.Error(ex)` (see **Logging** under Implementation Patterns).
+- **Session milestones**: a handful of `Log.Info` lines that make a bug report interpretable — version, OS, render mode, and database migrations/repairs that change stored data.
+
+Do **not** log:
+- **Expected behaviour**: re-imports that match existing data, cache hits, "already up to date", items skipped because they are valid, or a fallback taken because a feature has no equivalent. These occur on every ordinary run and bury the entries that matter.
+- **Per-line or per-record paths**: log parsing loops, chat-record handling, overlay refreshes. Raid traffic multiplies one line into thousands and measurably slows parsing.
+
+`Log.Debug` is not a loophole: log4net builds the message **before** it checks the level, so `Log.Debug($"… {id} …")` allocates even when Debug output is off. Reserve `Debug` for diagnostics a developer deliberately switches on, and guard anything expensive with `if (Log.IsDebugEnabled)`.
+
+```csharp
+// Wrong — a routine outcome, emitted per imported overlay, message built even when logging is off
+Log.Debug($"Overlay id '{exportedId}' already exists; inserting with a new id.");
+
+// Right — no log entry: the comment above the code explains the fallback
+var exportedId = tree.FindById(importedId) is null ? importedId : null; // null lets Insert() generate one
+```
+
+## Data Access
+
+### LiteDB Commands
+- **Bind values as parameters.** `IDatabase.Execute` parses command text, so pass values instead of building them into the string: `_db.Execute($"UPDATE {TreeCol} SET IsExpanded = @0 WHERE _id = @1", isExpanded, id)`. Placeholders are `@0`/`@1`; LiteDB 5 rejects the `?` form.
+- Ids and names can come from imported files (an overlay keeps the `_id` from the shared `.ogf`), so no value is safe to splice — one containing a quote made every expand/collapse of that node throw. Names of collections/columns are constants and may still be interpolated.
 
 ## WPF & XAML Standards
 
@@ -168,6 +208,28 @@ To maintain a consistent tone and professional feel, all messages in `MessageWin
 - Extract variable once in pattern match, then reuse — avoid redundant `as` casts after the match
 - Prefer `switch` expressions over `switch` statements
 - Use `OfType<T>()` for filtering collections instead of `ForEach(x as Type)`
+
+### Nullable Reference Types
+- **Never use `null!` (null-forgiving operator)** — it suppresses compiler null-safety checks and hides potential bugs
+- Make properties/fields `string?` when they can legitimately be null rather than using `null!` to silence warnings
+- Use `?? defaultValue` or null-conditional operators (`?.`, `?[`) instead of `!`
+- If a value is guaranteed non-null by program logic, use a local variable assignment with pattern matching: `if (value is not null) { var safe = value; ... }`
+
+**Anti-patterns to avoid:**
+
+```csharp
+// Bad: null-forgiving operator hides the fact that this can be null
+public string Name { get; } = null!;
+
+// Good: make it nullable and handle null at the call site
+public string? Name { get; }
+
+// Bad: suppressing null with !
+return token.VariableName!;
+
+// Good: use null-coalescing or pattern matching
+return token.VariableName ?? "";
+```
 
 **Anti-patterns to avoid:**
 
@@ -269,6 +331,8 @@ foreach (var action in block.Actions.OfType<DamageRecord>())
 
 ## Documentation
 
+- Release/signing/installer work (sign.cmd, EQLogParserInstall) follows `docs/ReleaseChecklist.md`
+- **Design rationale belongs in `docs/DesignNotes.md`, not in long code comments.** A comment states the constraint in a line or two and points at the note (`// See docs/DesignNotes.md → Trigger and Overlay Import.`); the reasoning, the alternatives we rejected and the accepted warts go in the note. When a decision changes, update the entry — and delete it when it no longer applies.
 - Summary tags are used to describe purpose
 - Param tags document method parameters
 - Returns tags document return values

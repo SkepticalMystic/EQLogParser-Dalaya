@@ -1,4 +1,4 @@
-﻿using EQLogParser.Audio;
+using EQLogParser.Audio;
 using Microsoft.WindowsAPICodePack.Dialogs;
 using System;
 using System.Collections.Generic;
@@ -15,12 +15,14 @@ namespace EQLogParser
   {
     private const string EnterName = "Enter Character Name";
     private readonly TriggerCharacter _theCharacter;
+    private readonly string _newCharacterParentId;
     private readonly bool _ready;
 
-    internal TriggerPlayerConfigWindow(TriggerCharacter character = null)
+    internal TriggerPlayerConfigWindow(TriggerCharacter character = null, string newCharacterParentId = null)
     {
       ThemeConfig.SetCurrentTheme(this);
       InitializeComponent();
+      _newCharacterParentId = newCharacterParentId;
 
       Owner = MainActions.GetOwner();
       voices.ItemsSource = AudioManager.Instance.GetVoiceList();
@@ -138,7 +140,8 @@ namespace EQLogParser
 
       if (_theCharacter == null)
       {
-        await TriggerStateDB.Instance.AddCharacter(characterName.Text, txtFilePath.Text, voices.SelectedValue.ToString(), rateOption.SelectedIndex, customVolume, activeColor, idleColor, resetColor, fontColor);
+        await TriggerStateDB.Instance.AddCharacter(characterName.Text, txtFilePath.Text, voices.SelectedValue.ToString(),
+          rateOption.SelectedIndex, customVolume, activeColor, idleColor, resetColor, fontColor, _newCharacterParentId);
       }
       else
       {
@@ -178,7 +181,8 @@ namespace EQLogParser
         }
         else if (Equals(sender, voices))
         {
-          tts = voice;
+          // The name rather than the identifier: handed straight to a synthesizer, 'bm_george' is read as letters.
+          tts = AudioManager.Instance.GetVoiceSpokenName(voice);
         }
         else if (Equals(sender, volumeOption))
         {

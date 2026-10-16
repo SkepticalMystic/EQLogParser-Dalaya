@@ -5,13 +5,14 @@
 You are an expert AI assistant tasked with maintaining this C#/WPF/.net 8.0 project.
 
 ## Core Principles
-- **Follow Coding Standards** read and follow the stanrds under docs/CodingStandards.md
+- **Follow Coding Standards** read and follow the standards under docs/CodingStandards.md
 - **File structure**: Prefer small files and atomic commits.
 - **Searching**: All files are under the current directoy. 
 - **Do not** add heavy dependencies without explicit user approval.
 
 ## Testing Guidelines
 - **Always** run `dotnet build` after completing work
+- **Releases**: when touching `sign.cmd` or `EQLogParserInstall/*.iss`, read `docs/ReleaseChecklist.md`
 
 ## Post-Implementation Checklist
 After completing work, verify:
@@ -22,6 +23,8 @@ After completing work, verify:
 ## Agent Behavior
 - **Ask for Clarification**: If a feature requirement is ambiguous, ask before implementing.
 - **Read the Syncfusion PDF files**: If there's a question about Syncfusion APIs look under syncfusion-wpf for info.
+- **Never Use Claude/Anthropic Models**: Never use Claude or any other Anthropic model/provider for anything — no Claude Code, no Anthropic LLMs, no Anthropic VLMs.
+- **Vision / Image Inspection**: Handle vision requests with `read` (native vision) and local tools only. Never call external or remote VLM services (e.g., `inspect_image`).
 
 ## Important: Never Touch
 - `BackupUtil`

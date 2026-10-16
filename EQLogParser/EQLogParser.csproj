@@ -168,7 +168,10 @@
     </None>
   </ItemGroup>
   <ItemGroup>
-    <None Include="piper-tts\**">
+    <!-- The MSVC runtime DLLs ONNX Runtime imports, copied out to the build output only so the installer has something
+         to pick up: the .iss [Files] section installs them flat into {app}, not into a redist folder. They are
+         Microsoft-signed and stay that way. See redist\README.md. -->
+    <None Include="redist\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
@@ -187,14 +190,13 @@
     </PackageReference>
     <PackageReference Include="LiteDB" Version="5.0.17" />
     <PackageReference Include="log4net">
-      <Version>3.3.1</Version>
+      <Version>3.3.2</Version>
     </PackageReference>
     <PackageReference Include="Microsoft-WindowsAPICodePack-Shell" Version="1.1.5" />
     <PackageReference Include="Microsoft.CSharp" Version="4.7.0" />
-    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="9.0.16" />
+    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="9.0.19" />
     <PackageReference Include="Microsoft.Windows.Compatibility" Version="8.0.11" />
     <PackageReference Include="NAudio" Version="2.3.0" />
-    <PackageReference Include="Riok.Mapperly" Version="4.3.1" />
     <PackageReference Include="SoundTouch.Net" Version="2.3.2" />
     <PackageReference Include="SoundTouch.Net.NAudioSupport.Core" Version="2.3.2" />
     <PackageReference Include="Syncfusion.DocIO.Wpf" Version="33.1.49" />
@@ -217,6 +219,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\EQLogParser.Audio\EQLogParser.Audio.csproj" />
+    <ProjectReference Include="..\EQLogParser.Core\EQLogParser.Core.csproj" />
     <ProjectReference Include="..\EQLogParser.Utils\EQLogParser.Utils.csproj" />
     <ProjectReference Include="..\MaterialDarkCustom\Syncfusion.Themes.MaterialDarkCustom.WPF.csproj" />
   </ItemGroup>

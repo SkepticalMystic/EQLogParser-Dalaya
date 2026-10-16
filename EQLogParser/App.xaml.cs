@@ -76,6 +76,48 @@ namespace EQLogParser
         // Read app settings
         ConfigUtil.Init();
 
+        // Wire platform-specific behavior into the cross-platform trigger store (Core).
+        TriggerStorePlatform.GetDbFile = ConfigUtil.GetTriggersDbFile;
+
+        // Wire host-owned lookups used by Core stats/record code (EQDataStore + labels).
+        CombatRecordLookup.HealingSpellByName = name => EQDataStore.Instance.GetHealingSpellByName(name);
+        CombatRecordLookup.IsPlayerSpell = name => EQDataStore.Instance.IsPlayerSpell(name);
+        CombatRecordLookup.IsValidClassName = name => EQDataStore.Instance.IsValidClassName(name);
+        CombatRecordLookup.ClassEnumByName = name => EQDataStore.Instance.GetClassEnum(name);
+        CombatRecordLookup.RogueClass = Resource.ROG;
+        CombatRecordLookup.RangerClass = Resource.RNG;
+        CombatRecordLookup.PaladinClass = Resource.PAL;
+        CombatRecordLookup.AnyClass = Resource.ANY_CLASS;
+        CombatRecordLookup.ClassLabelByEnumName = name => Resource.ResourceManager.GetString(name, System.Globalization.CultureInfo.InvariantCulture);
+        TriggerStorePlatform.IconIsValid = path => UiElementUtil.CreateBitmap(path) != null;
+        TriggerStorePlatform.SoundExists = TriggerUtil.SoundFileExists;
+
+        // Wire the GINA import UI hooks (failure messages + merge/new-folder question).
+        // Awaiting keeps GINA failure handling sequential — the original flow blocked on the dialog
+        // before scheduling the next task.
+        GinaPlatform.ShowMessage = async (message, caption) =>
+        {
+          var title = caption == GinaPlatform.CaptionShareError ? Resource.SHARE_ERROR : Resource.RECEIVED_GINA;
+          await UiUtil.InvokeAsync(() => new MessageWindow(message, title).ShowDialog());
+        };
+
+        GinaPlatform.AskImportChoice = async (message, showMergeOption) => await UiUtil.InvokeAsync(() =>
+        {
+          var msgDialog = new MessageWindow(message, Resource.RECEIVED_GINA, MessageWindow.IconType.Question,
+            "New Folder", "Merge", showMergeOption);
+          msgDialog.ShowDialog();
+
+          return msgDialog.IsYes2Clicked ? GinaPlatform.ImportChoice.Merge :
+                 msgDialog.IsYes1Clicked ? GinaPlatform.ImportChoice.NewFolder :
+                 GinaPlatform.ImportChoice.Cancel;
+        });
+        TriggerStorePlatform.ValidateSpritePath = EqUtil.ValidateSpritePath;
+        TriggerStorePlatform.DefaultTextOverlayPosition = () =>
+        {
+          var position = TriggerUtil.CalculateDefaultTextOverlayPosition();
+          return ((long)position.X, (long)position.Y);
+        };
+
         var wineLoader = Environment.GetEnvironmentVariable("WINELOADER");
         if (!string.IsNullOrEmpty(wineLoader))
         {
@@ -105,7 +147,7 @@ namespace EQLogParser
         Log.Info($"EQLogParser: {Version}, OS: {osVersion.VersionString}, DotNet: {Environment.Version}, RenderMode: {RenderOptions.ProcessRenderMode}");
 
         MainActions.UpdateStatus($"RenderMode: {RenderOptions.ProcessRenderMode}");
-        AudioManager.Initialize(AppCache);
+        AudioManager.Initialize(AppCache, null, ConfigUtil.GetSetting("TtsEngine"));
         await LoadVoicesSafe();
 
         // preload trigger DB

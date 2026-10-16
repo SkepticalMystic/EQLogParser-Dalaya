@@ -27,6 +27,31 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <!-- Upstream test written against upstream's static parser API (PreLineParser.NeedProcessing with delegates,
+         static Process()). Dalaya's parsers are instance-based/DI (per-context PlayerRegistry), so it does not
+         compile here. Kept in the tree so upstream edits merge cleanly; port to the instance API to re-enable. -->
+    <Compile Remove="src\parsing\LineParsersTest.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\EQLogParser\EQLogParser.csproj" />
+    <ProjectReference Include="..\EQLogParser.Core\EQLogParser.Core.csproj" />
+    <ProjectReference Include="..\EQLogParser.Utils\EQLogParser.Utils.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Combat-log data files (spells.txt, npcs.txt, ...) needed by EQDataStore in tests. -->
+    <None Include="..\EQLogParser\data\**" Link="data\%(RecursiveDir)%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
+    <!-- NAG conversion fixtures loaded via GetManifestResourceStream (see NagUtilTriggerImportTest). -->
+    <EmbeddedResource Include="src\util\fixtures\nag\*.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Checked-in mini import fixtures, derived from real user exports (kept small on purpose;
+         the full files stay under gitignored local/). Copied to bin as mini-data\... -->
+    <None Include="data\**" Link="mini-data\%(RecursiveDir)%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 </Project>
