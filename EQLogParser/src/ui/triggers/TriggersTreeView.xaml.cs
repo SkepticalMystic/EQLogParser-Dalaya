@@ -1,9 +1,11 @@
-﻿using EQLogParser.Audio;
+using EQLogParser.Audio;
 using FontAwesome5;
 using Syncfusion.UI.Xaml.TreeView;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -34,12 +36,20 @@ namespace EQLogParser
     private IEnumerator<TriggerTreeViewNode> _findTriggerEnumerator;
     private bool _shiftDown;
 
+    /* Rebuilds of one tree must not overlap: refresh is Clear -> await store -> Add, and two
+     * interleaved refreshes (e.g. the import event plus the caller's own refresh) would each add
+     * a root, duplicating the whole tree visually until restart. Serializing makes each rebuild
+     * atomic; a waiter simply rebuilds from current data after the first one finishes. */
+    private readonly SemaphoreSlim _triggerRefreshLock = new(1, 1);
+    private readonly SemaphoreSlim _overlayRefreshLock = new(1, 1);
+
     public TriggersTreeView()
     {
       InitializeComponent();
       SetupDragNDrop(triggerTreeView);
       SetupDragNDrop(overlayTreeView);
       findTrigger.Text = Resource.TRIGGER_SEARCH_TEXT;
+      TriggerStateDB.Instance.EventsNodeCheckChanged += TriggerNodeCheckChanged;
       _findTimer = new DispatcherTimer { Interval = new TimeSpan(0, 0, 0, 0, 750) };
       _findTimer.Tick += async (_, _) =>
       {
@@ -88,8 +98,11 @@ namespace EQLogParser
     internal async Task Init(string characterId, Func<bool> isCanceled, bool enable)
     {
       _isCancelSelection = isCanceled;
-      var nodes = await TriggerStateDB.Instance.GetOverlayTreeView();
-      overlayTreeView.Nodes.Add(nodes);
+      if (TriggerTreeViewBuilder.Build(await TriggerStateDB.Instance.GetOverlayTree()) is { } viewNode)
+      {
+        overlayTreeView.Nodes.Add(viewNode);
+      }
+
       await EnableAndRefreshTriggers(enable, characterId);
     }
 
@@ -145,10 +158,42 @@ namespace EQLogParser
 
     private async void NodeExpanded(object sender, NodeExpandedCollapsedEventArgs e)
     {
-      if (e.Node is TriggerTreeViewNode node)
+      if (e.Node is TriggerTreeViewNode { SerializedData.Id: { } id } node)
       {
-        await TriggerStateDB.Instance.SetExpanded(node);
+        await TriggerStateDB.Instance.SetExpanded(id, node.IsExpanded);
       }
+    }
+
+    /* Store-side SetStateFromParent resolved the parent's enabled value for an already-visible
+     * node (drag-and-drop) — apply it to the matching view node. Posted, not InvokeNow: this event
+     * can fire from the store's queue thread inside a LiteDB transaction, and a blocking Invoke
+     * would make that thread wait on the UI dispatcher. InvokeAsyncLogged so a failure of the post
+     * or the callback is logged rather than dropped as an unobserved task exception. */
+    private void TriggerNodeCheckChanged(string id, bool isChecked)
+    {
+      UiUtil.InvokeAsyncLogged(() =>
+      {
+        if (triggerTreeView?.Nodes.Count > 0 && triggerTreeView.Nodes[0] is TriggerTreeViewNode root &&
+            FindNodeById(root, id) is { } node)
+        {
+          node.IsChecked = isChecked;
+        }
+      }, $"TriggersTreeView: applying resolved check to view node {id}");
+    }
+
+    private static TriggerTreeViewNode FindNodeById(TriggerTreeViewNode node, string id)
+    {
+      if (node.SerializedData?.Id == id) return node;
+
+      foreach (var child in node.ChildNodes)
+      {
+        if (child is TriggerTreeViewNode triggerNode && FindNodeById(triggerNode, id) is { } found)
+        {
+          return found;
+        }
+      }
+
+      return null;
     }
 
     private static void SetupDragNDrop(SfTreeView treeView)
@@ -225,10 +270,10 @@ namespace EQLogParser
 
     private async void NodeChecked(object sender, NodeCheckedEventArgs e)
     {
-      if (e.Node is TriggerTreeViewNode viewNode)
+      if (e.Node is TriggerTreeViewNode { SerializedData.Id: { } nodeId } viewNode)
       {
         var ids = _selectedCharacters?.Select(x => x.Id).ToList() ?? [CurrentCharacterId];
-        await TriggerStateDB.Instance.SetState(ids, viewNode);
+        await TriggerStateDB.Instance.SetState(ids, nodeId, viewNode.IsChecked);
         TriggerManager.Instance.TriggersUpdated();
       }
     }
@@ -251,7 +296,7 @@ namespace EQLogParser
         var name = list.Count == 1 ? $"{list[0].SerializedData.Name}" : "the selected items";
 
         var msgDialog = new MessageWindow($"Are you sure you want to delete {name}?", Resource.FOLDER_DELETE,
-          MessageWindow.IconType.Question, "Delete");
+          MessageWindow.IconType.Warn, "Delete");
         msgDialog.ShowDialog();
 
         if (msgDialog.IsYes1Clicked)
@@ -265,33 +310,65 @@ namespace EQLogParser
     {
       if (GetTreeViewFromMenu(sender) is { SelectedItem: TriggerTreeViewNode node } treeView)
       {
-        if (treeView == triggerTreeView)
+        var triggers = treeView == triggerTreeView;
+        var filePath = TriggerUtil.SelectImportFile(node.SerializedData, triggers);
+        if (filePath is null) return;
+
+        var fileName = Path.GetFileName(filePath);
+        var progressWindow = new MessageWindow($"Loading Triggers from {fileName}", "Import Triggers", MessageWindow.IconType.Info, noButtons: true);
+        progressWindow.Show();
+
+        try
         {
-          await TriggerUtil.ImportTriggers(node.SerializedData);
-          await RefreshTriggerNode();
+          await TriggerUtil.ProcessImportFile(filePath, node.SerializedData, triggers);
+          if (triggers)
+            await RefreshTriggerNode();
+          else
+            await RefreshOverlayNode();
         }
-        else if (treeView == overlayTreeView)
+        finally
         {
-          await TriggerUtil.ImportOverlays(node.SerializedData);
-          await RefreshOverlayNode();
+          progressWindow.Close();
         }
       }
     }
 
     private async Task RefreshTriggerNode()
     {
-      triggerTreeView?.Nodes?.Clear();
-      var nodes = await TriggerStateDB.Instance.GetTriggerTreeView(CurrentCharacterId);
-      triggerTreeView?.Nodes?.Add(nodes);
+      await _triggerRefreshLock.WaitAsync();
+
+      try
+      {
+        triggerTreeView?.Nodes?.Clear();
+        if (TriggerTreeViewBuilder.Build(await TriggerStateDB.Instance.GetTriggerTree(CurrentCharacterId)) is { } viewNode)
+        {
+          triggerTreeView?.Nodes?.Add(viewNode);
+        }
+      }
+      finally
+      {
+        _triggerRefreshLock.Release();
+      }
     }
 
     private async Task RefreshOverlayNode()
     {
-      if (overlayTreeView?.Nodes.Count > 0)
+      await _overlayRefreshLock.WaitAsync();
+
+      try
       {
-        overlayTreeView.Nodes.Clear();
-        var nodes = await TriggerStateDB.Instance.GetOverlayTreeView();
-        overlayTreeView.Nodes.Add(nodes);
+        if (overlayTreeView?.Nodes.Count > 0)
+        {
+          overlayTreeView.Nodes.Clear();
+          if (TriggerTreeViewBuilder.Build(await TriggerStateDB.Instance.GetOverlayTree()) is { } viewNode)
+          {
+            overlayTreeView.Nodes.Add(viewNode);
+          }
+        }
+      }
+      finally
+      {
+        _overlayRefreshLock.Release();
       }
     }
 
@@ -392,12 +469,14 @@ namespace EQLogParser
     {
       if (GetTreeViewFromMenu(sender) is { SelectedItem: TriggerTreeViewNode { SerializedData.Id: { } id } parent })
       {
-        if (await TriggerStateDB.Instance.CreateFolder(id, LabelNewFolder, CurrentCharacterId) is { } newNode)
+        var created = await TriggerStateDB.Instance.CreateFolder(id, LabelNewFolder, CurrentCharacterId);
+        if (created.Node is { } newNode)
         {
-          parent.ChildNodes.Add(newNode);
+          var viewNode = TriggerTreeViewBuilder.Build(newNode, created.Checked);
+          parent.ChildNodes.Add(viewNode);
           if (!parent.IsExpanded) triggerTreeView.ExpandNode(parent);
-          await SelectNodeAsync(triggerTreeView, newNode);
-          triggerTreeView.BringIntoView(newNode);
+          await SelectNodeAsync(triggerTreeView, newNode.Id);
+          triggerTreeView.BringIntoView(viewNode);
         }
       }
     }
@@ -409,12 +488,13 @@ namespace EQLogParser
         var label = isTextOverlay ? LabelNewTextOverlay : LabelNewTimerOverlay;
         if (await TriggerStateDB.Instance.CreateOverlay(parent.SerializedData.Id, label, isTextOverlay) is { } newNode)
         {
+          var viewNode = TriggerTreeViewBuilder.Build(newNode);
           await Dispatcher.InvokeAsync(async () =>
           {
-            parent.ChildNodes.Add(newNode);
+            parent.ChildNodes.Add(viewNode);
             if (!parent.IsExpanded) overlayTreeView.ExpandNode(parent);
-            await SelectNodeAsync(overlayTreeView, newNode);
-            overlayTreeView.BringIntoView(newNode);
+            await SelectNodeAsync(overlayTreeView, newNode.Id);
+            overlayTreeView.BringIntoView(viewNode);
           });
         }
       }
@@ -657,7 +737,7 @@ namespace EQLogParser
 
               if (_shiftDown)
               {
-                await TriggerStateDB.Instance.SetStateFromParent(node.SerializedData.Parent, CurrentCharacterId, node);
+                await TriggerStateDB.Instance.SetStateFromParent(node.SerializedData.Parent, CurrentCharacterId, node.SerializedData.Id);
               }
 
               needRefresh = true;
@@ -670,6 +750,15 @@ namespace EQLogParser
           await RefreshTriggerNode();
           TriggerManager.Instance.TriggersUpdated();
         }
+      }
+    }
+
+    /* Top-level roots (Triggers/Overlays) are located by name throughout the app and must never be renamed. */
+    private void ItemBeginEdit(object sender, TreeViewItemBeginEditEventArgs e)
+    {
+      if (e.Node is TriggerTreeViewNode { ParentNode: null })
+      {
+        e.Cancel = true;
       }
     }
 
@@ -728,6 +817,7 @@ namespace EQLogParser
 
       clearRecentlyMergedMenuItem.IsEnabled = !TriggerStateDB.Instance.RecentlyMerged.IsEmpty || !TriggerStateDB.Instance.MissingMedia.IsEmpty;
       importTriggerMenuItem.Header = node != null && importTriggerMenuItem.IsEnabled ? $"Import to ({node.Content})" : "Import";
+      exportTriggerMenuItem.Header = node != null && count == 1 ? $"Export ({node.Content})" : "Export";
       shareTriggerMenuItem.IsEnabled = count != 1 || node?.SerializedData?.TriggerData?.Private != true;
 
       UiElementUtil.ClearMenuEvents(copySettingsMenuItem.Items, CopySettingsClick);
@@ -841,13 +931,15 @@ namespace EQLogParser
       }
 
       importOverlayMenuItem.Header = node != null && importOverlayMenuItem.IsEnabled ? $"Import to Folder ({node.Content})" : "Import";
+      exportOverlayMenuItem.Header = node != null && count == 1 ? $"Export ({node.Content})" : "Export";
     }
 
     private async void CopySettingsClick(object sender, RoutedEventArgs e)
     {
-      if (sender is MenuItem { Tag: string id })
+      if (sender is MenuItem { Tag: string id } &&
+          triggerTreeView.SelectedItem is TriggerTreeViewNode { SerializedData.Id: { } nodeId })
       {
-        await TriggerStateDB.Instance.CopyState((TriggerTreeViewNode)triggerTreeView.SelectedItem, CurrentCharacterId, id);
+        await TriggerStateDB.Instance.CopyState(nodeId, CurrentCharacterId, id);
       }
     }
 
@@ -1089,6 +1181,7 @@ namespace EQLogParser
       if (!_disposedValue)
       {
         _disposedValue = true;
+        TriggerStateDB.Instance.EventsNodeCheckChanged -= TriggerNodeCheckChanged;
         triggerTreeView?.DragDropController.Dispose();
         triggerTreeView?.Dispose();
         overlayTreeView?.DragDropController.Dispose();

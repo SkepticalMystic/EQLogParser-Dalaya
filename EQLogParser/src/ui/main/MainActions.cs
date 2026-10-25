@@ -1,7 +1,6 @@
 using FontAwesome5;
 using log4net;
-using Microsoft.Win32;
-using Microsoft.WindowsAPICodePack.Dialogs;
+using log4net.Appender;
 using Syncfusion.Windows.Tools.Controls;
 using System;
 using System.Collections.Generic;
@@ -444,14 +443,12 @@ namespace EQLogParser
 
     internal static async Task CreateBackupAsync()
     {
-      var saveFileDialog = new SaveFileDialog();
-
       // get file name
       var filename = FileUtil.BuildBackupFilename();
-      saveFileDialog.Filter = "EQLogParser Backup Files (*.zip)|*.zip";
-      saveFileDialog.FileName = string.Join("", filename.Split(Path.GetInvalidFileNameChars()));
+      var pickedFile = FileDialogUtil.SaveFile(GetOwner(), null, "backup",
+        "EQLogParser Backup Files (*.zip)|*.zip", string.Join("", filename.Split(Path.GetInvalidFileNameChars())));
 
-      if (saveFileDialog.ShowDialog() == true)
+      if (pickedFile != null)
       {
         var dialog = new MessageWindow($"Creating EQLogParser Backup", Resource.CREATE_BACKUP, MessageWindow.IconType.Save, null, null, false, true);
         dialog.Show();
@@ -461,7 +458,7 @@ namespace EQLogParser
 
         var accessError = false;
         var source = Environment.ExpandEnvironmentVariables(ConfigUtil.AppData);
-        var backupFile = saveFileDialog.FileName;
+        var backupFile = pickedFile;
 
         try
         {
@@ -499,15 +496,10 @@ namespace EQLogParser
 
     internal static void Restore()
     {
-      var dialog = new CommonOpenFileDialog
-      {
-        // Set to false because we're opening a file, not selecting a folder
-        IsFolderPicker = false,
-      };
-
-      // Show dialog and read result
-      dialog.Filters.Add(new CommonFileDialogFilter("EQLogParser_backup.zip", "*.zip"));
-      if (dialog.ShowDialog() == CommonFileDialogResult.Ok)
+      // No start folder: a restore can come from anywhere, so let Windows show what it likes. Null also covers
+      // "cancelled" and "the chooser could not be shown", which are handled the same way — nothing happens.
+      var pickedFile = FileDialogUtil.PickFile(GetOwner(), null, "backup restore", "EQLogParser_backup.zip|*.zip");
+      if (pickedFile != null)
       {
         Task.Delay(150).ContinueWith(async _ =>
         {
@@ -517,7 +509,7 @@ namespace EQLogParser
 
           try
           {
-            using var archive = ZipFile.OpenRead(dialog.FileName);
+            using var archive = ZipFile.OpenRead(pickedFile);
             // Check for the presence of the folder at the top level
             var containsFolder = archive.Entries
               .Any(entry => entry.FullName.StartsWith("config/triggers.db", StringComparison.OrdinalIgnoreCase));
@@ -537,7 +529,7 @@ namespace EQLogParser
               }
 
               Directory.CreateDirectory(source);
-              ZipFile.ExtractToDirectory(dialog.FileName, source);
+              ZipFile.ExtractToDirectory(pickedFile, source);
               worked = true;
 
               await Task.Delay(500);
@@ -670,12 +662,11 @@ namespace EQLogParser
 
     internal static void ExportFights(string currentFile, List<Fight> fights, bool filterToSelectedDefenders = false)
     {
-      var saveFileDialog = new SaveFileDialog();
       var fileName = $"eqlog_{ConfigUtil.PlayerName}_{ConfigUtil.ServerName}-selected.txt";
-      saveFileDialog.Filter = "Text Files (*.txt)|*.txt";
-      saveFileDialog.FileName = string.Join("", fileName.Split(Path.GetInvalidFileNameChars()));
+      var pickedFile = FileDialogUtil.SaveFile(GetOwner(), null, "selected fights export", "Text Files (*.txt)|*.txt",
+        string.Join("", fileName.Split(Path.GetInvalidFileNameChars())));
 
-      if (saveFileDialog.ShowDialog() == true)
+      if (pickedFile != null)
       {
         var dialog = new MessageWindow($"Saving {fights.Count} Selected Fights.", Resource.FILEMENU_SAVE_FIGHTS,
           MessageWindow.IconType.Save);
@@ -687,7 +678,7 @@ namespace EQLogParser
           try
           {
             var bytes = BuildFightExportBytes(currentFile, fights, filterToSelectedDefenders);
-            File.WriteAllBytes(saveFileDialog.FileName, bytes);
+            File.WriteAllBytes(pickedFile, bytes);
             UiUtil.InvokeNow(() => dialog.Close());
           }
           catch (IOException ex)
@@ -773,11 +764,6 @@ namespace EQLogParser
     {
       try
       {
-        var saveFileDialog = new SaveFileDialog
-        {
-          Filter = "HTML Files (*.html)|*.html"
-        };
-
         var fileName = DateUtil.GetCurrentDate("MM-dd-yy") + " ";
         if (tables.Values.FirstOrDefault() is { } summary)
         {
@@ -788,11 +774,12 @@ namespace EQLogParser
           fileName += "No Summaries Exported";
         }
 
-        saveFileDialog.FileName = string.Join("", fileName.Split(Path.GetInvalidFileNameChars()));
+        var pickedFile = FileDialogUtil.SaveFile(GetOwner(), null, "html report export", "HTML Files (*.html)|*.html",
+          string.Join("", fileName.Split(Path.GetInvalidFileNameChars())));
 
-        if (saveFileDialog.ShowDialog() == true)
+        if (pickedFile != null)
         {
-          HtmlExport.SaveHtml(saveFileDialog.FileName, tables);
+          HtmlExport.SaveHtml(pickedFile, tables);
         }
       }
       catch (IOException ex)
@@ -822,6 +809,19 @@ namespace EQLogParser
       catch (Exception ex)
       {
         Log.Error(ex);
+      }
+    }
+
+    /// <summary>
+    /// Opens the application's own log file in the shell's default viewer. Called from the Help menu and from
+    /// the tray icon menu, the same way About is reached from both.
+    /// </summary>
+    internal static void ViewErrorLog()
+    {
+      var fileAppender = Log.Logger.Repository.GetAppenders().OfType<FileAppender>().FirstOrDefault(fa => !string.IsNullOrEmpty(fa.File));
+      if (fileAppender is not null)
+      {
+        OpenFileWithDefault("\"" + fileAppender.File + "\"");
       }
     }
 

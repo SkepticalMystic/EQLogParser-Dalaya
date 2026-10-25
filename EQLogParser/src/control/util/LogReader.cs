@@ -23,6 +23,16 @@ namespace EQLogParser
     private FileSystemWatcher _watcher;
     private long _initSize;
     private long _currentPos;
+
+    /*
+     * Which FILE this reader's handle belongs to, and how long that file was the last time the tail looked at it. The
+     * monitor loop asks the NAME who it is now: a rename takes the file away under an open handle and the followed file
+     * never shrinks, so length alone cannot see a rollover (LogFollow explains the whole rule and what each answer
+     * costs).
+     */
+    private long _followedCreatedUtcTicks = LogFollow.NoIdentity;
+    private long _followedLength;
+
     private long _nextUpdateThreshold;
     private double _lastParsedTime;
     private bool _fileDeleted;
@@ -126,6 +136,10 @@ namespace EQLogParser
           beginTime = DateUtil.ToDotNetSeconds(minDate);
         }
 
+        // Record the identity of the file this handle opened, before the tail ever asks the name who it is now.
+        _followedCreatedUtcTicks = HandleIdentityOf(_fs);
+        _followedLength = _fs.Length;
+
         _reader = FileUtil.GetStreamReader(_fs, beginTime);
         SearchLinear(_reader, minDate);
 
@@ -176,7 +190,20 @@ namespace EQLogParser
 
       if (Path.GetDirectoryName(FileName) is { } directory)
       {
-        _watcher = new FileSystemWatcher(directory);
+        _watcher = new FileSystemWatcher(directory)
+        {
+          /*
+           * Only Deleted and Renamed below are read, so ask for nothing else. The default filter also queues a LastWrite
+           * notification for every append — thousands of events a second in a live raid log, all of them discarded — into
+           * a buffer whose default is 8 KB; an overflowed watcher stops reporting for the rest of its life, and the event
+           * it then eats is the one this class needs. A missed Renamed used to mean tailing yesterday's rolled-away file
+           * until the app restarted, which is why the poll also asks the name directly (see LogFollow).
+           */
+          NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
+          InternalBufferSize = 64 * 1024
+        };
+        _watcher.Error += (_, args) => Log.Warn($"Directory watcher faulted for {directory}: "
+                                               + $"{args.GetException()?.Message}. Rollover now rides on the poll alone.");
         _watcher.Deleted += (_, args) =>
         {
           if (args?.FullPath == FileName)
@@ -203,13 +230,25 @@ namespace EQLogParser
 
         try
         {
-          // if deleted or truncated
-          if (_fileDeleted || _fs.Length < _currentPos)
+          /*
+           * Deleted, rewritten, or simply no longer the file this handle opened. The last of those is the midnight case:
+           * the followed file sits complete and unread-to while a new one takes its name, and neither the length test nor
+           * the watcher can be trusted to say so, so one stat per poll asks the name directly.
+           *
+           * Only Reopen acts here. A name that reports nothing (WaitForFile) does NOT close a working stream —
+           * a false-negative stat would stop a healthy tail, which is the failure this whole change is about — and waiting
+           * for a file to appear is already what ReOpenAsync/WhenFileExistsAsync do on the watcher's own word.
+           */
+          if (_fileDeleted || LogFollow.DecideFor(_followedCreatedUtcTicks, NameIdentityOf(FileName), _followedLength,
+                _fs.Length) is LogFollowDecision.Reopen)
           {
             _fileDeleted = false;
-            await ReOpenAsync();
+            previous = await ReOpenAsync(previous).ConfigureAwait(false);
             continue;
           }
+
+          // Sampled after the decision: a file that only ever grew must never look rewritten to the next pass.
+          _followedLength = _fs.Length;
 
           if (_cts == null || _cts.IsCancellationRequested)
           {
@@ -231,7 +270,7 @@ namespace EQLogParser
         }
         catch (Exception)
         {
-          await ReOpenAsync();
+          previous = await ReOpenAsync(previous).ConfigureAwait(false);
         }
       }
     }
@@ -322,15 +361,57 @@ namespace EQLogParser
       }
     }
 
-    private async Task ReOpenAsync()
+    private async Task<string> ReOpenAsync(string previous)
     {
-      await CleanupStreamsAsync();
-      await Task.Delay(100);
-
-      if (await WhenFileExistsAsync())
+      // On a rename the old handle is still valid and may hold lines from this poll interval; drain it BEFORE the new
+      // file reaches the parser so both sides arrive in file order. A truncate has nothing left to drain.
+      var shortened = false;
+      var oldAvailable = _fs is not null;
+      try
       {
-        _fileDeleted = false;
-        _fs = new FileStream(
+        if (_fs is not null)
+        {
+          shortened = _fs.Length < _followedLength;
+        }
+      }
+      catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+      {
+        // This can itself be the I/O error that sent us here. Do not ask the broken handle twice: recover at the
+        // replacement's tail rather than letting the reopen throw again and stop the monitor permanently.
+        oldAvailable = false;
+      }
+
+      var drained = false;
+      if (!shortened && oldAvailable && _reader is not null)
+      {
+        try
+        {
+          string line;
+          while ((line = await _reader.ReadLineAsync(_cts.Token).ConfigureAwait(false)) is not null)
+          {
+            HandleLine(line, ref previous, true);
+          }
+
+          drained = true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+          // A broken old stream cannot prove which bytes were processed. Preserve the historical seek-to-end fallback
+          // instead of using its buffered FileStream.Position to skip or replay a line in the replacement.
+          Log.Warn($"Could not drain the old log before reopening {FileName}", ex);
+        }
+      }
+
+      await Task.Delay(100, _cts.Token).ConfigureAwait(false);
+      if (!await WhenFileExistsAsync().ConfigureAwait(false))
+      {
+        return previous;
+      }
+
+      FileStream next = null;
+      try
+      {
+        next = new FileStream(
           path: FileName,
           options: new FileStreamOptions
           {
@@ -341,9 +422,69 @@ namespace EQLogParser
             Options = FileOptions.Asynchronous | FileOptions.SequentialScan
           });
 
-        _fs.Seek(0, SeekOrigin.End);
+        // A new file object can be an exact copy of the old one, so identity says WHEN to reopen and never that the content
+        // is new. Cut on the last shared complete line; a fresh daily file differs on its first line and starts at zero.
+        var shared = shortened ? 0L : drained && _fs is not null
+          ? await LogFollowPrefix.SharedLineEndAsync(_fs, next, _fs.Position, _cts.Token).ConfigureAwait(false)
+          : (long?)next.Length;
+        if (shared is null)
+        {
+          // Identical so far with no complete shared line: the replacement's first line has not landed yet. Replay from zero
+          // would double-count and seeking to its end could drop lines, so keep the old handle; the next poll asks again.
+          Log.Debug($"Reopen of {FileName} deferred: no shared complete line with the drained file yet.");
+
+          return previous;
+        }
+
+        next.Seek(shared.Value, SeekOrigin.Begin);
+        var reader = FileUtil.GetStreamReader(next);
+        await CleanupStreamsAsync().ConfigureAwait(false);
+        _fs = next;
+        _reader = reader;
+        next = null;
         _currentPos = _fs.Position;
-        _reader = FileUtil.GetStreamReader(_fs);
+        _followedCreatedUtcTicks = HandleIdentityOf(_fs);
+        _followedLength = _fs.Length;
+        _fileDeleted = false;
+      }
+      finally
+      {
+        if (next is not null)
+        {
+          await next.DisposeAsync().ConfigureAwait(false);
+        }
+      }
+
+      return previous;
+    }
+
+    /* Stamp the actual opened handle, not the name: a rename between Open and stat must not label the old handle new. */
+    private static long HandleIdentityOf(FileStream stream)
+    {
+      try
+      {
+        return File.GetCreationTimeUtc(stream.SafeFileHandle).Ticks;
+      }
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+      {
+        return LogFollow.UnknownIdentity;
+      }
+    }
+
+    /*
+     * The cheap id of the file standing at a name: its creation stamp, from one GetFileAttributesEx. null means nothing
+     * is there; LogFollow.UnknownIdentity means the question could not be asked (and buys no decision).
+     */
+    private static long? NameIdentityOf(string path)
+    {
+      try
+      {
+        var info = new FileInfo(path);
+        return info.Exists ? info.CreationTimeUtc.Ticks : (long?)null;
+      }
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+      {
+        return LogFollow.UnknownIdentity;
       }
     }
 

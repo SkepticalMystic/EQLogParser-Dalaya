@@ -1,4 +1,4 @@
-﻿using Syncfusion.UI.Xaml.Grid;
+using Syncfusion.UI.Xaml.Grid;
 using Syncfusion.UI.Xaml.TreeGrid;
 using System;
 using System.Collections.Generic;
@@ -10,7 +10,6 @@ namespace EQLogParser
 {
   public abstract class BreakdownTable : UserControl, IDisposable
   {
-    private protected DataGridTextColumn CurrentColumn;
     private SfTreeGrid _theDataGrid;
     private ComboBox _theColumnsCombo;
     internal Label TheTitle;

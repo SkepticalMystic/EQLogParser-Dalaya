@@ -31,6 +31,29 @@ namespace EQLogParser
     internal static string Version = "";
     internal static WindowState LastWindowState = WindowState.Normal;
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
+
+    /*
+     * The startup phases as named spans (docs/DesignNotes.md, "Instrumenting the UI thread"). They exist because a measured launch wrote
+     * "UI STALL closed: beat ran 2922 ms late | in progress nothing": the thread was blocked for three seconds and every span we had
+     * belonged to a window that did not exist yet. A phase name is what makes such a line fixable, so these boundaries are the ones a
+     * reader can act on - the voice load, the trigger database opened on this thread, the main window's construction, the trigger manager,
+     * and the first Show. They are registered as fields so a span can be opened before the phase it measures and closed after it throws.
+     */
+    private static readonly int VoicesId = PerfCounters.Register("app.voices");
+
+    /*
+     * Speech costs are measured inside EQLogParser.Audio, which references no counter code at all, so they arrive through AudioManager.PerfSink
+     * rather than a span. Both are off the UI thread by design - synthesis was moved off it precisely because a neural voice froze the window -
+     * and they are here to answer the other question: how long does this machine's engine take per callout, and is the SAPI path slower than the
+     * neural one. A soak on kokoro reads differently from the same soak on Windows voices, which is the difference between two players on the
+     * same build where only one of them freezes.
+     */
+    private static readonly int SynthId = PerfCounters.Register("audio.synth", uiThread: false);
+    private static readonly int AudioFileId = PerfCounters.Register("audio.file", uiThread: false);
+    private static readonly int TriggerDbId = PerfCounters.Register("app.triggerdb");
+    private static readonly int MainWindowId = PerfCounters.Register("app.mainwindow");
+    private static readonly int TriggerMgrId = PerfCounters.Register("app.triggmgr");
+    private static readonly int FirstShowId = PerfCounters.Register("app.firstshow");
     private SplashWindow _splash;
 
     public App()
@@ -65,6 +88,8 @@ namespace EQLogParser
         ExceptionUtil.GlobalLogError = Log.Error;
         ExceptionUtil.GlobalLogDebug = msg => Log.Debug(msg);
 
+        // Runtime OS gate: below Win10 we warn and keep running in degraded mode; the TFM target is
+        // compile-time only and does not bound the installed OS - do not remove or harden into an exit.
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 10240))
         {
           Log.Warn("Windows 10 (build 10240) or newer is required. Make sure you have Windows Compatibility mode turned OFF.");
@@ -75,6 +100,48 @@ namespace EQLogParser
 
         // Read app settings
         ConfigUtil.Init();
+
+        // Wire platform-specific behavior into the cross-platform trigger store (Core).
+        TriggerStorePlatform.GetDbFile = ConfigUtil.GetTriggersDbFile;
+
+        // Wire host-owned lookups used by Core stats/record code (EQDataStore + labels).
+        CombatRecordLookup.HealingSpellByName = name => EQDataStore.Instance.GetHealingSpellByName(name);
+        CombatRecordLookup.IsPlayerSpell = name => EQDataStore.Instance.IsPlayerSpell(name);
+        CombatRecordLookup.IsValidClassName = name => EQDataStore.Instance.IsValidClassName(name);
+        CombatRecordLookup.ClassEnumByName = name => EQDataStore.Instance.GetClassEnum(name);
+        CombatRecordLookup.RogueClass = Resource.ROG;
+        CombatRecordLookup.RangerClass = Resource.RNG;
+        CombatRecordLookup.PaladinClass = Resource.PAL;
+        CombatRecordLookup.AnyClass = Resource.ANY_CLASS;
+        CombatRecordLookup.ClassLabelByEnumName = name => Resource.ResourceManager.GetString(name, System.Globalization.CultureInfo.InvariantCulture);
+        TriggerStorePlatform.IconIsValid = path => UiElementUtil.CreateBitmap(path) != null;
+        TriggerStorePlatform.SoundExists = TriggerUtil.SoundFileExists;
+
+        // Wire the GINA import UI hooks (failure messages + merge/new-folder question).
+        // Awaiting keeps GINA failure handling sequential — the original flow blocked on the dialog
+        // before scheduling the next task.
+        GinaPlatform.ShowMessage = async (message, caption) =>
+        {
+          var title = caption == GinaPlatform.CaptionShareError ? Resource.SHARE_ERROR : Resource.RECEIVED_GINA;
+          await UiUtil.InvokeAsync(() => new MessageWindow(message, title).ShowDialog());
+        };
+
+        GinaPlatform.AskImportChoice = async (message, showMergeOption) => await UiUtil.InvokeAsync(() =>
+        {
+          var msgDialog = new MessageWindow(message, Resource.RECEIVED_GINA, MessageWindow.IconType.Question,
+            "New Folder", "Merge", showMergeOption);
+          msgDialog.ShowDialog();
+
+          return msgDialog.IsYes2Clicked ? GinaPlatform.ImportChoice.Merge :
+                 msgDialog.IsYes1Clicked ? GinaPlatform.ImportChoice.NewFolder :
+                 GinaPlatform.ImportChoice.Cancel;
+        });
+        TriggerStorePlatform.ValidateSpritePath = EqUtil.ValidateSpritePath;
+        TriggerStorePlatform.DefaultTextOverlayPosition = () =>
+        {
+          var position = TriggerUtil.CalculateDefaultTextOverlayPosition();
+          return ((long)position.X, (long)position.Y);
+        };
 
         var wineLoader = Environment.GetEnvironmentVariable("WINELOADER");
         if (!string.IsNullOrEmpty(wineLoader))
@@ -104,13 +171,58 @@ namespace EQLogParser
         Version = ResourceAssembly.GetName().Version!.ToString()[..^2];
         Log.Info($"EQLogParser: {Version}, OS: {osVersion.VersionString}, DotNet: {Environment.Version}, RenderMode: {RenderOptions.ProcessRenderMode}");
 
-        MainActions.UpdateStatus($"RenderMode: {RenderOptions.ProcessRenderMode}");
-        AudioManager.Initialize(AppCache);
-        await LoadVoicesSafe();
+        /*
+         * The UI-thread watchdog, started before the voice load and the main window so the slow parts of startup are measured with
+         * everything else. It is the only thing that can attribute "the combat numbers stopped for a second": every window here draws
+         * on this one thread, so the freeze has to be caught at the thread and not in whichever window happened to notice. See
+         * UiBeatMonitor and docs/DesignNotes.md ("Instrumenting the UI thread").
+         *
+         * The threshold is settable because one second is the wrong number for measuring. It is the right number for reporting - it is what
+         * a player would call a freeze, and setting it lower would fill a raid log with passes nobody felt - but a measurement session wants
+         * the band below it: a first full-surface run showed beat delays of 90 to 235 ms with none of our measured passes inside them, which
+         * is the same event as a multi-second stall at a fifth of the size and is where the evidence is easiest to catch. PerfStallMs=200 in
+         * settings.txt watches that band; anything under 100 ms only generates noise from ordinary frames, so it is not allowed.
+         *
+         * The whole thing is opt-in (`PerfReport=True`, or `Debug`, which implies it) because its cheapest line is one per 20 seconds of
+         * uptime: played straight it writes 90 lines an hour saying nothing is wrong, in a file that also carries game-data errors and rolls
+         * over. Off is the normal case, so the monitor is not started at all rather than started and silenced - and when it IS on, this is the
+         * line that says so, so a reader knows whether the silence in a log means "instrumented and clean" or "nobody was looking".
+         */
+        var stallMs = Math.Max(100, ConfigUtil.GetSettingAsDouble("PerfStallMs", UiBeatMonitor.DefaultStallMs));
+        PerfJournal.Enabled = ConfigUtil.IfSet("Debug") || ConfigUtil.IfSetOrElse("PerfReport", false);
+        if (PerfJournal.Enabled)
+        {
+          PerfJournal.Note($"UI perf reporting on: beat every {UiBeatMonitor.BeatSeconds:0} s, stall threshold {stallMs:0} ms");
+          UiBeatMonitor.Start(Dispatcher.CurrentDispatcher, stallMs);
+        }
 
-        // preload trigger DB
-        _ = TriggerStateDB.Instance;
+        MainActions.UpdateStatus($"RenderMode: {RenderOptions.ProcessRenderMode}");
+
+        /* The voice load is the first thing on this thread with real work in it, and a model load can take seconds. */
+        AudioManager.PerfSink = (name, ms) => PerfCounters.Record(name switch
+        {
+          "synth" => SynthId,
+          "file" => AudioFileId,
+          _ => -1
+        }, ms);
+
+        var voicesMark = PerfCounters.Begin(VoicesId);
+        try
+        {
+          AudioManager.Initialize(AppCache, null, ConfigUtil.GetSetting("TtsEngine"));
+          await LoadVoicesSafe();
+        }
+        finally
+        {
+          PerfCounters.End(voicesMark);
+        }
+
+        // preload trigger DB - on this thread, so its cost is a startup freeze if the database is big or cold
+        PerfCounters.Run(TriggerDbId, () => { _ = TriggerStateDB.Instance; });
+
         await ShowMain();
+
+        OpenFctSimulationFromCommandLine(e.Args);
       }
       catch (Exception ex)
       {
@@ -119,8 +231,33 @@ namespace EQLogParser
       }
     }
 
+    /*
+     * The FCT performance harness is a measurement tool, not a feature: it runs 60 seconds of raid-pull load and closes itself. It has no menu
+     * entry because nothing about it is for a player, but a released build still has to be measurable on the machine where it misbehaves, so
+     * /fctsim opens it from an installed exe — no source tree, no Debug build. It used to take a backend argument to A/B two renderers; the WPF
+     * vector path lost that comparison and is gone, but an old command line still gets a run rather than dead-ending on a remembered switch.
+     */
+    private static void OpenFctSimulationFromCommandLine(string[] args)
+    {
+      var switchAt = Array.FindIndex(args, a => a.Equals("/fctsim", StringComparison.OrdinalIgnoreCase) || a.Equals("-fctsim", StringComparison.OrdinalIgnoreCase));
+
+      if (switchAt < 0)
+      {
+        return;
+      }
+
+      if (switchAt + 1 < args.Length && args[switchAt + 1].Equals("vector", StringComparison.OrdinalIgnoreCase))
+      {
+        Log.Warn("/fctsim vector: the WPF vector renderer lost the A/B run and was removed. Measuring the one renderer this ships with.");
+      }
+
+      Log.Info("Opening the FCT render simulation from the command line.");
+      new FctSimulationWindow().Show();
+    }
+
     protected override async void OnExit(ExitEventArgs e)
     {
+      UiBeatMonitor.Stop();
       LifecycleManager.Shutdown();
       ChatDB.Instance.Stop();
       AudioManager.Instance.Dispose();
@@ -202,12 +339,17 @@ namespace EQLogParser
       // Sanitize Top/Left BEFORE assigning them to a Window (prevents WPF ArgumentException)
       var (top, left) = SanitizePosition(savedTop, savedLeft);
 
-      var main = new MainWindow
+      /* The main window's construction: one huge XAML tree, Syncfusion docksite and all its child windows. Biggest startup suspect, and it was unnamed. */
+      MainWindow main = null;
+      PerfCounters.Run(MainWindowId, () =>
       {
-        Height = savedHeight,
-        Width = savedWidth
-        // DO NOT set Top/Left here
-      };
+        main = new MainWindow
+        {
+          Height = savedHeight,
+          Width = savedWidth
+          // DO NOT set Top/Left here
+        };
+      });
 
       // Only assign if safe (otherwise leave as NaN and let CheckWindowPosition reset/center)
       if (!double.IsNaN(top)) main.Top = top;
@@ -223,7 +365,15 @@ namespace EQLogParser
       try
       {
         MainActions.UpdateStatus("Starting Trigger Manager");
-        await TriggerManager.Instance.StartAsync();
+        var triggerMark = PerfCounters.Begin(TriggerMgrId);
+        try
+        {
+          await TriggerManager.Instance.StartAsync();
+        }
+        finally
+        {
+          PerfCounters.End(triggerMark);
+        }
 
         var savedState = ConfigUtil.GetSetting("WindowState", "Normal") switch
         {
@@ -232,26 +382,34 @@ namespace EQLogParser
           _ => WindowState.Normal
         };
 
-        if (savedState != WindowState.Minimized || !ConfigUtil.IfSet("HideWindowOnMinimize"))
+        /*
+         * Show and the window state. This span covers up to the call that queues the first layout, not the layout itself: a freeze that
+         * reports "in progress nothing" just after app.firstshow finished is the main window's first paint, and would be instrumented in
+         * the render pass rather than guessed at from here.
+         */
+        PerfCounters.Run(FirstShowId, () =>
         {
-          main.Show();
-        }
-
-        if (ConfigUtil.IfSet("StartWithWindowMinimized"))
-        {
-          if (savedState != WindowState.Minimized)
+          if (savedState != WindowState.Minimized || !ConfigUtil.IfSet("HideWindowOnMinimize"))
           {
-            LastWindowState = savedState;
+            main.Show();
           }
 
-          main.WindowState = WindowState.Minimized;
-        }
-        else
-        {
-          main.WindowState = savedState;
-        }
+          if (ConfigUtil.IfSet("StartWithWindowMinimized"))
+          {
+            if (savedState != WindowState.Minimized)
+            {
+              LastWindowState = savedState;
+            }
 
-        main.UpdateWindowBorder();
+            main.WindowState = WindowState.Minimized;
+          }
+          else
+          {
+            main.WindowState = savedState;
+          }
+
+          main.UpdateWindowBorder();
+        });
 
         await Task.Delay(350);
         MainActions.FireWindowStateChanged(main.WindowState);

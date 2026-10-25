@@ -1,11 +1,14 @@
-﻿using EQLogParser.Audio;
+using EQLogParser.Audio;
+using log4net;
 using Syncfusion.Windows.PropertyGrid;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +20,9 @@ namespace EQLogParser
 {
   public partial class TriggersView : IDocumentContent
   {
+
+    private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
+
     private readonly Dictionary<string, Window> _previewWindows = [];
     private TriggerConfig _theConfig;
     private readonly PatternEditor _closePatternEditor;
@@ -25,20 +31,41 @@ namespace EQLogParser
     private readonly PatternEditor _endEarlyPatternEditor;
     private readonly PatternEditor _endEarlyPattern2Editor;
     private readonly PatternEditor _endEarlyPattern3Editor;
+    private readonly ConditionEditor _conditionEditor;
     private readonly RangeEditor _topEditor;
     private readonly RangeEditor _leftEditor;
     private readonly RangeEditor _heightEditor;
     private readonly RangeEditor _widthEditor;
-    private readonly GridLength _characterViewWidth;
+    private GridLength _characterViewWidth;
     private readonly FileSystemWatcher _soundWatcher;
     private List<string> _deviceIdList;
     private List<string> _deviceNameList;
     private string _currentCharacterId;
     private bool _ready;
+    private readonly ObservableCollection<VariableActionViewModel> _variableActionViewModels = [];
 
     public TriggersView()
     {
       InitializeComponent();
+
+      // Wire up PropertyChanged on existing ViewModels and listen for collection changes
+      _variableActionViewModels.CollectionChanged += (_, e) =>
+      {
+        if (e.OldItems is not null)
+        {
+          foreach (VariableActionViewModel vm in e.OldItems)
+          {
+            vm.PropertyChanged -= OnVariableActionPropertyChanged;
+          }
+        }
+        if (e.NewItems is not null)
+        {
+          foreach (VariableActionViewModel vm in e.NewItems)
+          {
+            vm.PropertyChanged += OnVariableActionPropertyChanged;
+          }
+        }
+      };
 
       _characterViewWidth = mainGrid.ColumnDefinitions[0].Width;
       voices.ItemsSource = AudioManager.Instance.GetVoiceList();
@@ -75,9 +102,11 @@ namespace EQLogParser
       // watcher needs to stay referenced i think
       _soundWatcher = TriggerUtil.CreateSoundsWatcher(fileList);
 
-      _topEditor = (RangeEditor)AddEditorInstance(new RangeEditor(typeof(long), 0, 9999), "Top");
+      _topEditor = (RangeEditor)AddEditorInstance(new RangeEditor(typeof(long),
+        OverlayGeometrySync.MinCoordinate, OverlayGeometrySync.MaxCoordinate), "Top");
       _heightEditor = (RangeEditor)AddEditorInstance(new RangeEditor(typeof(long), 0, 9999), "Height");
-      _leftEditor = (RangeEditor)AddEditorInstance(new RangeEditor(typeof(long), 0, 9999), "Left");
+      _leftEditor = (RangeEditor)AddEditorInstance(new RangeEditor(typeof(long),
+        OverlayGeometrySync.MinCoordinate, OverlayGeometrySync.MaxCoordinate), "Left");
       _widthEditor = (RangeEditor)AddEditorInstance(new RangeEditor(typeof(long), 0, 9999), "Width");
       _closePatternEditor = (PatternEditor)AddEditorInstance(new PatternEditor(), "ClosePattern");
       _patternEditor = (PatternEditor)AddEditorInstance(new PatternEditor(), "Pattern");
@@ -85,6 +114,7 @@ namespace EQLogParser
       _endEarlyPatternEditor = (PatternEditor)AddEditorInstance(new PatternEditor(), "EndEarlyPattern");
       _endEarlyPattern2Editor = (PatternEditor)AddEditorInstance(new PatternEditor(), "EndEarlyPattern2");
       _endEarlyPattern3Editor = (PatternEditor)AddEditorInstance(new PatternEditor(), "EndEarlyPattern3");
+      _conditionEditor = (ConditionEditor)AddEditorInstance(new ConditionEditor(), "MatchVariableCondition");
       AddEditor<CheckComboBoxEditor>("SelectedTextOverlays", "SelectedTimerOverlays");
       AddEditor<ColorEditor>("OverlayBrush", "FontBrush", "ActiveBrush", "IdleBrush", "ResetBrush", "BackgroundBrush");
       AddEditor<DurationEditor>("ResetDurationTimeSpan", "IdleTimeoutTimeSpan");
@@ -175,6 +205,13 @@ namespace EQLogParser
     {
       generalPropertyGrid.PropertyNameColumnDefinition = new GridLength(200 + ((ThemeConfig.CurrentFontSize - 12) * 10));
       secondaryPropertyGrid.PropertyNameColumnDefinition = new GridLength(200 + ((ThemeConfig.CurrentFontSize - 12) * 10));
+
+      // a DynamicResource on ColumnDefinition only resolves at load, so the panel width must be applied here too
+      _characterViewWidth = ThemeConfig.GetTriggerCharacterListWidth();
+      if (mainGrid.ColumnDefinitions[0].Width.Value > 0)
+      {
+        mainGrid.ColumnDefinitions[0].Width = _characterViewWidth;
+      }
     }
 
     private async void TriggersViewOnInitialized(object sender, EventArgs e)
@@ -239,14 +276,7 @@ namespace EQLogParser
       {
         if (characterView?.Visibility == Visibility.Visible)
         {
-          if (characterView.dataGrid.ItemsSource is List<TriggerCharacter> characters)
-          {
-            var index = characters.FindIndex(character => character.Id == entry.CharacterId);
-            if (index > -1)
-            {
-              characterView.dataGrid.SelectedIndex = index;
-            }
-          }
+          characterView.SelectCharacter(entry.CharacterId);
         }
 
         Dispatcher.InvokeAsync(async () => await theTreeView.SelectNode(entry.NodeId));
@@ -462,7 +492,10 @@ namespace EQLogParser
             {
               _theConfig.Voice = voiceName;
               await TriggerStateDB.Instance.UpdateConfig(_theConfig);
-              tts = voiceName;
+
+              // What is stored is the identifier and what is spoken is the name: reading 'af_heart' aloud spells the
+              // letters out instead of introducing the voice that was just picked.
+              tts = AudioManager.Instance.GetVoiceSpokenName(voiceName);
             }
           }
           else if (Equals(sender, rateOption))
@@ -543,11 +576,11 @@ namespace EQLogParser
       // Tab 2 header
       if (trigger)
       {
-        secondaryPropertyGridTab.Header = $"{TriggerListOptionLabels.TimerTypes[timerType]} Timer";
+        secondaryPropertyGridTab.Header = $"Timer ({TriggerListOptionLabels.TimerTypes[timerType]})";
       }
       else
       {
-        secondaryPropertyGridTab.Header = "Cooldown Mode";
+        secondaryPropertyGridTab.Header = "Timer (Cooldown)";
       }
 
       PropertyGridUtil.EnableCategories(generalPropertyGrid,
@@ -586,6 +619,7 @@ namespace EQLogParser
         isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex, trigger.EndEarlyPattern, _endEarlyPatternEditor);
         isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex2, trigger.EndEarlyPattern2, _endEarlyPattern2Editor);
         isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex3, trigger.EndEarlyPattern3, _endEarlyPattern3Editor);
+        isValid = isValid && TriggerUtil.TestConditionProperty(trigger.MatchVariableCondition, _conditionEditor);
 
         if (args.Property.Name == patternItem.PropertyName || args.Property.Name == previousPatternItem.PropertyName)
         {
@@ -715,6 +749,11 @@ namespace EQLogParser
         {
           textChange = textOverlay.UseTextDropShadow != original.UseTextDropShadow;
           Application.Current.Resources["OverlayTextEffect-" + textOverlay.Node.Id] = textOverlay.UseTextDropShadow ? ThemeConfig.OverlayTextEffect : null;
+        }
+        else if (args.Property.Name == noTextWrapItem.PropertyName)
+        {
+          textChange = textOverlay.TextOverlayWrap != original.TextOverlayWrap;
+          Application.Current.Resources["TextOverlayTextWrapping-" + textOverlay.Node.Id] = textOverlay.TextOverlayWrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
         }
 
         if (textChange)
@@ -850,6 +889,17 @@ namespace EQLogParser
       var model = generalPropertyGrid?.SelectedObject ?? secondaryPropertyGrid?.SelectedObject;
       if (model is TriggerPropertyModel triggerModel)
       {
+        // Sync variable actions from ViewModel UI to model before saving (filter out entries with no name)
+        triggerModel.VariableActions = _variableActionViewModels
+          .Select(vm =>
+          {
+            var va = new VariableAction();
+            vm.SyncToModel(va);
+            return va;
+          })
+          .Where(va => !string.IsNullOrWhiteSpace(va.VariableName))
+          .ToList();
+
         await TriggerUtil.Copy(triggerModel.Node.TriggerData, model);
         await TriggerStateDB.Instance.Update(triggerModel.Node);
       }
@@ -900,6 +950,21 @@ namespace EQLogParser
         await TriggerUtil.Copy(model, triggerModel.Node.TriggerData);
         var timerType = triggerModel.Node.TriggerData.TimerType;
         EnableCategories(true, timerType, false, false);
+
+        // Restore variable actions from original data
+        _variableActionViewModels.Clear();
+        if (triggerModel.Node.TriggerData?.VariableActions is { Count: > 0 } originalActions)
+        {
+          foreach (var action in originalActions)
+          {
+            _variableActionViewModels.Add(VariableActionViewModel.FromModelSilent(action));
+          }
+        }
+        else
+        {
+          // Add a starter variable card so the UI isn't empty
+          _variableActionViewModels.Add(VariableActionViewModel.CreateSilent(GenerateVariableName()));
+        }
       }
       else if (model is TimerOverlayPropertyModel timerModel)
       {
@@ -925,20 +990,33 @@ namespace EQLogParser
 
     private void TriggerUpdateEvent(TriggerNode node)
     {
-      if (node?.OverlayData is { } overlay)
+      UiUtil.InvokeNow(() =>
       {
-        var wasEnabled = saveButton.IsEnabled;
-        _topEditor.Update(overlay.Top);
-        _leftEditor.Update(overlay.Left);
-        _widthEditor.Update(overlay.Width);
-        _heightEditor.Update(overlay.Height);
-
-        if (!wasEnabled)
+        var model = generalPropertyGrid?.SelectedObject ?? secondaryPropertyGrid?.SelectedObject;
+        var selectedId = model switch
         {
-          saveButton.IsEnabled = false;
-          cancelButton.IsEnabled = false;
+          TextOverlayPropertyModel text => text.Node?.Id,
+          TimerOverlayPropertyModel timer => timer.Node?.Id,
+          _ => null
+        };
+        if (model is not Overlay editable || !OverlayGeometrySync.Apply(selectedId, editable, node)) return;
+
+        // Update the model even when a geometry editor is not realized. Repainting is not a new edit.
+        var saveEnabled = saveButton.IsEnabled;
+        var cancelEnabled = cancelButton.IsEnabled;
+        try
+        {
+          _topEditor.Update(editable.Top);
+          _leftEditor.Update(editable.Left);
+          _widthEditor.Update(editable.Width);
+          _heightEditor.Update(editable.Height);
         }
-      }
+        finally
+        {
+          saveButton.IsEnabled = saveEnabled;
+          cancelButton.IsEnabled = cancelEnabled;
+        }
+      });
     }
 
     private void TreeSelectionChangedEvent(Tuple<TriggerTreeViewNode, object> data)
@@ -965,13 +1043,38 @@ namespace EQLogParser
       secondaryPropertyGrid.IsEnabled = secondaryPropertyGrid.SelectedObject != null;
       secondaryPropertyGrid.DescriptionPanelVisibility = (data.Item1?.IsTrigger() == true || data.Item1?.IsOverlay() == true) ? Visibility.Visible : Visibility.Collapsed;
 
+      // Reset to first tab on trigger selection change
+      propertyTabControl.SelectedItem = generalPropertyGridTab;
+
       if (data.Item1?.IsTrigger() == true)
       {
         var timerType = data.Item1.SerializedData?.TriggerData.TimerType ?? 0;
         EnableCategories(true, timerType, false, false);
+
+        // Initialize variable actions for this trigger
+        var trigger = data.Item1.SerializedData?.TriggerData;
+        _variableActionViewModels.Clear();
+        if (trigger?.VariableActions is { Count: > 0 } actions)
+        {
+          foreach (var action in actions)
+          {
+            _variableActionViewModels.Add(VariableActionViewModel.FromModelSilent(action));
+          }
+        }
+        else
+        {
+          // Add a starter variable card so the UI isn't empty
+          _variableActionViewModels.Add(VariableActionViewModel.CreateSilent(GenerateVariableName()));
+        }
+
+        variableActionsList.ItemsSource = _variableActionViewModels;
+        variableActionsTab.Visibility = Visibility.Visible;
+        UpdateVariableActionsEmptyState();
       }
       else if (data.Item1?.IsOverlay() == true)
       {
+        variableActionsTab.Visibility = Visibility.Collapsed;
+
         if (isTimerOverlay)
         {
           EnableCategories(false, 0, true, isCooldownOverlay);
@@ -1002,11 +1105,12 @@ namespace EQLogParser
       // visible and treat its own selection as an abandon-in-progress signal.
       EndTriggerWizard();
 
-      if (await TriggerStateDB.Instance.CreateTrigger(request.FolderId, request.Name, _currentCharacterId) is { } newNode)
+      var created = await TriggerStateDB.Instance.CreateTrigger(request.FolderId, request.Name, _currentCharacterId);
+      if (created.Node is { } newNode)
       {
-        request.Populate?.Invoke(newNode.SerializedData);
-        await TriggerStateDB.Instance.Update(newNode.SerializedData);
-        await theTreeView.AddAndSelectTrigger(request.FolderId, newNode);
+        request.Populate?.Invoke(newNode);
+        await TriggerStateDB.Instance.Update(newNode);
+        await theTreeView.AddAndSelectTrigger(request.FolderId, TriggerTreeViewBuilder.Build(newNode, created.Checked));
       }
     }
 
@@ -1025,6 +1129,50 @@ namespace EQLogParser
     {
       var window = new TriggerDictionaryWindow(theTreeView);
       window.ShowDialog();
+    }
+
+    private void TtsEngineClick(object sender, RoutedEventArgs e)
+    {
+      var window = new TtsEngineWindow();
+      window.ShowDialog();
+
+      // voices belong to the engine, and the engine can change while that dialog is open
+      RefreshVoiceList();
+    }
+
+    // Repopulates the voice combo after an engine switch. Selection changes here are suppressed: OptionsChanged writes
+    // the config and speaks a preview.
+    private void RefreshVoiceList()
+    {
+      var available = AudioManager.Instance.GetVoiceList();
+
+      if (voices.ItemsSource is List<string> current && current.SequenceEqual(available))
+      {
+        return;
+      }
+
+      _ready = false;
+      voices.ItemsSource = available;
+
+      var saved = _theConfig?.Voice;
+      var index = !string.IsNullOrEmpty(saved) ? available.IndexOf(saved) : -1;
+
+      /*
+       * A voice belongs to one engine, so a character configured for Piper has nothing to select the first time Kokoro
+       * speaks. The engine's default is shown and the config is left alone on purpose: the name comes back when the
+       * engine that owns it does, and overwriting it here would cost somebody a preference they never changed. Worth
+       * logging because a dropdown that moved by itself otherwise reads as a bug.
+       */
+      if (index < 0 && !string.IsNullOrEmpty(saved))
+      {
+        Log.Info($"Voice {saved} is not available on " +
+          $"{AudioManager.Instance.GetActiveEngine()}; showing that engine's default.");
+      }
+
+      voices.SelectedIndex = index >= 0
+        ? index
+        : Math.Max(available.IndexOf(AudioManager.Instance.GetDefaultVoice()), 0);
+      _ready = true;
     }
 
     private void QuickShareClick(object sender, RoutedEventArgs e)
@@ -1065,5 +1213,114 @@ namespace EQLogParser
       theTreeView.NewTriggerRequestedEvent -= NewTriggerRequestedEvent;
       _ready = false;
     }
+
+    /* Generates a unique variable name by scanning existing names for the highest index. */
+    private string GenerateVariableName()
+    {
+      var maxIndex = -1;
+      foreach (var vm in _variableActionViewModels)
+      {
+        if (vm.VariableName is { Length: > 9 } name && name.StartsWith("gVariable", StringComparison.Ordinal))
+        {
+          if (int.TryParse(name[9..], out var idx) && idx > maxIndex)
+            maxIndex = idx;
+        }
+      }
+
+      return $"gVariable{maxIndex + 1}";
+    }
+
+    private void UpdateVariableActionsEmptyState()
+    {
+      var isEmpty = _variableActionViewModels.Count == 0;
+      variableActionsEmptyState.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void VariableActionRowLoaded(object sender, RoutedEventArgs e)
+    {
+      // Placeholder is handled by XAML overlay TextBlock.
+      // Binding handles all value sync and IsDirty tracking automatically.
+      if (sender is Border border && border.Child is StackPanel panel && border.DataContext is VariableActionViewModel vm)
+      {
+        var valueTextBox = UiElementUtil.FindChild<TextBox>(panel, "valueTextBox");
+        if (valueTextBox is not null)
+        {
+          // Use Tag to track if handler was already attached, preventing stacking on container reuse
+          if (valueTextBox.Tag is not ValueEscapeHandler handler)
+          {
+            handler = new ValueEscapeHandler(vm, valueTextBox);
+            valueTextBox.Tag = handler;
+            valueTextBox.PreviewKeyDown += handler.OnPreviewKeyDown;
+          }
+        }
+      }
+    }
+
+    /* Holds a stable delegate reference for the Escape-key handler on variable value TextBoxes. */
+    private sealed class ValueEscapeHandler
+    {
+      private readonly WeakReference<VariableActionViewModel> _vmRef;
+      private readonly WeakReference<TextBox> _textBoxRef;
+
+      public ValueEscapeHandler(VariableActionViewModel vm, TextBox textBox)
+      {
+        _vmRef = new WeakReference<VariableActionViewModel>(vm);
+        _textBoxRef = new WeakReference<TextBox>(textBox);
+      }
+
+      public void OnPreviewKeyDown(object sender, KeyEventArgs e)
+      {
+        if (e.Key == Key.Escape && _vmRef.TryGetTarget(out var vm) && _textBoxRef.TryGetTarget(out var textBox))
+        {
+          vm.Value = "";
+          textBox.Focus();
+          e.Handled = true;
+        }
+      }
+    }
+
+    private void EnableSaveCancel()
+    {
+      saveButton.IsEnabled = true;
+      cancelButton.IsEnabled = true;
+    }
+
+    /* Handles property changes on VariableActionViewModels to enable the save button. */
+    private void OnVariableActionPropertyChanged(object sender, PropertyChangedEventArgs e)
+    {
+      // Any property change on a ViewModel means the user made an edit
+      EnableSaveCancel();
+    }
+
+    private void AddVariableActionClick(object sender, RoutedEventArgs e)
+    {
+      _variableActionViewModels.Add(VariableActionViewModel.CreateSilent(GenerateVariableName()));
+      EnableSaveCancel();
+      UpdateVariableActionsEmptyState();
+    }
+
+    private void DeleteVariableActionClick(object sender, RoutedEventArgs e)
+    {
+      if (sender is Button button && button.Tag is VariableActionViewModel viewModel)
+      {
+        _variableActionViewModels.Remove(viewModel);
+        EnableSaveCancel();
+        UpdateVariableActionsEmptyState();
+
+        // If last variable was removed, add a fresh starter card
+        if (_variableActionViewModels.Count == 0)
+        {
+          _variableActionViewModels.Add(VariableActionViewModel.CreateSilent(GenerateVariableName()));
+          UpdateVariableActionsEmptyState();
+        }
+      }
+    }
+
+    /* Only allow alphanumeric characters in variable names. */
+    private void VariableNamePreviewTextInput(object sender, TextCompositionEventArgs e)
+    {
+      e.Handled = !e.Text.All(char.IsLetterOrDigit);
+    }
+
   }
 }

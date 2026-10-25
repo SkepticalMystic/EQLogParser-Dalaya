@@ -1,4 +1,4 @@
-﻿using EQLogParser.Audio;
+using EQLogParser.Audio;
 using log4net;
 using System;
 using System.Collections.Concurrent;
@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -41,8 +40,38 @@ namespace EQLogParser
     private readonly BlockingCollection<LineData> _chatCollection = [];
     private readonly BlockingCollection<Speak> _speakCollection = [];
     private readonly Dictionary<string, TriggerWrapper> _activeTriggersById = [];
+
+
+    /*
+     * What one log line costs to evaluate, measured on the trigger thread. This path was the one unmeasured suspect in a report of the
+     * numbers stopping: matching runs here, tens of thousands of times a second on a player with a large set (one imported set measures
+     * 4,227 enabled triggers, so a raid line is tested against every one of them), and it runs on a pool thread, which means it can eat a
+     * core without ever showing up as a UI stall. `trig.line` is the whole pass over one line including anything a fired trigger then did;
+     * `trig.tests` is how many patterns that pass asked for, so count times average is the matching bill and the difference is the actions.
+     * Neither may be named as the occupant of a stall — see the uiThread flag — and all three cost one timestamp pair per line.
+     */
+    private static readonly int LineEvalId = PerfCounters.Register("trig.line", uiThread: false);
+    private static readonly int LineTestsId = PerfCounters.Register("trig.tests", uiThread: false);
+    private static readonly int ActiveTriggersId = PerfCounters.Register("trig.active", uiThread: false);
+
+    /*
+     * How many triggers every live processor is testing lines against, summed. There is one processor per watched log plus the tester, and a
+     * level written by whichever of them last rebuilt its set would print 0 for an idle character over the 608 that are actually running - which
+     * is exactly what it did (a soak showed trig.active=0 in windows whose trig.tests/trig.line ratio was 608). Each instance contributes its own
+     * count and takes it back on dispose, so the number on the heartbeat is the one a line pays.
+     */
+    private static int _activeTotal;
+
+    /* What this instance last contributed to that sum, so changing it is a delta rather than a guess. */
+    private int _reportedActive;
     private readonly SemaphoreSlim _activeTriggerSemaphore = new(1, 1);
     private readonly object _repeatedLock = new();
+    // Source of truth for variable values — ConcurrentDictionary allows lock-free reads during text processing.
+    private readonly ConcurrentDictionary<string, string> _variables = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> _counterValues = new(StringComparer.OrdinalIgnoreCase);
+    // TTL tracking: stores the tick time when each variable was set
+    private readonly Dictionary<string, long> _variableExpiryTimes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _variableLock = new();
     private readonly List<TriggerLogItem> _triggerLogBuffer = [];
     private IReadOnlyDictionary<string, string> _lexicon;
     private List<TrustedPlayer> _trustedPlayers;
@@ -95,7 +124,7 @@ namespace EQLogParser
     {
       // Register this processor's log collection before processing any triggers
       TriggerLogManager.Instance.EnsureCollection(CurrentProcessorName);
-      
+
       await GetActiveTriggersAsync();
       _lexicon = TriggerUtil.ToLexiconDictionary(await TriggerStateDB.Instance.GetLexicon());
       _trustedPlayers = [.. await TriggerStateDB.Instance.GetTrustedPlayers()];
@@ -135,6 +164,20 @@ namespace EQLogParser
       finally
       {
         _activeTriggerSemaphore.Release();
+      }
+    }
+
+    /* Clears all variables, counters, and expiry times for this processor.
+     * Called by {EQLP:CLEAR} to reset variable state without stopping triggers. */
+    internal void ClearVariables()
+    {
+      if (_isDisposed) return;
+
+      lock (_variableLock)
+      {
+        _variables.Clear();
+        _counterValues.Clear();
+        _variableExpiryTimes.Clear();
       }
     }
 
@@ -287,14 +330,42 @@ namespace EQLogParser
       if (_isDisposed) return;
       await _activeTriggerSemaphore.WaitAsync().ConfigureAwait(false);
 
+      var evalMark = PerfCounters.Begin(LineEvalId);
+      PerfCounters.Note(LineTestsId, _activeTriggersById.Count);
+
       try
       {
         var beginTicks = DateTime.UtcNow.Ticks;
+        // Expire TTL'd variables only when a trigger actually matches (not on every line).
+        // CheckLine/PreviousLine don't use global variables, so no risk of reading stale data.
+        var expiredVariables = false;
+
         foreach (var wrapper in _activeTriggersById.Values)
         {
           if (CheckLine(wrapper, lineData, out var matches, out var dynamicDuration, out var swTime) &&
               CheckPreviousLine(wrapper, _previousLines, lineData.BeginTime, out var previousMatches, out var previousSwTime))
           {
+            // Expire once before condition evaluation and trigger actions
+            if (!expiredVariables)
+            {
+              ExpireVariablesIfNeeded(beginTicks);
+              expiredVariables = true;
+            }
+
+            // Evaluate variable condition (after pattern match, before actions).
+            // A null AST means no condition was set (always passes). If the condition string
+            // was non-empty but failed to parse, block the trigger (treat as false).
+            if (wrapper.ConditionAst != null)
+            {
+              if (!ConditionEvaluator.Evaluate(wrapper.ConditionAst,
+                  name => ResolveVariable(name, _variables, matches, previousMatches)))
+                continue; // Condition failed, skip this trigger
+            }
+            else if (!string.IsNullOrWhiteSpace(wrapper.TriggerData.MatchVariableCondition))
+            {
+              continue; // Invalid condition syntax — block the trigger
+            }
+
             swTime += previousSwTime;
             ResolveSpellName(wrapper, matches);
             await HandleTriggerAsync(wrapper, lineData, matches, previousMatches, dynamicDuration, swTime, beginTicks);
@@ -318,6 +389,7 @@ namespace EQLogParser
       }
       finally
       {
+        PerfCounters.End(evalMark);
         _previousLines.AddLast(lineData);
         while (_previousLines.Count > MaxPreviousLines)
         {
@@ -592,7 +664,7 @@ namespace EQLogParser
           if (!string.IsNullOrEmpty(displayTemplate) && !displayTemplate.Equals(NullCode, StringComparison.OrdinalIgnoreCase))
           {
             // It’s safe/cheap to compute the final string here; we only defer the external AddText call
-            var updatedDisplayText = ProcessDisplayText(displayTemplate, lineData.Action, earlyMatches, timerData.OriginalMatches, timerData.PreviousMatches);
+            var updatedDisplayText = ProcessDisplayText(displayTemplate, lineData.Action, earlyMatches, timerData.OriginalMatches, timerData.PreviousMatches, _variables);
             if (!string.IsNullOrEmpty(updatedDisplayText))
             {
               if (overlayTriggers == null)
@@ -679,6 +751,12 @@ namespace EQLogParser
           }
         }
       }
+
+      // Clear variables listed in EndTimerClearVariables (after display/speak/log so they can reference the values)
+      if (timersToStopUi != null)
+      {
+        ClearTimerEndVariablesIfNeeded(wrapper.TriggerData);
+      }
     }
 
     private async Task HandleTriggerAsync(TriggerWrapper wrapper, LineData lineData, Dictionary<string, string> matches,
@@ -706,6 +784,16 @@ namespace EQLogParser
         counterCount = UpdateRepeatedTimes(_counterTimes, wrapper, "trigger-count", beginTicks);
       }
 
+      // Process variable actions (set/clear variables)
+      ProcessVariableActions(wrapper.TriggerData.VariableActions, matches, previousMatches, lineData.Action);
+
+      // Resolve capture groups and line code first, then custom variables last.
+      // Storing the pre-variable template in TimerData.DisplayNameTemplate allows
+      // dynamic updates when variables change from other triggers (e.g. a counter
+      // that decrements while a long-running timer is active). Built-in codes
+      // ({counter}, {repeated}, {logtime}) are resolved in GetDisplayName before
+      // custom variables, giving them precedence. The trigger's dynamic-name flag is passed through
+      // to TimerData; a timer without it skips that re-resolution and keeps this name.
       if (ProcessMatchesText(wrapper.ModifiedTimerName, matches) is { } altTimerName)
       {
         altTimerName = ProcessMatchesText(altTimerName, previousMatches);
@@ -718,7 +806,14 @@ namespace EQLogParser
         if (wrapper.TriggerData.TimerType > 0 && (wrapper.TriggerData.DurationSeconds > 0 ||
            (wrapper.TriggerData.TimerType is 1 or 3 && !double.IsNaN(dynamicDuration) && dynamicDuration > 0)))
         {
-          await StartTimerAsync(wrapper, altTimerName, beginTicks, dynamicDuration, lineData, matches, previousMatches, loopCount);
+          // Store the template (before variable resolution) for dynamic updates
+          var timerTemplate = altTimerName;
+          if (!string.IsNullOrEmpty(timerTemplate))
+          {
+            altTimerName = ProcessMatchesText(altTimerName, _variables);
+          }
+
+          await StartTimerAsync(wrapper, altTimerName, beginTicks, dynamicDuration, lineData, matches, previousMatches, loopCount, timerTemplate);
         }
       }
 
@@ -736,6 +831,7 @@ namespace EQLogParser
             Matches = matches,
             Previous = previousMatches,
             Action = lineData.Action,
+            Variables = isSound ? null : new Dictionary<string, string>(_variables),
             CounterCount = counterCount,
             BeginTicks = beginTicks,
             BeginTime = lineData.BeginTime
@@ -747,7 +843,8 @@ namespace EQLogParser
         }
       }
 
-      if (ProcessDisplayText(wrapper.ModifiedDisplay, lineData.Action, matches, null, previousMatches) is { } updatedDisplayText)
+      var vars = _variables;
+      if (ProcessDisplayText(wrapper.ModifiedDisplay, lineData.Action, matches, null, previousMatches, vars) is { } updatedDisplayText)
       {
         if (wrapper.HasRepeatedText)
         {
@@ -768,12 +865,12 @@ namespace EQLogParser
         await AddTextAsync(wrapper.TriggerData, updatedDisplayText);
       }
 
-      if (ProcessDisplayText(wrapper.ModifiedShare, lineData.Action, matches, null, previousMatches) is { } updatedShareText)
+      if (ProcessDisplayText(wrapper.ModifiedShare, lineData.Action, matches, null, previousMatches, vars) is { } updatedShareText)
       {
         UiUtil.SetClipboardText(updatedShareText);
       }
 
-      if (ProcessDisplayText(wrapper.ModifiedSendToChat, lineData.Action, matches, null, previousMatches) is { } updatedSendToChatText)
+      if (ProcessDisplayText(wrapper.ModifiedSendToChat, lineData.Action, matches, null, previousMatches, vars) is { } updatedSendToChatText)
       {
         var url = wrapper.TriggerData.ChatWebhook;
         if (string.IsNullOrEmpty(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -805,7 +902,7 @@ namespace EQLogParser
     }
 
     private async Task StartTimerAsync(TriggerWrapper wrapper, string displayName, long beginTicks, double dynamicDuration, LineData lineData,
-      Dictionary<string, string> matches, Dictionary<string, string> previousMatches, int loopCount = 0)
+      Dictionary<string, string> matches, Dictionary<string, string> previousMatches, int loopCount = 0, string timerNameTemplate = null)
     {
       var trigger = wrapper.TriggerData;
       var timerList = GetTimerList(wrapper);
@@ -878,23 +975,36 @@ namespace EQLogParser
         OriginalMatches = matches,
         PreviousMatches = previousMatches,
         ResetColor = _characterResetColor ?? trigger.ResetColor,
-        TimerOverlayIds = new ReadOnlyCollection<string>(trigger.SelectedOverlays),
+        // A copy, not a wrapper: ReadOnlyCollection is a view, and trigger.SelectedOverlays is edited in place by the overlay config UI, so
+        // wrapping it would let a later tick of a checkbox rewrite what this countdown remembers being shown on.
+        TimerOverlayIds = new ReadOnlyCollection<string>([.. trigger.SelectedOverlays]),
         TimerIcon = wrapper.TimerIcon,
         TimerType = trigger.TimerType,
         TimesToLoopCount = loopCount,
+        DisplayNameTemplate = timerNameTemplate,
+        DynamicDisplayName = trigger.TimerNameDynamic,
+        Variables = _variables,
         TriggerId = wrapper.Id,
         TriggerAgainOption = trigger.TriggerAgainOption,
       };
 
-      newTimerData.DurationSeconds = trigger.DurationSeconds;
-      if (wrapper.TriggerData.TimerType is 1 or 3 && !double.IsNaN(dynamicDuration) && dynamicDuration > 0)
-      {
-        newTimerData.DurationSeconds = dynamicDuration;
-      }
+      /*
+       * Clamp the duration where it enters, because from here on it is arithmetic. Its length comes from the trigger config or, for the timer types that allow
+       * it, from a TS capture (DateUtil.SimpleTimeToSeconds, which answers in uint seconds), and the only test on either was "> 0" — past which the removal
+       * delay saturates its int cast (measured: a 24.8 day sleep for the task whose only job is removing this bar) and a big enough value wraps EndTicks into
+       * the past. TimerLifecycle holds the numbers, the ceiling and the measurements.
+       */
+      var requestedDuration = wrapper.TriggerData.TimerType is 1 or 3 && !double.IsNaN(dynamicDuration) && dynamicDuration > 0
+        ? dynamicDuration
+        : trigger.DurationSeconds;
 
-      newTimerData.EndTicks = beginTicks + (long)(TimeSpan.TicksPerSecond * newTimerData.DurationSeconds);
+      newTimerData.DurationSeconds = TimerLifecycle.ClampDuration(requestedDuration);
+
+      newTimerData.EndTicks = TimerLifecycle.EndTicks(beginTicks, newTimerData.DurationSeconds);
       newTimerData.DurationTicks = newTimerData.EndTicks - beginTicks;
-      newTimerData.ResetTicks = trigger.ResetDurationSeconds > 0 ? beginTicks + (long)(TimeSpan.TicksPerSecond * trigger.ResetDurationSeconds) : 0;
+      newTimerData.ResetTicks = trigger.ResetDurationSeconds > 0
+        ? TimerLifecycle.ResetTicks(beginTicks, trigger.ResetDurationSeconds)
+        : 0;
       newTimerData.ResetDurationTicks = newTimerData.ResetTicks - beginTicks;
 
       if (wrapper.HasRepeatedTimer)
@@ -928,7 +1038,7 @@ namespace EQLogParser
         {
           try
           {
-            await Task.Delay((int)(diff * 1000), warningToken);
+            await Task.Delay(TimerLifecycle.DelayMs(diff), warningToken);
           }
           catch (OperationCanceledException)
           {
@@ -966,7 +1076,10 @@ namespace EQLogParser
             }
           }
 
-          if (ProcessDisplayText(wrapper.ModifiedWarningDisplay, lineData.Action, matches, null, previousMatches) is { } updatedDisplayText)
+          // Expire TTL'd variables before processing timer warning text
+          ExpireVariablesIfNeeded();
+
+          if (ProcessDisplayText(wrapper.ModifiedWarningDisplay, lineData.Action, matches, null, previousMatches, _variables) is { } updatedDisplayText)
           {
             await AddTextAsync(trigger, updatedDisplayText);
           }
@@ -1042,8 +1155,17 @@ namespace EQLogParser
         timerList.Add(newTimerData);
       }
 
-      // true for add
-      await TriggerOverlayManager.Instance.UpdateTimerAsync(trigger, newTimerData, TriggerOverlayManager.TimerStateChange.Start);
+      /*
+       * Ask an overlay to show a countdown only when there is one. A row with no length cannot be drawn as "nothing" — FormatTicks answers 00:00 for zero as it
+       * does for any negative — and in show-reset mode that 00:00 is the cooldown text itself, with IsRemoved false by design, so it never leaves. The trigger
+       * still does everything else it was asked to: the row stays in its own list, and the end actions below (speak, display text, trigger log, repeat) run the
+       * same whether or not a bar is painted.
+       */
+      if (newTimerData.DurationSeconds > 0)
+      {
+        // true for add
+        await TriggerOverlayManager.Instance.UpdateTimerAsync(trigger, newTimerData, TriggerOverlayManager.TimerStateChange.Start);
+      }
 
       var data2 = newTimerData;
       var token = data2.CancelSource.Token;
@@ -1052,7 +1174,9 @@ namespace EQLogParser
       {
         try
         {
-          await Task.Delay((int)(data2.DurationSeconds * 1000), token);
+          // The removal task. DelayMs rather than a cast: this one detached task is the ONLY thing that takes an ordinary timer off
+          // the overlay, so a duration that saturates the cast (or throws on a negative) leaves the row on screen permanently.
+          await Task.Delay(TimerLifecycle.DelayMs(data2.DurationSeconds), token);
         }
         catch (OperationCanceledException)
         {
@@ -1096,7 +1220,10 @@ namespace EQLogParser
             }
           }
 
-          if (ProcessDisplayText(wrapper.ModifiedEndDisplay, lineData.Action, matches, data2.OriginalMatches, data2.PreviousMatches) is { } updatedDisplayText)
+          // Expire TTL'd variables before processing timer end text
+          ExpireVariablesIfNeeded();
+
+          if (ProcessDisplayText(wrapper.ModifiedEndDisplay, lineData.Action, matches, data2.OriginalMatches, data2.PreviousMatches, _variables) is { } updatedDisplayText)
           {
             await AddTextAsync(trigger, updatedDisplayText);
           }
@@ -1113,6 +1240,9 @@ namespace EQLogParser
             }
           }
 
+          // Clear variables listed in EndTimerClearVariables (after display/speak so they can reference the values)
+          ClearTimerEndVariablesIfNeeded(trigger);
+
           // repeating
           if (wrapper.TriggerData.TimerType == 4 && wrapper.TriggerData.TimesToLoop > data2.TimesToLoopCount)
           {
@@ -1122,9 +1252,10 @@ namespace EQLogParser
             try
             {
               if (!_activeTriggersById.ContainsKey(wrapper.Id)) return;
-              // repeat 
+              // repeat
               await HandleTriggerAsync(wrapper, data2.RepeatingTimerLineData, data2.OriginalMatches, data2.PreviousMatches, dynamicDuration,
                 0, DateTime.UtcNow.Ticks, data2.TimesToLoopCount + 1);
+              ExpireVariablesIfNeeded();
               await CheckTimersAsync(wrapper, timerList, lineData);
             }
             finally
@@ -1151,13 +1282,13 @@ namespace EQLogParser
         var data = speak.Wrapper.TriggerData;
         if (speak.IsSound)
         {
-          var theFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "sounds", speak.TtsOrSound);
+          var theFile = TriggerUtil.ResolveSoundPath(speak.TtsOrSound);
           AudioManager.Instance.SpeakFileAsync(CurrentCharacterId, theFile, data.Priority, _playerVolume, data.Volume);
         }
         else
         {
           var lexicon = _lexicon;
-          var tts = ProcessTts(speak.TtsOrSound, speak.Action, speak.Matches, speak.Previous, speak.Original);
+          var tts = ProcessTts(speak.TtsOrSound, speak.Action, speak.Matches, speak.Previous, speak.Original, speak.Variables);
 
           if (speak.IsPrimary)
           {
@@ -1202,8 +1333,8 @@ namespace EQLogParser
       var chatType = ChatLineParser.ParseChatType(lineData.Action);
       if (chatType != null)
       {
-        // Look for Stop
-        TriggerUtil.CheckForStop(chatType, lineData.Action);
+        // Look for Stop and Clear commands (async void, fire-and-forget in Task.Run context)
+        TriggerUtil.CheckCommands(chatType, lineData.Action);
 
         // Look for Quick Share entries
         TriggerUtil.CheckQuickShare(chatType, lineData.Action, lineData.BeginTime, true, CurrentCharacterId, CurrentProcessorName, _trustedPlayers);
@@ -1272,7 +1403,17 @@ namespace EQLogParser
               SpellNameLookup = trigger.SpellNameLookup
             };
 
-            // temp
+            // Parse variable condition into AST (null = no condition / always passes).
+            // A non-empty string that fails to parse will block the trigger at evaluation time.
+            var conditionAst = ConditionParser.Parse(trigger.MatchVariableCondition);
+            if (conditionAst == null && !string.IsNullOrWhiteSpace(trigger.MatchVariableCondition))
+            {
+              Log.Warn($"Invalid variable condition for trigger '{enabled.Name}': {trigger.MatchVariableCondition}");
+            }
+            wrapper.ConditionAst = conditionAst;
+
+            // This is to convert from the old trigger format where TimerType=0 meant a basic timer.
+            // Can be removed eventually once all triggers are migrated to explicit TimerType values.
             if (wrapper.TriggerData.EnableTimer && wrapper.TriggerData.TimerType == 0)
             {
               wrapper.TriggerData.TimerType = 1;
@@ -1367,6 +1508,10 @@ namespace EQLogParser
         }
       }
 
+      /* The set size belongs on the heartbeat: "4,227 enabled triggers" is the difference between a clean soak and somebody's freeze. */
+      Interlocked.Add(ref _activeTotal, activeTriggersById.Count - Interlocked.Exchange(ref _reportedActive, activeTriggersById.Count));
+      PerfCounters.Gauge(ActiveTriggersId, Volatile.Read(ref _activeTotal));
+
       if (triggerCount > 750 && CurrentProcessorName?.Contains("Trigger Tester") is false)
       {
         Log.Warn($"Over {triggerCount} triggers active for one character. To improve performance consider turning off old triggers.");
@@ -1376,27 +1521,208 @@ namespace EQLogParser
       _ready = true;
     }
 
+    private void ProcessVariableActions(List<VariableAction> variableActions, Dictionary<string, string> matches,
+      Dictionary<string, string> previousMatches, string action)
+    {
+      if (variableActions is not { Count: > 0 }) return;
+
+      foreach (var va in variableActions)
+      {
+        if (string.IsNullOrWhiteSpace(va.VariableName)) continue;
+
+        var key = va.VariableName;
+        var hasTtl = va.TimeToLiveSeconds > 0;
+        var expiryTicks = hasTtl ? DateTime.UtcNow.Ticks + (long)(va.TimeToLiveSeconds * TimeSpan.TicksPerSecond) : 0;
+
+        if (va.IsClearAction)
+        {
+          lock (_variableLock)
+          {
+            _variables.TryRemove(key, out _);
+            _counterValues.Remove(key);
+            _variableExpiryTimes.Remove(key);
+          }
+          continue;
+        }
+
+        // For value-type actions, resolve text outside the lock so the hot path
+        // isn't blocked by string processing. ConcurrentDictionary reads are safe.
+        string resolved = null;
+        if (!va.IsCounterType && !string.IsNullOrEmpty(va.Value))
+        {
+          // Value: resolve through the same pipeline as display text (variables last)
+          resolved = ProcessMatchesText(va.Value, matches);
+          resolved = ProcessMatchesText(resolved, previousMatches);
+          resolved = ProcessLineCode(resolved, action);
+          resolved = ProcessMatchesText(resolved, _variables);
+        }
+
+        // Write mutations inside the lock — counter increment must be atomic
+        lock (_variableLock)
+        {
+          if (va.IsCounterType)
+          {
+            // Counter: increment by Step, starting from InitialValue if new.
+            // If a value-type variable with this name already exists and is numeric,
+            // use it as the starting point instead of InitialValue. This is intentional:
+            // it allows a Value action in one trigger to seed a Counter in another,
+            // making variables more forgiving. For example, setting {stacks} = "3" via
+            // a Value action means a subsequent Counter action on {stacks} starts from 3
+            // rather than resetting to its InitialValue.
+            if (!_counterValues.TryGetValue(key, out var current))
+            {
+              var seeded = false;
+              if (_variables.TryGetValue(key, out var existing))
+              {
+                var parsed = TextUtils.ParseDouble(existing.AsSpan());
+                if (!double.IsNaN(parsed))
+                {
+                  current = parsed;
+                  seeded = true;
+                }
+              }
+              if (!seeded)
+              {
+                current = va.InitialValue;
+              }
+            }
+            current += va.Step;
+            _counterValues[key] = current;
+            _variables[key] = current.ToString(CultureInfo.InvariantCulture);
+          }
+          else if (resolved is not null)
+          {
+            _variables[key] = resolved;
+          }
+
+          // Set TTL if specified
+          if (hasTtl)
+          {
+            _variableExpiryTimes[key] = expiryTicks;
+          }
+          else
+          {
+            _variableExpiryTimes.Remove(key);
+          }
+        }
+      }
+
+      // Display name resolution for timers with custom variables is deferred to
+      // the overlay's GetDisplayName, which resolves from timerData.Variables on each
+      // render cycle. No action needed here.
+    }
+
+    /* Checks for expired variables and removes them based on TTL. */
+    private void ExpireVariablesIfNeeded(long now = 0)
+    {
+      lock (_variableLock)
+      {
+        if (_variableExpiryTimes.Count == 0) return;
+        var time = now == 0 ? DateTime.UtcNow.Ticks : now;
+        var keys = _variableExpiryTimes.Keys.ToArray();
+        foreach (var key in keys)
+        {
+          if (time < _variableExpiryTimes[key]) continue;
+
+          _variables.TryRemove(key, out _);
+          _counterValues.Remove(key);
+          _variableExpiryTimes.Remove(key);
+        }
+      }
+    }
+
+    /* Parses the EndTimerClearVariables string and clears the listed variables.
+     * Accepts comma or space separated names with optional braces/dollar signs: "test, var2, {var3}, $var4".
+     * Must only be called while the caller holds _variableLock. */
+    private void ClearTimerEndVariables(string variableList)
+    {
+      if (string.IsNullOrWhiteSpace(variableList)) return;
+
+      // Split on commas, spaces, or semicolons; strip braces and dollar signs
+      var names = variableList.Split(',', ' ', ';');
+      foreach (var raw in names)
+      {
+        var name = raw.Trim().TrimStart('$').TrimStart('{').TrimEnd('}').Trim();
+        if (string.IsNullOrEmpty(name)) continue;
+        _variables.TryRemove(name, out _);
+        _counterValues.Remove(name);
+        _variableExpiryTimes.Remove(name);
+      }
+    }
+
+    private void ClearTimerEndVariablesIfNeeded(Trigger trigger)
+    {
+      lock (_variableLock)
+      {
+        ClearTimerEndVariables(trigger.EndTimerClearVariables);
+      }
+    }
+
     private static string ProcessDisplayText(string text, string action, Dictionary<string, string> matches,
-      Dictionary<string, string> originalMatches, Dictionary<string, string> previousMatches)
+      Dictionary<string, string> originalMatches, Dictionary<string, string> previousMatches,
+      IReadOnlyDictionary<string, string> variables)
     {
       if (!string.IsNullOrEmpty(text) && !text.Equals(NullCode, StringComparison.OrdinalIgnoreCase))
       {
+        // Capture groups and line code first, then global variables last
         text = ProcessMatchesText(text, originalMatches);
         text = ProcessMatchesText(text, matches);
         text = ProcessMatchesText(text, previousMatches);
         text = ProcessLineCode(text, action);
+        text = ProcessMatchesText(text, variables);
+
         return text;
       }
       return null;
     }
 
-    private static string ProcessMatchesText(string text, Dictionary<string, string> matches)
+    /* Apply a named modifier (e.g. upper, number) to a resolved value string. */
+    private static string ApplyModifier(string value, string modifierName, string modifierArg)
+    {
+      if (string.IsNullOrEmpty(modifierName))
+        return value;
+
+      return modifierName.ToLowerInvariant() switch
+      {
+        "capitalize" => TextUtils.CapitalizeFirst(value, CultureInfo.CurrentCulture),
+        "center" => TextUtils.PadCenter(value, modifierArg),
+        "number" => double.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out var num)
+          ? num.ToString("N0", CultureInfo.CurrentCulture) : value,
+        "upper" => value.ToUpper(CultureInfo.CurrentCulture),
+        "lower" => value.ToLower(CultureInfo.CurrentCulture),
+        "padleft" => TextUtils.PadLeft(value, modifierArg),
+        "padright" => TextUtils.PadRight(value, modifierArg),
+        _ => value,
+      };
+    }
+
+    /* Resolve a variable name for condition evaluation.
+     * Priority: global variables → current matches → previous matches. */
+    private static string ResolveVariable(string name,
+        ConcurrentDictionary<string, string> variables,
+        Dictionary<string, string> matches,
+        Dictionary<string, string> previousMatches)
+    {
+      if (variables.TryGetValue(name, out var v) && !string.IsNullOrEmpty(v)) return v;
+      if (matches?.TryGetValue(name, out var m) is true && !string.IsNullOrEmpty(m)) return m;
+      if (previousMatches?.TryGetValue(name, out var pm) is true && !string.IsNullOrEmpty(pm)) return pm;
+      return null;
+    }
+
+    internal static string ProcessMatchesText(string text, IReadOnlyDictionary<string, string> matches)
     {
       if (matches == null || string.IsNullOrEmpty(text) || text.IndexOf('{') < 0) return text;
 
       var matchCollection = TokenRegex.Matches(text);
       if (matchCollection.Count == 0) return text;
 
+      return BuildReplacedText(text, matchCollection, name => matches.TryGetValue(name, out var v) ? v : null);
+    }
+
+    /* Core token replacement loop — resolves names via a delegate and applies modifiers. */
+    private static string BuildReplacedText(string text, MatchCollection matchCollection,
+      Func<string, string> resolveValue)
+    {
       var lastIndex = 0;
       var sb = new StringBuilder(text.Length);
 
@@ -1415,48 +1741,14 @@ namespace EQLogParser
           ? m.Groups["arg"].Value
           : null;
 
-        if (!matches.TryGetValue(name, out var value))
+        var value = resolveValue(name);
+        if (value == null)
         {
           sb.Append(m.Value);
           continue;
         }
 
-        if (!string.IsNullOrEmpty(modifierName))
-        {
-          switch (modifierName.ToLowerInvariant())
-          {
-            case "capitalize":
-              value = TextUtils.ToUpper(value, CultureInfo.CurrentCulture);
-              break;
-
-            case "center":
-              value = TextUtils.PadCenter(value, modifierArg);
-              break;
-
-            case "number":
-              if (double.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out var num))
-                value = num.ToString("N0", CultureInfo.CurrentCulture);
-              break;
-
-            case "upper":
-              value = value.ToUpper(CultureInfo.CurrentCulture);
-              break;
-
-            case "lower":
-              value = value.ToLower(CultureInfo.CurrentCulture);
-              break;
-
-            case "padleft":
-              value = TextUtils.PadLeft(value, modifierArg);
-              break;
-
-            case "padright":
-              value = TextUtils.PadRight(value, modifierArg);
-              break;
-          }
-        }
-
-        sb.Append(value);
+        sb.Append(ApplyModifier(value, modifierName, modifierArg));
       }
 
       if (lastIndex < text.Length)
@@ -1467,12 +1759,16 @@ namespace EQLogParser
       return sb.ToString();
     }
 
-    private static string ProcessTts(string tts, string action, Dictionary<string, string> matches, Dictionary<string, string> previous, Dictionary<string, string> original)
+    private static string ProcessTts(string tts, string action, Dictionary<string, string> matches, Dictionary<string, string> previous, Dictionary<string, string> original,
+      Dictionary<string, string> variables)
     {
+      // Capture groups and line code first, then global variables last
       tts = ProcessMatchesText(tts, original);
       tts = ProcessMatchesText(tts, matches);
       tts = ProcessMatchesText(tts, previous);
       tts = ProcessLineCode(tts, action);
+      tts = ProcessMatchesText(tts, variables);
+
       return tts;
     }
 
@@ -1739,6 +2035,9 @@ namespace EQLogParser
       if (_isDisposed) return;
       _isDisposed = true;
       _ready = false;
+
+      /* Takes this processor's share out of the heartbeat's trig.active; a stopped matcher must not keep being counted as work. */
+      Interlocked.Add(ref _activeTotal, -Interlocked.Exchange(ref _reportedActive, 0));
       await StopTriggersAsync(true).ConfigureAwait(false);
 
       TriggerStateDB.Instance.LexiconUpdateEvent -= LexiconUpdateEvent;
