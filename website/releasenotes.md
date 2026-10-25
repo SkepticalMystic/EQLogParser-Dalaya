@@ -1,4 +1,17 @@
-**Note that Windows 7/8 support will end by September this year**
+# 2.4.1 | 09/25/26
+1. Added dropdown to **Timelines** for customizing saved layouts.
+2. **FCT Overlay** now has more **Arc** options in split mode.
+3. Reduced memory usage during parsing and changing log files.
+4. Fixed minor **Trigger** bugs and improved error handling.
+5. Made file dialogs consistent and removed old DLLs.
+
+# 2.4.0 | 09/18/26
+1. **.NET 10 Now Required**
+2. .NET 10 Performance improvements and fixes.
+3. Added **Floating Combat Text** available under the **View** menu.
+4. Added **View Error Log** to tray icon.
+5. Updated the **Damage Meter** setup menus.
+6. Upgraded to latest Syncfusion and other libraries.
 
 # 2.3.52 | 05/05/26
 1. Added **padleft, padright, center** formatting options to text displayed by triggers. For example, if **Text to Display** contains **{s.padright:20}** then extra spaces will be added to the right of the text up till 20 characters have been accounted for. When used with **fixed width fonts** such as **Consolas** it allows for some cleaner text display.

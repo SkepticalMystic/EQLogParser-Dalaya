@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Windows;
 using System.Windows.Forms;
 
@@ -43,6 +43,10 @@ namespace EQLogParser
       var aboutItem = new ToolStripMenuItem("About");
       aboutItem.Click += (s, e) => new AboutWindow().ShowDialog();
       notifyIcon.ContextMenuStrip.Items.Add(aboutItem);
+
+      var errorLogItem = new ToolStripMenuItem("View Error Log");
+      errorLogItem.Click += (s, e) => MainActions.ViewErrorLog();
+      notifyIcon.ContextMenuStrip.Items.Add(errorLogItem);
       notifyIcon.ContextMenuStrip.Items.Add(new ToolStripSeparator());
 
       var exitItem = new ToolStripMenuItem("Exit");

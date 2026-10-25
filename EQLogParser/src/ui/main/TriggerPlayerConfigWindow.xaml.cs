@@ -1,12 +1,9 @@
-﻿using EQLogParser.Audio;
-using Microsoft.WindowsAPICodePack.Dialogs;
+using EQLogParser.Audio;
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
 
 namespace EQLogParser
@@ -15,12 +12,14 @@ namespace EQLogParser
   {
     private const string EnterName = "Enter Character Name";
     private readonly TriggerCharacter _theCharacter;
+    private readonly string _newCharacterParentId;
     private readonly bool _ready;
 
-    internal TriggerPlayerConfigWindow(TriggerCharacter character = null)
+    internal TriggerPlayerConfigWindow(TriggerCharacter character = null, string newCharacterParentId = null)
     {
       ThemeConfig.SetCurrentTheme(this);
       InitializeComponent();
+      _newCharacterParentId = newCharacterParentId;
 
       Owner = MainActions.GetOwner();
       voices.ItemsSource = AudioManager.Instance.GetVoiceList();
@@ -138,7 +137,8 @@ namespace EQLogParser
 
       if (_theCharacter == null)
       {
-        await TriggerStateDB.Instance.AddCharacter(characterName.Text, txtFilePath.Text, voices.SelectedValue.ToString(), rateOption.SelectedIndex, customVolume, activeColor, idleColor, resetColor, fontColor);
+        await TriggerStateDB.Instance.AddCharacter(characterName.Text, txtFilePath.Text, voices.SelectedValue.ToString(),
+          rateOption.SelectedIndex, customVolume, activeColor, idleColor, resetColor, fontColor, _newCharacterParentId);
       }
       else
       {
@@ -178,7 +178,8 @@ namespace EQLogParser
         }
         else if (Equals(sender, voices))
         {
-          tts = voice;
+          // The name rather than the identifier: handed straight to a synthesizer, 'bm_george' is read as letters.
+          tts = AudioManager.Instance.GetVoiceSpokenName(voice);
         }
         else if (Equals(sender, volumeOption))
         {
@@ -215,24 +216,11 @@ namespace EQLogParser
 
     private void ChooseFileClicked(object sender, RoutedEventArgs e)
     {
-      var initialPath = string.IsNullOrEmpty(txtFilePath.Text) ? string.Empty : Path.GetDirectoryName(txtFilePath.Text);
-
-      var dialog = new CommonOpenFileDialog
-      {
-        // Set to false because we're opening a file, not selecting a folder
-        IsFolderPicker = false,
-        // Set the initial directory
-        InitialDirectory = initialPath ?? "",
-      };
-
-      // Show dialog and read result
-      dialog.Filters.Add(new CommonFileDialogFilter("eqlog_Player_server", "*.txt"));
-
-      var handle = new WindowInteropHelper(this).Handle;
-      if (dialog.ShowDialog(handle) == CommonFileDialogResult.Ok)
+      var file = FileDialogUtil.PickFile(this, txtFilePath.Text, "character log", "eqlog_Player_server|*.txt");
+      if (file != null)
       {
         txtFilePath.FontStyle = FontStyles.Normal;
-        txtFilePath.Text = dialog.FileName;
+        txtFilePath.Text = file;
       }
     }
 
