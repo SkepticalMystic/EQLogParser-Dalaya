@@ -53,9 +53,9 @@ namespace EQLogParser
       var allFights = MainActions.GetFights(false);
       var allHeals = RecordsStore.Instance.GetHealsDuring(start, end + 1);
       var allSpells = RecordsStore.Instance.GetSpellsDuring(start, end + 1);
-      var damages = new Dictionary<double, List<string>>();
+      var damages = new Dictionary<double, List<(string Text, SpellData Spell)>>();
       var heals = new Dictionary<double, List<string>>();
-      var spells = new Dictionary<double, List<string>>();
+      var spells = new Dictionary<double, List<(string Text, SpellData Spell)>>();
       var times = new Dictionary<double, bool>();
 
       if (allFights != null)
@@ -73,13 +73,14 @@ namespace EQLogParser
                   if (damage.Defender == _currentPlayer.OrigName && damage.Total > 0)
                   {
                     var value = damage.Attacker + " attacks " + _currentPlayer.OrigName + " for " + damage.Total + " (" + damage.SubType + ")";
+                    var damageSpell = EQDataStore.Instance.GetSpellByAbbrv(damage.SubType);
                     if (damages.TryGetValue(block.BeginTime, out var values))
                     {
-                      values.Add(value);
+                      values.Add((value, damageSpell));
                     }
                     else
                     {
-                      damages[block.BeginTime] = [value];
+                      damages[block.BeginTime] = [(value, damageSpell)];
                     }
 
                     times[block.BeginTime] = true;
@@ -123,11 +124,11 @@ namespace EQLogParser
 
             if (spells.TryGetValue(beginTime, out var values))
             {
-              values.Add(message);
+              values.Add((message, received.SpellData));
             }
             else
             {
-              spells[beginTime] = [message];
+              spells[beginTime] = [(message, received.SpellData)];
             }
 
             times[beginTime] = true;
@@ -147,7 +148,8 @@ namespace EQLogParser
             var row = new DeathRow
             {
               BeginTime = time,
-              Damage = damage,
+              Damage = damage.Text,
+              DamageSpell = damage.Spell,
               Healing = null,
               Spell = null
             };
@@ -186,14 +188,16 @@ namespace EQLogParser
           {
             if (sub.Count > i)
             {
-              sub[i].Spell = spell;
+              sub[i].Spell = spell.Text;
+              sub[i].ReceivedSpell = spell.Spell;
             }
             else
             {
               var row = new DeathRow
               {
                 BeginTime = time,
-                Spell = spell,
+                Spell = spell.Text,
+                ReceivedSpell = spell.Spell,
                 Damage = null,
                 Healing = null
               };
@@ -297,6 +301,19 @@ namespace EQLogParser
         e.Column.HeaderText = "Received Spells";
         e.Column.ColumnSizer = GridLengthUnitType.Star;
       }
+      else if (mapping == "ReceivedSpell" || mapping == "DamageSpell")
+      {
+        e.Cancel = true;
+      }
+    }
+
+    private void SpellDetailsClick(object sender, RoutedEventArgs e)
+    {
+      if (dataGrid.SelectedItem is not DeathRow row) return;
+      var spell = row.ReceivedSpell ?? row.DamageSpell;
+      if (spell == null) return;
+      if (SyncFusionUtil.OpenWindow(out var win, typeof(SpellDetailsPopup), "spellDetailsWindow", "Spell Details")
+          && win.Content is SpellDetailsPopup viewer) viewer.Init(spell);
     }
 
     #region IDisposable Support
@@ -330,5 +347,7 @@ namespace EQLogParser
     public string Spell { get; set; }
     public string Damage { get; set; }
     public string Healing { get; set; }
+    internal SpellData ReceivedSpell { get; set; }
+    internal SpellData DamageSpell { get; set; }
   }
 }

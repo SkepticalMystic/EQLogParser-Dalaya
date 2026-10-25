@@ -126,13 +126,14 @@ namespace EQLogParser
           menuItemShowBreakdown.IsEnabled = false;
           menuItemShowDamageLog.IsEnabled = false;
           menuItemShowHitFreq.IsEnabled = false;
+          menuItemShowManaEfficiency.IsEnabled = false;
           menuItemShowAdpsTimeline.IsEnabled = false;
           menuItemShowDeathLog.IsEnabled = false;
 
           if (hasPlayerSelection)
           {
             menuItemShowSpellCasts.IsEnabled = menuItemShowBreakdown.IsEnabled = menuItemShowSpellCounts.IsEnabled = true;
-            menuItemShowDamageLog.IsEnabled = menuItemShowHitFreq.IsEnabled = dataGrid.SelectedItems.Count == 1;
+            menuItemShowDamageLog.IsEnabled = menuItemShowHitFreq.IsEnabled = menuItemShowManaEfficiency.IsEnabled = dataGrid.SelectedItems.Count == 1;
             menuItemShowAdpsTimeline.IsEnabled = dataGrid.SelectedItems.Count is 1 or 2 && _currentGroupCount == 1;
 
             if (dataGrid.SelectedItem is PlayerStats playerStats && dataGrid.SelectedItems.Count == 1)
@@ -156,7 +157,7 @@ namespace EQLogParser
           menuItemShowBreakdown.IsEnabled = menuItemShowDamageLog.IsEnabled =
           menuItemSetAsPet.IsEnabled = menuItemSetAsPlayer.IsEnabled = menuItemShowSpellCounts.IsEnabled = menuItemShowHitFreq.IsEnabled = copyDamageParseToEQClick.IsEnabled =
           copyOptions.IsEnabled = menuItemShowAdpsTimeline.IsEnabled = menuItemShowSpellCasts.IsEnabled = menuItemSetPlayerClass.IsEnabled =
-          menuItemShowDeathLog.IsEnabled = false;
+          menuItemShowDeathLog.IsEnabled = menuItemShowManaEfficiency.IsEnabled = false;
         }
 
         menuItemSetAsPet.Header = $"Assign {selectedName} as Pet of";
@@ -563,6 +564,18 @@ namespace EQLogParser
         if (SyncFusionUtil.OpenWindow(out var hitFreq, typeof(HitFreqChart), "damageFreqChart", "Damage Hit Frequency"))
         {
           (hitFreq.Content as HitFreqChart)?.Update(dataGrid.SelectedItems.Cast<PlayerStats>().First(), CurrentStats);
+        }
+      }
+    }
+
+    private void DataGridManaEfficiencyClick(object sender, RoutedEventArgs e)
+    {
+      if (dataGrid.SelectedItems?.Count > 0)
+      {
+        if (SyncFusionUtil.OpenWindow(out var win, typeof(ManaEfficiencyTable), "manaEfficiencyWindow", "Mana Efficiency")
+            && win.Content is ManaEfficiencyTable viewer)
+        {
+          viewer.Init(dataGrid.SelectedItems.Cast<PlayerStats>().First(), CurrentGroups, CurrentStats?.RaidStats, isHealing: false);
         }
       }
     }

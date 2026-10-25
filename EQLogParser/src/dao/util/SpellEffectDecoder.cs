@@ -11,9 +11,12 @@ namespace EQLogParser
   //
   // SPA cases 0-200 are ported faithfully from SoD. SPAs 168–198 (Dalaya-specific or SoD gaps)
   // were reverse-engineered from spell data and descriptions. Dalaya-specific SPAs above 200
-  // were similarly reverse-engineered. Teleport zone names (SPA 83/88/104) still show zone IDs;
-  // those need converter-side work to embed zone names. SPA 58 illusion forms are resolved via
-  // IllusionNames below; unknown forms fall to "form N".
+  // were similarly reverse-engineered. SPA 58 illusion forms are resolved via IllusionNames
+  // below; unknown forms fall to "form N". Pet-summon/teleport SPAs (33/71/83/88/103/104/106/
+  // 108/113/152) show the resolved pet/zone name via the spell-level "Extra" field emitted by
+  // convert_spells.py (SoD's friendlynames port); falls back to no suffix when Extra is empty.
+  // SPA 32/109 "Summon Item" still shows a numeric item id — porting the full Items enum
+  // (thousands of entries) is out of scope; remains the main open decoder gap.
   internal static class SpellEffectDecoder
   {
     // Illusion form names for SPA 58. Covers every form ID present in Dalaya's spell data;
@@ -123,7 +126,7 @@ namespace EQLogParser
 
       foreach (var slot in effects.Slots)
       {
-        var text = DescribeSlot(slot.Spa, slot.Base1, slot.Base2, slot.Max, slot.Calc, level, minLevel, durationTicks);
+        var text = DescribeSlot(slot.Spa, slot.Base1, slot.Base2, slot.Max, slot.Calc, level, minLevel, durationTicks, effects.Extra);
         if (!string.IsNullOrEmpty(text))
         {
           lines.Add($"Slot {slot.Slot + 1}: {text}");
@@ -135,8 +138,11 @@ namespace EQLogParser
 
     // Describe a single effect slot, or null for an empty / no-op slot. Faithful port of
     // SpellParser.ParseEffect.
-    internal static string DescribeSlot(int spa, int base1, int base2, int max, int calc, int level, int minLevel, int durationTicks)
+    internal static string DescribeSlot(int spa, int base1, int base2, int max, int calc, int level, int minLevel, int durationTicks, string extra = null)
     {
+      // Spell-level "Extra" short-name (pet template / teleport zone), pre-resolved to a
+      // display name by convert_spells.py where known. Suffix, e.g. "Summon Pet: Fire Elemental".
+      var extraSuffix = string.IsNullOrEmpty(extra) ? null : $": {extra}";
       // type 254 indicates an unused slot
       if (spa == 254)
       {
@@ -235,7 +241,7 @@ namespace EQLogParser
           // Summon item — SoD names it via the Items enum; we show the numeric id.
           return max > 1 ? $"Summon x {max}: [Item {base1}]" : $"Summon: [Item {base1}]";
         case 33:
-          return "Summon Pet";
+          return "Summon Pet" + extraSuffix;
         case 35:
           return FormatCount("Disease Counter", value);
         case 36:
@@ -292,7 +298,7 @@ namespace EQLogParser
         case 69:
           return FormatCount("Max Hit Points", value, minvalue, level, minLevel) + range;
         case 71:
-          return "Summon Pet";
+          return "Summon Pet" + extraSuffix;
         case 73:
           return "Bind Sight";
         case 74:
@@ -317,7 +323,7 @@ namespace EQLogParser
         case 82:
           return "Summon Player";
         case 83:
-          return "Teleport";
+          return string.IsNullOrEmpty(extra) ? "Teleport" : $"Teleport to {extra}";
         case 84:
           return "Gravity Flux";
         case 85:
@@ -329,7 +335,7 @@ namespace EQLogParser
         case 87:
           return FormatPercent("Magnification", value);
         case 88:
-          return "Evacuate";
+          return string.IsNullOrEmpty(extra) ? "Evacuate" : $"Evacuate to {extra}";
         case 89:
           return FormatPercent("Player Size", base1 - 100);
         case 91:
@@ -362,13 +368,13 @@ namespace EQLogParser
         case 102:
           return "Fear Immunity";
         case 103:
-          return "Summon Pet";
+          return "Summon Pet" + extraSuffix;
         case 104:
-          return "Translocate";
+          return string.IsNullOrEmpty(extra) ? "Translocate" : $"Translocate to {extra}";
         case 105:
           return "Inhibit Gate";
         case 106:
-          return "Summon Warder";
+          return "Summon Warder" + extraSuffix;
         case 107:
           return max switch
           {
@@ -377,7 +383,7 @@ namespace EQLogParser
             _ => $"Unknown Pet Enhancement: {max}",
           };
         case 108:
-          return "Summon Familiar";
+          return "Summon Familiar" + extraSuffix;
         case 109:
           return $"Summon: [Item {base1}]";
         case 110:
@@ -392,7 +398,7 @@ namespace EQLogParser
         case 112:
           return FormatCount("Effective Casting Level", value);
         case 113:
-          return "Summon Mount";
+          return "Summon Mount" + extraSuffix;
         case 114:
           return FormatPercent("Agro", value - 100);
         case 115:
@@ -491,7 +497,7 @@ namespace EQLogParser
             _ => $"Unknown Curse: {base1}",
           };
         case 152:
-          return base1 > 1 ? $"Swarm Pet (x{base1})" : "Swarm Pet";
+          return (base1 > 1 ? $"Swarm Pet (x{base1})" : "Swarm Pet") + extraSuffix;
         case 153:
           return $"Autocast: [Spell {base1}]";
         case 154:

@@ -25,6 +25,10 @@ namespace EQLogParser
     public int DurationCalc { get; set; }
     public int DurationBase { get; set; }
     public int ClassMask { get; set; }
+    // Spell-level "Extra" short-name (pet template / teleport zone), already resolved to a
+    // display name where known — see convert_spells.py FRIENDLY_NAMES. Null when the spell
+    // has no Extra data. Consumed by SpellEffectDecoder for the summon-pet/teleport SPAs.
+    public string Extra { get; set; }
     public List<SpellSlotEffect> Slots { get; set; }
   }
 
