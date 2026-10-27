@@ -34,14 +34,6 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
-    <!-- Dalaya: these exercised the pre-engine ParseContext/FightManager path. They come back, rewritten, with the Raid Damage
-         rebuild on the derive engine; excluded until then. -->
-    <Compile Remove="src\integration\BaselineCapturedTest.cs" />
-    <Compile Remove="src\integration\BaselineHarness.cs" />
-    <Compile Remove="src\integration\BaselineInvariantsTest.cs" />
-    <Compile Remove="src\integration\BaselineSnapshots.cs" />
-  </ItemGroup>
-  <ItemGroup>
     <ProjectReference Include="..\EQLogParser\EQLogParser.csproj" />
     <ProjectReference Include="..\EQLogParser.Core\EQLogParser.Core.csproj" />
     <ProjectReference Include="..\EQLogParser.Utils\EQLogParser.Utils.csproj" />

@@ -52,43 +52,15 @@ namespace EQLogParserTest.Integration
       return string.IsNullOrEmpty(cleaned) ? "_" : cleaned;
     }
 
-    // Parse a single log file into a fresh, isolated ParseContext. Mirrors the
-    // RaidDamageView.ParseFile path that production uses for the multi-log raid window —
-    // same LogProcessor.ProcessSync entry point, same source-aware PlayerName injection.
-    // Returns the populated list of Fights captured via FightManager.EventsNewFight.
+    // Parse a single log file as one Raid Damage source: its own isolated lane on the derive engine, "you" resolving to
+    // `sourcePlayer`, the same loader the Raid Damage window uses.
     internal static List<Fight> ParseFixture(string sourcePlayer, string fixturePath) =>
       ParseFixtures(sourcePlayer, new[] { fixturePath });
 
-    // Multi-file source: append all files into one isolated ParseContext, matching
-    // RaidDamageView.AppendFileToSource's "one source, many log clips" pattern. Used by the
-    // multi-log baseline when a player split their raid night across multiple logs (Kateila's
-    // Iskkath's Experiment.txt + KK-OG-Skoal.txt).
-    internal static List<Fight> ParseFixtures(string sourcePlayer, IList<string> fixturePaths)
-    {
-      var ctx = ParseContext.CreateIsolated();
-      ctx.PlayerRegistry.PlayerName = sourcePlayer;
-
-      var fights = new List<Fight>();
-      ctx.FightManager.EventsNewFight += fights.Add;
-
-      foreach (var fixturePath in fixturePaths)
-      {
-        var processor = new LogProcessor(fixturePath, ctx);
-        using var fs = new FileStream(fixturePath, FileMode.Open, FileAccess.Read,
-          FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(fs);
-        string line;
-        while ((line = reader.ReadLine()) != null)
-        {
-          if (line.Length < 28) continue;
-          var dt = DateUtil.ParseStandardDate(line);
-          if (dt == DateTime.MinValue) continue;
-          processor.ProcessSync(line, DateUtil.ToDotNetSeconds(dt));
-        }
-      }
-
-      return fights;
-    }
+    // Multi-file source: all files append into one source, matching the window's "one player, many clips" pattern (Kateila's
+    // Iskkath's Experiment + KK-OG-Skoal).
+    internal static List<Fight> ParseFixtures(string sourcePlayer, IList<string> fixturePaths) =>
+      RaidSourceLoader.LoadFiles(sourcePlayer, fixturePaths.ToList()).Fights;
 
     // Run the merger over per-source fight lists, applying the same offset auto-detection
     // RaidDamageView does (FightOffsetDetector.DetectAll picks the largest source as anchor).
@@ -108,6 +80,11 @@ namespace EQLogParserTest.Integration
 
       return FightMerger.MergeFromSources(fightSources);
     }
+
+    // Reads a stored snapshot without ever writing one (the parity tests judge the engine against the old window's baselines; they
+    // must not mint new ones). Null when there is none.
+    internal static T LoadSnapshot<T>(string baselinePath) where T : class =>
+      File.Exists(baselinePath) ? JsonSerializer.Deserialize<T>(File.ReadAllText(baselinePath), JsonOptions) : null;
 
     // Snapshot pattern: if the baseline JSON exists AND we're not in bulk-regen mode, load and
     // compare. Otherwise, write the current snapshot to disk and pass with a note. Returns

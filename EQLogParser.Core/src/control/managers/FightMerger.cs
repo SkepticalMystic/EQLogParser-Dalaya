@@ -593,7 +593,33 @@ namespace EQLogParser
              $"Type={r.Type ?? "null"} SubType={r.SubType ?? "null"} Mods=0x{r.ModifiersMask:X}";
     }
 
-    private static void PopulateAggregates(Fight fight)
+    // The engine's materialized fights carry totals, hits and time segments but leave the per-player maps empty (nothing upstream reads
+    // them). The Raid Damage tables and the baselines do, so fill just those two maps by running the merger's own aggregation over
+    // a throwaway fight that shares the blocks.
+    internal static void FillPlayerTotals(Fight fight)
+    {
+      if (fight.PlayerDamageTotals.Count > 0 || fight.PlayerTankTotals.Count > 0)
+      {
+        return;
+      }
+
+      var shell = new Fight { Name = fight.Name, BeginTime = fight.BeginTime };
+      shell.DamageBlocks.AddRange(fight.DamageBlocks);
+      shell.TankingBlocks.AddRange(fight.TankingBlocks);
+      PopulateAggregates(shell);
+
+      foreach (var kv in shell.PlayerDamageTotals)
+      {
+        fight.PlayerDamageTotals[kv.Key] = kv.Value;
+      }
+
+      foreach (var kv in shell.PlayerTankTotals)
+      {
+        fight.PlayerTankTotals[kv.Key] = kv.Value;
+      }
+    }
+
+    internal static void PopulateAggregates(Fight fight)
     {
       PopulateTankingAggregates(fight);
 

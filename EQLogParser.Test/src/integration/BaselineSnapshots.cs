@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using EQLogParser;
 
 namespace EQLogParserTest.Integration
@@ -193,6 +194,99 @@ namespace EQLogParserTest.Integration
             $"[{expected.Fight}] new DS holder '{holder}' in current run — investigate, regen if intentional");
         }
       }
+    }
+  }
+}
+
+namespace EQLogParserTest.Integration
+{
+  // How the engine's numbers are held to the baselines that were captured from the pre-engine Raid Damage window.
+  //
+  // The baselines are not rewritten: they are the record of what the old window produced, and the engine is judged against them.
+  // Most fights match to the hit. The differences that remain are deliberate or inherent, and each one is listed here with the
+  // reason, so a number moving for any OTHER reason still fails (see docs/RaidDamageParity.md).
+  internal static class LegacyParity
+  {
+    internal sealed record KnownDifference(string Reason, double MaxDamagePercent);
+
+    // "Ashkarra`s pet", "Rome`s familiar", "Biffins`s pet": the old window kept a pet under its own name with no owner; the engine
+    // rolls it into the owner (and reports the owner), which is also how the live window credits it.
+    private static readonly Regex PetName = new(@"^(?<owner>.+)`s (?:pet|familiar|warder|ward)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static FightSnapshot Normalize(FightSnapshot legacy)
+    {
+      var totals = new Dictionary<string, FightSnapshot.PlayerTotal>();
+      foreach (var (name, total) in legacy.Damage.PlayerTotals)
+      {
+        var key = name;
+        if (string.IsNullOrEmpty(total.PetOwner))
+        {
+          var m = PetName.Match(name);
+          if (m.Success && legacy.Damage.PlayerTotals.ContainsKey(m.Groups["owner"].Value))
+          {
+            key = m.Groups["owner"].Value;
+          }
+        }
+
+        if (totals.TryGetValue(key, out var existing))
+        {
+          existing.Damage += total.Damage;
+        }
+        else
+        {
+          totals[key] = new FightSnapshot.PlayerTotal { Damage = total.Damage, PetOwner = null };
+        }
+      }
+
+      var ordered = totals.OrderByDescending(kv => kv.Value.Damage).ThenBy(kv => kv.Key).ToList();
+      var normalized = new FightSnapshot
+      {
+        Fight = legacy.Fight,
+        Ds = legacy.Ds,
+        Damage = new FightSnapshot.DamageView
+        {
+          TotalDamage = legacy.Damage.TotalDamage,
+          TotalHits = legacy.Damage.TotalHits,
+          PlayerCount = ordered.Count,
+          PlayerTotals = ordered.ToDictionary(kv => kv.Key, kv => kv.Value)
+        }
+      };
+      var rank = 1;
+      foreach (var kv in ordered.Take(3))
+      {
+        normalized.Damage.Top3.Add(new FightSnapshot.TopEntry { Rank = rank++, Name = kv.Key, Damage = kv.Value.Damage });
+      }
+
+      return normalized;
+    }
+
+    // The engine's snapshot with the owner field blanked (the baselines carry none), so owners never decide a comparison.
+    private static FightSnapshot WithoutOwners(FightSnapshot actual)
+    {
+      foreach (var total in actual.Damage.PlayerTotals.Values)
+      {
+        total.PetOwner = null;
+      }
+
+      return actual;
+    }
+
+    // Throws (via Assert) on the first deviation outside the tiers; a fight in <paramref name="known"/> is only held to its stated bound.
+    internal static void Compare(string key, FightSnapshot legacy, FightSnapshot actual, IReadOnlyDictionary<string, KnownDifference> known)
+    {
+      var expected = Normalize(legacy);
+      actual = WithoutOwners(actual);
+
+      if (known.TryGetValue(key, out var allowed))
+      {
+        BaselineHarness.AssertWithinPercent(expected.Damage.TotalDamage, actual.Damage.TotalDamage, allowed.MaxDamagePercent,
+          $"[{key}] known difference ({allowed.Reason}) exceeded its stated bound");
+        Assert.IsTrue(actual.Damage.TotalDamage <= expected.Damage.TotalDamage * 1.01,
+          $"[{key}] known difference ({allowed.Reason}) is only ever the engine counting LESS; it counted {actual.Damage.TotalDamage:N0} against {expected.Damage.TotalDamage:N0}");
+        return;
+      }
+
+      FightSnapshotExtractor.Compare(expected, actual);
     }
   }
 }

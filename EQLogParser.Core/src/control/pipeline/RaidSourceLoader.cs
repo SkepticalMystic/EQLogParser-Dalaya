@@ -180,6 +180,11 @@ internal static class RaidSourceLoader
       {
         var input = FightSummarySource.Build(rows, index, facts);
         fights = [.. input.Fights];
+        foreach (var fight in fights)
+        {
+          FightMerger.FillPlayerTotals(fight);
+        }
+
         healRecords = HealSummarySource.Materialize(heals, null);
       }
 
