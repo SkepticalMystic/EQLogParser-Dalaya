@@ -100,6 +100,15 @@ namespace EQLogParser
     // Dalaya exceptional-heal crit pairing (HealingLineParser): heals held back one pairing window so an announcement that
     // arrives after its heal can still mark it, announcements waiting for their heal, and first-person announcements waiting
     // for the local player's next heal.
+    // Raid Damage sources parse on lanes of their own: their own local player, registry, records and trackers, so nothing a source
+    // sees reaches the live session and nothing live reaches a source. Null / false on the Main lane and every live path.
+    internal bool Isolated;
+    internal string LocalPlayer;
+    internal PlayerRegistry Registry;
+    internal RecordsStore Records;
+    internal SpellCastTracker CastTracker;
+    internal AdpsTracker Adps;
+
     // The batch LogProcessor is parsing and the current line's position in it, so a heal can read the lines right behind it.
     internal LogReaderItem[] LookAheadBatch;
     internal int LookAheadIndex;

@@ -3,7 +3,9 @@ namespace EQLogParser
   internal class AdpsTracker
   {
     // singleton
-    internal static AdpsTracker Instance { get; } = new();
+    private static readonly AdpsTracker Shared = new();
+    // The live tracker - or the one belonging to the isolated lane (a Raid Damage source) this thread is bound to.
+    internal static AdpsTracker Instance => ParseLane.Current.Adps ?? Shared;
 
     internal uint MyNukeCritRateMod { get; private set; }
     internal uint MyDoTCritRateMod { get; private set; }

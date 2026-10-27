@@ -11,7 +11,11 @@ namespace EQLogParser
   {
     internal event Action<string> RecordsUpdatedEvent;
     private static readonly Lazy<RecordsStore> Lazy = new(() => new RecordsStore());
-    internal static RecordsStore Instance => Lazy.Value; // instance
+    // The live store - or, on a thread bound to an isolated lane (a Raid Damage source), that lane's own.
+    internal static RecordsStore Instance => ParseLane.Current.Records ?? Lazy.Value;
+
+    // An empty store for one Raid Damage source: no lifecycle registration and no UI event timer.
+    internal static RecordsStore CreateIsolated() => new(isolated: true);
     // records
     public const string DeathRecords = "DeathRecords";
     // No heal lane: the capture's heal fact table is the record list (see HealRecordSource). Keeping a second copy
@@ -69,9 +73,9 @@ namespace EQLogParser
       ZoneRecords
     ];
 
-    private RecordsStore()
+    private RecordsStore(bool isolated = false)
     {
-      LifecycleManager.Register(this);
+      if (!isolated) LifecycleManager.Register(this);
 
       // initialize dictionaries
       foreach (var type in TimedRecordTypes)
@@ -79,7 +83,10 @@ namespace EQLogParser
         _recordDictionaries[type] = [];
       }
 
-      _eventTimer = new Timer(SendEvents, null, TimeSpan.FromMilliseconds(1500), TimeSpan.FromMilliseconds(1500));
+      if (!isolated)
+      {
+        _eventTimer = new Timer(SendEvents, null, TimeSpan.FromMilliseconds(1500), TimeSpan.FromMilliseconds(1500));
+      }
     }
 
     internal void Add(DeathRecord record, double beginTime) => Add(DeathRecords, record, beginTime);

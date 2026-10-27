@@ -42,14 +42,26 @@ namespace EQLogParser
     /// see the engine; this is the same seam shape as CombatRecordLookup). Null = no session, so nothing was watched and
     /// the app's memory answers alone.
     /// </summary>
-    internal static Func<string, double, IdentityKind>? LiveVerdict { get; set; }
+    internal static Func<string, double, IdentityKind>? LiveVerdict
+    {
+      // An isolated lane (a Raid Damage source) must not be answered from the live session's capture.
+      get => ParseLane.Current.Isolated ? null : _liveVerdict;
+      set => _liveVerdict = value;
+    }
+
+    private static Func<string, double, IdentityKind>? _liveVerdict;
+    private static Func<string, string?>? _liveOwner;
 
     /// <summary>
     /// The second hop the engine wires beside LiveVerdict: "whose pet is this, according to this capture?" — a charm
     /// window's owner, which no file holds. Null with no session, so OwnerOf falls through to memory (docs/DesignNotes.md
     /// -> "A charm takes a mob off the enemy list"). Same dependency direction as LiveVerdict: Core owns the question.
     /// </summary>
-    internal static Func<string, string?>? LiveOwner { get; set; }
+    internal static Func<string, string?>? LiveOwner
+    {
+      get => ParseLane.Current.Isolated ? null : _liveOwner;
+      set => _liveOwner = value;
+    }
 
     /// <summary>"Is this name one of ours?" — as of the end of what we know about it.</summary>
     internal static bool IsOneOfUs(string? name) => IsOneOfUs(name, double.PositiveInfinity);

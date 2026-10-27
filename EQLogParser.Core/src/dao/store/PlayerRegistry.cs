@@ -35,8 +35,15 @@ namespace EQLogParser
     internal event Action<string> EventsRemoveVerifiedPet;
     internal event Action<string> EventsRemoveVerifiedPlayer;
 
-    // singleton
-    internal static PlayerRegistry Instance { get; } = new();
+    // singleton - or, on a thread bound to an isolated lane (a Raid Damage source), that lane's own registry
+    private static readonly PlayerRegistry Shared = new();
+    internal static PlayerRegistry Instance => ParseLane.Current.Registry ?? Shared;
+
+    // An empty registry for one Raid Damage source: no autosave, no lifecycle registration, and no writes to the identity ledger,
+    // so a source can learn who its pets are without touching the files the live session keeps.
+    internal static PlayerRegistry CreateIsolated() => new(isolated: true);
+
+    private readonly bool _isolated;
 
     // Icon file names — resolved to BitmapImage by the UI layer via GetPlayerIconPath()
     // Only used for default/fallback icon resolution in the core layer
@@ -97,10 +104,14 @@ namespace EQLogParser
      */
     private volatile bool _ledgerDirty;
 
-    private PlayerRegistry()
+    private PlayerRegistry(bool isolated = false)
     {
+      _isolated = isolated;
+
       // Populate generated pets
       ConfigUtil.ReadList(@"data\petnames.txt").ForEach(line => _gameGeneratedPets[line.TrimEnd()] = 1);
+      if (isolated) return;
+
       _saveTimer = new Timer(SaveTimerTick, null, _saveInterval, _saveInterval);
       LifecycleManager.Register(this);
     }
@@ -973,7 +984,7 @@ namespace EQLogParser
         if (clear) _defaultPlayerClass.TryRemove(name, out _);
         else _defaultPlayerClass[name] = className!;
 
-        if (!init)
+        if (!init && !_isolated)
         {
           /*
            * An operator edit is not a sighting. This used to stamp `_verifiedPlayers[name]` with today's date and mark
@@ -1105,7 +1116,7 @@ namespace EQLogParser
       if (!string.IsNullOrEmpty(name) && _petToPlayer.TryRemove(name, out _))
       {
         // The durable half goes with it. A verdict or roster bit on the same name is a different statement and stays.
-        IdentityPriorStore.Instance.ForgetPet(name, persist: false);
+        if (!_isolated) IdentityPriorStore.Instance.ForgetPet(name, persist: false);
         _ledgerDirty = true;
         return true;
       }
@@ -1121,7 +1132,7 @@ namespace EQLogParser
      */
     private void TouchPetStampNoLock(string pet)
     {
-      if (string.IsNullOrEmpty(pet) || !_petToPlayer.TryGetValue(pet, out var owner)) return;
+      if (_isolated || string.IsNullOrEmpty(pet) || !_petToPlayer.TryGetValue(pet, out var owner)) return;
 
       IdentityPriorStore.Instance.RememberPet(pet, owner, (long)SessionStamp, persist: false);
       _ledgerDirty = true;
@@ -1139,7 +1150,7 @@ namespace EQLogParser
       {
         _petToPlayer[pet] = player;
 
-        if (!init)
+        if (!init && !_isolated)
         {
           /*
            * The pair is written ONCE, into the ledger's ownership lane: identity-priors.txt carries it as a column of the pet's own

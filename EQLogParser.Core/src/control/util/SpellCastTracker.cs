@@ -17,7 +17,9 @@ namespace EQLogParser
     // Travel fudge: accounts for log-timestamp granularity (±1s) and spell flight time.
     private const double FudgeSeconds = 2.0;
 
-    internal static SpellCastTracker Instance { get; } = new();
+    private static readonly SpellCastTracker Shared = new();
+    // The live tracker - or the one belonging to the isolated lane (a Raid Damage source) this thread is bound to.
+    internal static SpellCastTracker Instance => ParseLane.Current.CastTracker ?? Shared;
 
     private readonly Dictionary<string, Queue<PendingCast>> _queues =
       new(System.StringComparer.OrdinalIgnoreCase);

@@ -7,7 +7,15 @@ namespace EQLogParser
 {
   internal static class ConfigUtil
   {
-    public static string PlayerName;
+    // Dalaya: a Raid Damage source parses on its own lane with its own local player, so "you/your" resolves to that source rather than
+    // to whoever has the main window open. Threads bound to no lane (the UI, the live reader) read the field as before.
+    private static string _playerName;
+    public static string PlayerName
+    {
+      get => ParseLane.Current.LocalPlayer ?? _playerName;
+      set => _playerName = value;
+    }
+
     public static string ServerName;
     public static string LogsDir;
     public static string ConfigDir;
