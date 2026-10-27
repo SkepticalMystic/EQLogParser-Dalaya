@@ -147,6 +147,49 @@ namespace EQLogParser
       Assert.AreEqual(30.0, combined.RaidStats.TotalSeconds, 0.001);
     }
 
+    /*
+     * The builder's error policy, pinned from both sides (StatsBuildTrace.FailFast). Every board build wraps its body in
+     * `catch (Exception) { Log.Error(ex); }`, which means "the raid did no damage" in production and "nothing to see" in a
+     * test — so a real defect passes quietly. One did: a line hoisted out of the per-fight loop threw over an empty
+     * `options.AllRanges` for a whole cycle, visible only as a missing NONPC event. Off = the build degrades; on (what both
+     * test assemblies set at init) = the throw reaches the run with its stack. Same pairing as FailFastStages.
+     */
+    [TestMethod]
+    public void ABuilderThrowDegradesInProductionAndFailsTheRunInTests()
+    {
+      var fight = MakeFight(91, "ErrorPolicy", 0, 10, Block(1, Hit(1, Name("ErrPolicy"), 10)));
+      var options = Options(fight);
+
+      // A null block in the selection: the grouping reads BeginTime off every one of them, so this throws inside the build.
+      fight.DamageBlocks.Add(default);
+
+      StatsBuildTrace.FailFast = false;
+      try
+      {
+        DamageStatsBuilder.Instance.BuildTotalStats(options);
+      }
+      catch (Exception ex)
+      {
+        Assert.Fail($"with FailFast off a build degrades rather than throwing, but it threw {ex.GetType().Name}");
+      }
+
+      try
+      {
+        StatsBuildTrace.FailFast = true;
+        // The sort wraps whatever its comparer throws, so the outer type is the list's; the point is that the build's own
+        // failure arrives at all rather than becoming a blank grid (the inner exception is the NRE the log prints).
+        var thrown = Assert.Throws<InvalidOperationException>(() => DamageStatsBuilder.Instance.BuildTotalStats(options),
+          "with FailFast on, the same defect reaches the run instead of reading as an empty board");
+        Assert.IsInstanceOfType(thrown.InnerException, typeof(NullReferenceException),
+          "the builder's own throw is inside, which is what eqlogparser.log carries");
+      }
+      finally
+      {
+        // The assembly-wide setting, restored rather than lost: a test that leaves it off un-tests every builder after it.
+        StatsBuildTrace.FailFast = true;
+      }
+    }
+
     [TestMethod]
     public void BuildTotalStats_NoFires_ReportsNonpc()
     {
@@ -182,11 +225,20 @@ namespace EQLogParser
       PlayerRegistry.Instance.AddMerc(victim); // healing stats only count heals landing on known player/pet/merc names
       try
       {
-        RecordsStore.Instance.Add(new HealRecord { Healer = healer1, Healed = victim, Total = 800, Type = "healing", SubType = "Holy Light" }, 1);
-        RecordsStore.Instance.Add(new HealRecord { Healer = healer1, Healed = victim, Total = 200, Type = "healing", SubType = "Flash Heal" }, 6);
-        RecordsStore.Instance.Add(new HealRecord { Healer = healer2, Healed = victim, Total = 300, Type = "healing", SubType = "Rejuvenation" }, 9);
+        /*
+         * A hand-built input list, which is what this test's three records always were. They used to travel as entries in
+         * RecordsStore and reach the builder through its null-fallback; heals are no longer stored as objects at all
+         * (Core → HealRecordSource reads them out of the capture's rows), so the seam is fed the way MainWindow's derived
+         * door feeds it. HealRecordSourceTest pins the fallback arm itself over parsed lines.
+         */
+        var heals = new List<(double, HealRecord)>
+        {
+          (1, new HealRecord { Healer = healer1, Healed = victim, Total = 800, Type = "healing", SubType = "Holy Light" }),
+          (6, new HealRecord { Healer = healer1, Healed = victim, Total = 200, Type = "healing", SubType = "Flash Heal" }),
+          (9, new HealRecord { Healer = healer2, Healed = victim, Total = 300, Type = "healing", SubType = "Rejuvenation" })
+        };
 
-        var options = new GenerateStatsOptions { AllRanges = Ranges((0, 60)) };
+        var options = new GenerateStatsOptions { AllRanges = Ranges((0, 60)), Heals = heals };
         options.Npcs.Add(MakeFight(4, "Gek", 0, 60));
         HealingStatsBuilder.Instance.BuildTotalStats(options);
         var combined = HealingStatsBuilder.Instance.GetLastStats()?.CombinedStats;
@@ -252,17 +304,6 @@ namespace EQLogParser
 
     #endregion
 
-    #region DamageOverlayStatsBuilder
-
-    [TestMethod]
-    public void Build_WithoutOverlayData_ReturnsNull()
-    {
-      // no overlay feed is wired in the test process — pin the empty-state contract
-      var result = new DamageOverlayStatsBuilder().Build(reset: true, mode: 0, maxRows: 10, selectedClass: null);
-      Assert.IsNull(result);
-    }
-
-    #endregion
 
     #region StatsFormatter
 

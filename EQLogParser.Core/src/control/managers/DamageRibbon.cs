@@ -16,7 +16,7 @@ namespace EQLogParser
    *    Generic pets ("Sancus`s pet", no personal name) are ignored on purpose — nobody is mourning those;
    *  - successful taunts ("Kizant taunts a skeleton"); failures are silence.
    *
-   * Singleton with settable Instance like FightManager/FctManager, so tests can own a fresh ribbon without the
+   * Singleton with settable Instance like FctManager, so tests can own a fresh ribbon without the
    * parsers' static events. Formatting is static and pure; who counts as a player is a seam (IsPlayerName) so the
    * rules stay testable without PlayerRegistry's runtime state.
    */
@@ -31,7 +31,13 @@ namespace EQLogParser
     private readonly List<string> _lines = [];
     private bool _subscribed;
 
-    internal Func<string, bool> IsPlayerName { get; set; } = PlayerRegistry.Instance.IsVerifiedPlayer;
+    /*
+     * The ribbon's own seam for "is this one of ours", so its rules stay testable without runtime state (tests assign a
+     * delegate). Its default asks the application-wide seam now rather than players.txt alone, so a death line reads "a
+     * raid member fell" for somebody tonight's capture proved and nobody ever typed — the question is the seam's, spelled out at
+     * docs/DesignNotes.md -> "The one seam that answers". Called per DEATH, not per damage line, so the extra hops cost nothing measurable.
+     */
+    internal Func<string, bool> IsPlayerName { get; set; } = IdentityLookup.IsOneOfUs;
 
     // Subscribe to the parsers' static events. Idempotent: an Initialize called twice must not double-feed lines.
     internal void Initialize()
@@ -41,9 +47,9 @@ namespace EQLogParser
         return;
       }
 
-      DamageLineParser.Instance.EventsNewDeath += OnDeath;
-      DamageLineParser.Instance.EventsNewTaunt += OnTaunt;
-      MiscLineParser.Instance.EventsNewMezBreak += OnMezBreak;
+      DamageLineParser.EventsNewDeath += OnDeath;
+      DamageLineParser.EventsNewTaunt += OnTaunt;
+      MiscLineParser.EventsNewMezBreak += OnMezBreak;
       _subscribed = true;
     }
 

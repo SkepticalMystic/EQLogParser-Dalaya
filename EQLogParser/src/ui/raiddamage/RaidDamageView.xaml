@@ -116,7 +116,7 @@
         <RowDefinition Height="100*" />
         <RowDefinition Height="{DynamicResource EQGridFooterHeight}" />
       </Grid.RowDefinitions>
-      <TabControl Grid.Row="0" SelectionChanged="RaidViewTabChanged">
+      <TabControl x:Name="raidTabs" Grid.Row="0" SelectionChanged="RaidViewTabChanged">
         <TabItem Header="DPS">
           <ContentControl x:Name="summaryHost" />
         </TabItem>

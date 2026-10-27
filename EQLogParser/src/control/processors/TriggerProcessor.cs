@@ -35,35 +35,21 @@ namespace EQLogParser
     private readonly Dictionary<string, ConcurrentDictionary<string, RepeatedData>> _repeatedTimerTimes = [];
     private readonly Dictionary<string, ConcurrentDictionary<string, RepeatedData>> _repeatedSpeakTimes = [];
     private readonly ConcurrentDictionary<string, bool> _requiredOverlays = [];
+
+    /*
+     * Cooldown stamps for the "send-to-chat text but no usable webhook" warning. This sits on the per-match path: a trigger that fires every few
+     * seconds with the box ticked and the URL empty used to print a line each time, which is a config state wearing an alarm. Once per trigger per
+     * few minutes instead — the same shape `TriggerOverlayManager.ShouldWarnNow` gives the missing-overlay warnings, because a misconfiguration can
+     * be fixed mid-session and the next sighting should be news again.
+     */
+    private static readonly ConcurrentDictionary<string, long> _webhookWarnStamps = [];
+    private static readonly long WebhookWarnCooldownTicks = MonoTime.SecondsToTicks(300);
     private readonly ConcurrentDictionary<string, List<TimerData>> _timerLists = [];
     private readonly BlockingCollection<TriggerLogItem> _triggerLogCollection = [];
     private readonly BlockingCollection<LineData> _chatCollection = [];
     private readonly BlockingCollection<Speak> _speakCollection = [];
     private readonly Dictionary<string, TriggerWrapper> _activeTriggersById = [];
 
-
-    /*
-     * What one log line costs to evaluate, measured on the trigger thread. This path was the one unmeasured suspect in a report of the
-     * numbers stopping: matching runs here, tens of thousands of times a second on a player with a large set (one imported set measures
-     * 4,227 enabled triggers, so a raid line is tested against every one of them), and it runs on a pool thread, which means it can eat a
-     * core without ever showing up as a UI stall. `trig.line` is the whole pass over one line including anything a fired trigger then did;
-     * `trig.tests` is how many patterns that pass asked for, so count times average is the matching bill and the difference is the actions.
-     * Neither may be named as the occupant of a stall — see the uiThread flag — and all three cost one timestamp pair per line.
-     */
-    private static readonly int LineEvalId = PerfCounters.Register("trig.line", uiThread: false);
-    private static readonly int LineTestsId = PerfCounters.Register("trig.tests", uiThread: false);
-    private static readonly int ActiveTriggersId = PerfCounters.Register("trig.active", uiThread: false);
-
-    /*
-     * How many triggers every live processor is testing lines against, summed. There is one processor per watched log plus the tester, and a
-     * level written by whichever of them last rebuilt its set would print 0 for an idle character over the 608 that are actually running - which
-     * is exactly what it did (a soak showed trig.active=0 in windows whose trig.tests/trig.line ratio was 608). Each instance contributes its own
-     * count and takes it back on dispose, so the number on the heartbeat is the one a line pays.
-     */
-    private static int _activeTotal;
-
-    /* What this instance last contributed to that sum, so changing it is a delta rather than a guess. */
-    private int _reportedActive;
     private readonly SemaphoreSlim _activeTriggerSemaphore = new(1, 1);
     private readonly object _repeatedLock = new();
     // Source of truth for variable values — ConcurrentDictionary allows lock-free reads during text processing.
@@ -186,7 +172,7 @@ namespace EQLogParser
       await GetActiveTriggersAsync();
     }
 
-    public void LinkTo(BlockingCollection<LogReaderItem> collection)
+    public void LinkTo(BlockingCollection<LogReaderItem[]> collection)
     {
       // delay start until log is ready
       AudioManager.Instance.StartAudio(CurrentCharacterId);
@@ -202,15 +188,25 @@ namespace EQLogParser
             {
               HandleChat(data);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-              // ignore
+              /*
+               * These lanes each used to end with `// ignore`, so a trigger that threw on its own condition stopped working for the rest of the
+               * session with nothing in the log: the operator noticed "no sound" and had no clue where. Held per take, because one bad line must
+               * not stop the lane (this loop is the only thing feeding chat triggers), and named once per kind of fault rather than per line.
+               */
+              if (!_isDisposed) ThreadBoundary.Note("trigger chat take", ex);
             }
           }
         }
-        catch (Exception)
+        // Dispose closes the collection, so a take that lands after it is the normal end of this lane, not a fault worth an Error.
+        catch (Exception ex) when (_isDisposed)
         {
-          // ignore (should only be cancel requests)
+          Log.Debug("trigger chat lane ended while stopping", ex);
+        }
+        catch (Exception ex)
+        {
+          ThreadBoundary.Note("trigger chat lane", ex);
         }
       });
 
@@ -242,15 +238,19 @@ namespace EQLogParser
 
               HandleLog([.. _triggerLogBuffer]);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-              // ignore
+              if (!_isDisposed) ThreadBoundary.Note("trigger log take", ex);
             }
           }
         }
-        catch (Exception)
+        catch (Exception ex) when (_isDisposed)
         {
-          // ignore (should only be cancel requests)
+          Log.Debug("trigger log lane ended while stopping", ex);
+        }
+        catch (Exception ex)
+        {
+          ThreadBoundary.Note("trigger log lane", ex);
         }
       });
 
@@ -265,15 +265,19 @@ namespace EQLogParser
             {
               HandleSpeech(data);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-              // ignore
+              if (!_isDisposed) ThreadBoundary.Note("trigger speech take", ex);
             }
           }
         }
-        catch (Exception)
+        catch (Exception ex) when (_isDisposed)
         {
-          // ignore (should only be cancel requests)
+          Log.Debug("trigger speech lane ended while stopping", ex);
+        }
+        catch (Exception ex)
+        {
+          ThreadBoundary.Note("trigger speech lane", ex);
         }
       }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
@@ -283,22 +287,36 @@ namespace EQLogParser
         {
           while (!_isDisposed)
           {
-            if (collection.TryTake(out var data, 250))
+            if (collection.TryTake(out var batch, 250))
             {
-              try
+              /*
+               * A batch is transport, never a unit of work: every line inside it runs the trigger pipeline on its own,
+               * in order. The tester paces its lines a second apart and that pacing comes from how many lines arrive
+               * per take, so unfolding the bundle here (rather than treating it as one event) is what keeps the
+               * tester behaving as it did when one line crossed at a time.
+               */
+              foreach (var data in batch)
               {
-                DoProcessAsync(data.Line, data.Ts).GetAwaiter().GetResult();
-              }
-              catch
-              {
-                // ignore
+                if (_isDisposed) break;
+                try
+                {
+                  DoProcessAsync(data.Line, data.Ts).GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                  if (!_isDisposed) ThreadBoundary.Note("trigger line take", ex);
+                }
               }
             }
           }
         }
-        catch (Exception)
+        catch (Exception ex) when (_isDisposed)
         {
-          // ignore (should only be cancel requests)
+          Log.Debug("trigger main lane ended while stopping", ex);
+        }
+        catch (Exception ex)
+        {
+          ThreadBoundary.Note("trigger main lane", ex);
         }
         finally
         {
@@ -329,9 +347,6 @@ namespace EQLogParser
 
       if (_isDisposed) return;
       await _activeTriggerSemaphore.WaitAsync().ConfigureAwait(false);
-
-      var evalMark = PerfCounters.Begin(LineEvalId);
-      PerfCounters.Note(LineTestsId, _activeTriggersById.Count);
 
       try
       {
@@ -389,7 +404,6 @@ namespace EQLogParser
       }
       finally
       {
-        PerfCounters.End(evalMark);
         _previousLines.AddLast(lineData);
         while (_previousLines.Count > MaxPreviousLines)
         {
@@ -876,7 +890,11 @@ namespace EQLogParser
         if (string.IsNullOrEmpty(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
           url ??= "Not Set";
-          Log.Warn($"Can not send to chat, invalid webhook: {url}");
+          if (TriggerOverlayManager.ShouldWarnNow(_webhookWarnStamps, $"chat:{wrapper.TriggerData?.Pattern}",
+                MonoTime.NowStamp(), WebhookWarnCooldownTicks))
+          {
+            Log.Warn($"Can not send to chat, invalid webhook: {url} (trigger '{wrapper.Name}')");
+          }
         }
         else
         {
@@ -1503,14 +1521,9 @@ namespace EQLogParser
           }
           catch (Exception)
           {
-            // Log.Debug("Bad Trigger?", ex);
           }
         }
       }
-
-      /* The set size belongs on the heartbeat: "4,227 enabled triggers" is the difference between a clean soak and somebody's freeze. */
-      Interlocked.Add(ref _activeTotal, activeTriggersById.Count - Interlocked.Exchange(ref _reportedActive, activeTriggersById.Count));
-      PerfCounters.Gauge(ActiveTriggersId, Volatile.Read(ref _activeTotal));
 
       if (triggerCount > 750 && CurrentProcessorName?.Contains("Trigger Tester") is false)
       {
@@ -1817,16 +1830,21 @@ namespace EQLogParser
           {
             if (displayTimes.TryGetValue(displayValue, out var repeatedData))
             {
-              var diff = (beginTicks - repeatedData.CountTicks) / TimeSpan.TicksPerSecond;
-              if (diff > wrapper.TriggerData.RepeatedResetTime)
-              {
-                repeatedData.Count = 1;
-                repeatedData.CountTicks = beginTicks;
-              }
-              else
-              {
-                repeatedData.Count++;
-              }
+              /*
+               * One step of the repeat window, decided in Core where a test can pin it without a window (`RepeatedWindowRule`). The two
+               * policies differ by one assignment and nothing else: FIXED pins the deadline to the first fire of the epoch (how EQLP always
+               * counted, so existing triggers are untouched), SLIDING moves it on every fire, which is how GINA counted and what makes a
+               * window an idle timeout - a grind that fires every few seconds then counts upward forever instead of restarting once per hour.
+               *
+               * Whatever this chooses applies to everything the method serves, because they share it by design: {counter}, {repeated}, repeated
+               * timer names, repeated speech, and EndEarlyRepeatedCount, which reads the counter store rather than keeping its own. A trigger
+               * that wants one policy for `{counter}` and another for the rest would need this split per store; the checkbox is per trigger.
+               */
+              var step = RepeatedWindowRule.Next(repeatedData.Count, repeatedData.CountTicks, beginTicks,
+                wrapper.TriggerData.RepeatedResetTime, wrapper.TriggerData.RepeatedResetSlides);
+
+              repeatedData.Count = step.Count;
+              repeatedData.CountTicks = step.AnchorTicks;
 
               repeatedCount = repeatedData.Count;
             }
@@ -2036,8 +2054,6 @@ namespace EQLogParser
       _isDisposed = true;
       _ready = false;
 
-      /* Takes this processor's share out of the heartbeat's trig.active; a stopped matcher must not keep being counted as work. */
-      Interlocked.Add(ref _activeTotal, -Interlocked.Exchange(ref _reportedActive, 0));
       await StopTriggersAsync(true).ConfigureAwait(false);
 
       TriggerStateDB.Instance.LexiconUpdateEvent -= LexiconUpdateEvent;

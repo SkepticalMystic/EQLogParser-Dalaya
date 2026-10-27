@@ -305,6 +305,53 @@ namespace EQLogParser
       return success;
     }
 
+    /// <summary>Largest supported per-record magnitude; the fact layouts store the same 48-bit domain.</summary>
+    internal const long MaxAmount = (1L << 48) - 1;
+
+    /// <summary>The digit count of <see cref="MaxAmount"/>, so a token too wide to be an amount is refused before any
+    /// arithmetic runs. Derived from the domain constant, never retyped.</summary>
+    private static readonly int MaxAmountDigits = MaxAmount.ToString(CultureInfo.InvariantCulture).Length;
+
+    /// <summary>
+    /// Parses a combat amount the way <see cref="ParseUInt(ReadOnlySpan&lt;char&gt;, uint)"/> parses a clock field, over
+    /// 48 bits instead of 32 and with no default to confuse: failure answers -1, and no amount a log printed is negative.
+    /// A leading '-' is not a magnitude — the negative-HOT ruling stays at <see cref="HealingLineParser"/>.
+    /// </summary>
+    internal static long ParseAmount(ReadOnlySpan<char> span) => TryParseAmount(span, out var value) ? value : -1L;
+
+    /// <summary>Whether every character of the token is a digit and its value fits <see cref="MaxAmount"/>.</summary>
+    internal static bool TryParseAmount(ReadOnlySpan<char> span, out long value)
+    {
+      // Accumulated in a local and written only on success: a refusal that leaves "12" behind from "12a34" is a partial
+      // number wearing a no, and a caller that reads the field anyway gets a confident wrong amount.
+      var parsed = 0L;
+      value = 0L;
+
+      if (span.IsEmpty) return false;
+
+      var i = 0;
+      while (i < span.Length && span[i] is '0') i++;   // leading zeros are free: "00012" is a number, and not a wide one
+
+      // Fifteen digits cannot overflow a long, so the range check runs once at the end instead of per digit.
+      if (span.Length - i > MaxAmountDigits) return false;
+
+      for (; i < span.Length; i++)
+      {
+        var digit = span[i] - '0';
+        if (digit is < 0 or > 9) return false;
+        parsed = (parsed * 10L) + digit;
+      }
+
+      if (parsed > MaxAmount) return false;
+
+      value = parsed;
+      return true;
+    }
+
+    /// <summary>Whether an amount parsed elsewhere is one this program can carry. The fact rows are the same 48-bit
+    /// domain, so a value out of range never reaches storage, a board or a cell.</summary>
+    internal static bool InAmountRange(long value) => value is >= 0L and <= MaxAmount;
+
     internal static uint ParseUInt(ReadOnlySpan<char> span, uint defValue = uint.MaxValue)
     {
       if (span.IsEmpty)
@@ -328,9 +375,8 @@ namespace EQLogParser
       return value;
     }
 
-    /* Fast allocation-free double parser for condition evaluation. Handles optional
-     * leading sign, integer part, and fractional part. Returns defValue (NaN) on
-     * any parse failure — no CultureInfo or exception overhead like double.TryParse. */
+    /* Invariant signed-decimal reader; no grouping, exponents or whitespace. Integer parts must fit ulong.
+     * Invalid tokens return defValue (NaN). See docs/DesignNotes.md → "Plain decimal input uses one invariant parser". */
     internal static double ParseDouble(ReadOnlySpan<char> span, double defValue = double.NaN)
     {
       if (span.IsEmpty)
@@ -353,7 +399,7 @@ namespace EQLogParser
       if (index >= span.Length)
         return defValue;
 
-      // Integer part — parse as ulong to avoid precision loss on large integers
+      // Accumulate integers exactly before converting once, and enforce the token's magnitude limit.
       ulong intPart = 0;
       var hasDigits = false;
 
@@ -372,13 +418,13 @@ namespace EQLogParser
         index++;
       }
 
-      double result = intPart;
+      if (index == span.Length)
+        return negative ? -(double)intPart : intPart;
 
-      // Fractional part
+      // Validate the fractional grammar before asking the runtime to round the complete decimal once.
       if (index < span.Length && span[index] == '.')
       {
         index++;
-        var scale = 0.1;
 
         while (index < span.Length)
         {
@@ -386,8 +432,6 @@ namespace EQLogParser
           if (digit > 9)
             return defValue;
 
-          result += digit * scale;
-          scale *= 0.1;
           hasDigits = true;
           index++;
         }
@@ -397,7 +441,8 @@ namespace EQLogParser
       if (index < span.Length || !hasDigits)
         return defValue;
 
-      return negative ? -result : result;
+      return double.TryParse(span, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+        CultureInfo.InvariantCulture, out var result) ? result : defValue;
     }
 
     internal static string ReplaceWholeWords(string input, IReadOnlyDictionary<string, string> replacements)

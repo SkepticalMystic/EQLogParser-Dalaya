@@ -6,7 +6,6 @@ using log4net.Core;
 using log4net.Layout;
 using log4net.Repository.Hierarchy;
 using Microsoft.Extensions.Caching.Memory;
-using Syncfusion.Licensing;
 using System;
 using System.IO;
 using System.Reflection;
@@ -32,43 +31,12 @@ namespace EQLogParser
     internal static WindowState LastWindowState = WindowState.Normal;
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
 
-    /*
-     * The startup phases as named spans (docs/DesignNotes.md, "Instrumenting the UI thread"). They exist because a measured launch wrote
-     * "UI STALL closed: beat ran 2922 ms late | in progress nothing": the thread was blocked for three seconds and every span we had
-     * belonged to a window that did not exist yet. A phase name is what makes such a line fixable, so these boundaries are the ones a
-     * reader can act on - the voice load, the trigger database opened on this thread, the main window's construction, the trigger manager,
-     * and the first Show. They are registered as fields so a span can be opened before the phase it measures and closed after it throws.
-     */
-    private static readonly int VoicesId = PerfCounters.Register("app.voices");
-
-    /*
-     * Speech costs are measured inside EQLogParser.Audio, which references no counter code at all, so they arrive through AudioManager.PerfSink
-     * rather than a span. Both are off the UI thread by design - synthesis was moved off it precisely because a neural voice froze the window -
-     * and they are here to answer the other question: how long does this machine's engine take per callout, and is the SAPI path slower than the
-     * neural one. A soak on kokoro reads differently from the same soak on Windows voices, which is the difference between two players on the
-     * same build where only one of them freezes.
-     */
-    private static readonly int SynthId = PerfCounters.Register("audio.synth", uiThread: false);
-    private static readonly int AudioFileId = PerfCounters.Register("audio.file", uiThread: false);
-    private static readonly int TriggerDbId = PerfCounters.Register("app.triggerdb");
-    private static readonly int MainWindowId = PerfCounters.Register("app.mainwindow");
-    private static readonly int TriggerMgrId = PerfCounters.Register("app.triggmgr");
-    private static readonly int FirstShowId = PerfCounters.Register("app.firstshow");
     private SplashWindow _splash;
 
     public App()
     {
-      // 33.x
-      SyncfusionLicenseProvider.RegisterLicense(GetSyncfusionKey());
-    }
-
-    private static string GetSyncfusionKey()
-    {
-      #if SYNCFUSION_KEY
-        return SyncfusionKeyResource.Key;
-      #else
-        return Environment.GetEnvironmentVariable("SYNCFUSION_LICENSE_KEY") ?? string.Empty;
-      #endif
+      // The license key lives in exactly one place; the test host's [AssemblyInitialize] calls this same method.
+      SyncFusionUtil.LoadLicense();
     }
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -171,54 +139,15 @@ namespace EQLogParser
         Version = ResourceAssembly.GetName().Version!.ToString()[..^2];
         Log.Info($"EQLogParser: {Version}, OS: {osVersion.VersionString}, DotNet: {Environment.Version}, RenderMode: {RenderOptions.ProcessRenderMode}");
 
-        /*
-         * The UI-thread watchdog, started before the voice load and the main window so the slow parts of startup are measured with
-         * everything else. It is the only thing that can attribute "the combat numbers stopped for a second": every window here draws
-         * on this one thread, so the freeze has to be caught at the thread and not in whichever window happened to notice. See
-         * UiBeatMonitor and docs/DesignNotes.md ("Instrumenting the UI thread").
-         *
-         * The threshold is settable because one second is the wrong number for measuring. It is the right number for reporting - it is what
-         * a player would call a freeze, and setting it lower would fill a raid log with passes nobody felt - but a measurement session wants
-         * the band below it: a first full-surface run showed beat delays of 90 to 235 ms with none of our measured passes inside them, which
-         * is the same event as a multi-second stall at a fifth of the size and is where the evidence is easiest to catch. PerfStallMs=200 in
-         * settings.txt watches that band; anything under 100 ms only generates noise from ordinary frames, so it is not allowed.
-         *
-         * The whole thing is opt-in (`PerfReport=True`, or `Debug`, which implies it) because its cheapest line is one per 20 seconds of
-         * uptime: played straight it writes 90 lines an hour saying nothing is wrong, in a file that also carries game-data errors and rolls
-         * over. Off is the normal case, so the monitor is not started at all rather than started and silenced - and when it IS on, this is the
-         * line that says so, so a reader knows whether the silence in a log means "instrumented and clean" or "nobody was looking".
-         */
-        var stallMs = Math.Max(100, ConfigUtil.GetSettingAsDouble("PerfStallMs", UiBeatMonitor.DefaultStallMs));
-        PerfJournal.Enabled = ConfigUtil.IfSet("Debug") || ConfigUtil.IfSetOrElse("PerfReport", false);
-        if (PerfJournal.Enabled)
-        {
-          PerfJournal.Note($"UI perf reporting on: beat every {UiBeatMonitor.BeatSeconds:0} s, stall threshold {stallMs:0} ms");
-          UiBeatMonitor.Start(Dispatcher.CurrentDispatcher, stallMs);
-        }
 
         MainActions.UpdateStatus($"RenderMode: {RenderOptions.ProcessRenderMode}");
 
         /* The voice load is the first thing on this thread with real work in it, and a model load can take seconds. */
-        AudioManager.PerfSink = (name, ms) => PerfCounters.Record(name switch
-        {
-          "synth" => SynthId,
-          "file" => AudioFileId,
-          _ => -1
-        }, ms);
-
-        var voicesMark = PerfCounters.Begin(VoicesId);
-        try
-        {
-          AudioManager.Initialize(AppCache, null, ConfigUtil.GetSetting("TtsEngine"));
-          await LoadVoicesSafe();
-        }
-        finally
-        {
-          PerfCounters.End(voicesMark);
-        }
+        AudioManager.Initialize(AppCache, null, ConfigUtil.GetSetting("TtsEngine"));
+        await LoadVoicesSafe();
 
         // preload trigger DB - on this thread, so its cost is a startup freeze if the database is big or cold
-        PerfCounters.Run(TriggerDbId, () => { _ = TriggerStateDB.Instance; });
+        _ = TriggerStateDB.Instance;
 
         await ShowMain();
 
@@ -257,7 +186,6 @@ namespace EQLogParser
 
     protected override async void OnExit(ExitEventArgs e)
     {
-      UiBeatMonitor.Stop();
       LifecycleManager.Shutdown();
       ChatDB.Instance.Stop();
       AudioManager.Instance.Dispose();
@@ -339,17 +267,13 @@ namespace EQLogParser
       // Sanitize Top/Left BEFORE assigning them to a Window (prevents WPF ArgumentException)
       var (top, left) = SanitizePosition(savedTop, savedLeft);
 
-      /* The main window's construction: one huge XAML tree, Syncfusion docksite and all its child windows. Biggest startup suspect, and it was unnamed. */
-      MainWindow main = null;
-      PerfCounters.Run(MainWindowId, () =>
+      /* The main window's construction: one huge XAML tree, Syncfusion docksite and all its child windows - the biggest thing startup builds. */
+      var main = new MainWindow
       {
-        main = new MainWindow
-        {
-          Height = savedHeight,
-          Width = savedWidth
-          // DO NOT set Top/Left here
-        };
-      });
+        Height = savedHeight,
+        Width = savedWidth
+        // DO NOT set Top/Left here
+      };
 
       // Only assign if safe (otherwise leave as NaN and let CheckWindowPosition reset/center)
       if (!double.IsNaN(top)) main.Top = top;
@@ -365,15 +289,7 @@ namespace EQLogParser
       try
       {
         MainActions.UpdateStatus("Starting Trigger Manager");
-        var triggerMark = PerfCounters.Begin(TriggerMgrId);
-        try
-        {
-          await TriggerManager.Instance.StartAsync();
-        }
-        finally
-        {
-          PerfCounters.End(triggerMark);
-        }
+        await TriggerManager.Instance.StartAsync();
 
         var savedState = ConfigUtil.GetSetting("WindowState", "Normal") switch
         {
@@ -382,34 +298,27 @@ namespace EQLogParser
           _ => WindowState.Normal
         };
 
-        /*
-         * Show and the window state. This span covers up to the call that queues the first layout, not the layout itself: a freeze that
-         * reports "in progress nothing" just after app.firstshow finished is the main window's first paint, and would be instrumented in
-         * the render pass rather than guessed at from here.
-         */
-        PerfCounters.Run(FirstShowId, () =>
+        /* Show and the window state - this queues the first layout; the layout itself is WPF's, not this call's. */
+        if (savedState != WindowState.Minimized || !ConfigUtil.IfSet("HideWindowOnMinimize"))
         {
-          if (savedState != WindowState.Minimized || !ConfigUtil.IfSet("HideWindowOnMinimize"))
+          main.Show();
+        }
+
+        if (ConfigUtil.IfSet("StartWithWindowMinimized"))
+        {
+          if (savedState != WindowState.Minimized)
           {
-            main.Show();
+            LastWindowState = savedState;
           }
 
-          if (ConfigUtil.IfSet("StartWithWindowMinimized"))
-          {
-            if (savedState != WindowState.Minimized)
-            {
-              LastWindowState = savedState;
-            }
+          main.WindowState = WindowState.Minimized;
+        }
+        else
+        {
+          main.WindowState = savedState;
+        }
 
-            main.WindowState = WindowState.Minimized;
-          }
-          else
-          {
-            main.WindowState = savedState;
-          }
-
-          main.UpdateWindowBorder();
-        });
+        main.UpdateWindowBorder();
 
         await Task.Delay(350);
         MainActions.FireWindowStateChanged(main.WindowState);
@@ -505,54 +414,105 @@ namespace EQLogParser
       main.Top = primary.Top + ((primary.Height - main.Height) / 2);
     }
 
+    // Mark recoverable exceptions handled before reporting. Even the Trace fallback must not escape these last-resort handlers.
+    // docs/DesignNotes.md → "Nothing escapes a thread that has no net, and a fault speaks once".
     private void DomainUnhandledException(object sender, UnhandledExceptionEventArgs ex)
     {
-      if (ex.ExceptionObject is Exception exception)
+      // Nothing here can stop the termination — that is what IsTerminating means — so the whole job is saying something before the process goes,
+      // on whatever thread faulted. Touching the splash from a non-UI thread throws, hence its own arm.
+      try
       {
-        Log.Error($"DomainUnhandledException: {exception.Message}");
-        LogDetails(exception);
+        if (ex.ExceptionObject is Exception exception)
+        {
+          Log.Error($"DomainUnhandledException: {exception.Message}");
+          LogDetails(exception);
+        }
       }
-      _splash?.SetErrorState();
+      catch (Exception reporting)
+      {
+        ThreadBoundary.TraceFailure("Could not write the terminating exception to the log", reporting);
+      }
+
+      try
+      {
+        _splash?.SetErrorState();
+      }
+      catch (Exception splash)
+      {
+        ThreadBoundary.TraceFailure("Could not mark the splash window failed", splash);
+      }
     }
 
     private void AppDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs ex)
     {
-      Log.Error($"AppDispatcherUnhandledException: {ex.Exception.Message}");
-      LogDetails(ex.Exception);
-      // Prevents application from closing
+      // First, because it is the line that keeps the window open: if reporting this exception goes wrong, the application still survives it.
+      // Prevents application from closing.
       ex.Handled = true;
-      _splash?.SetErrorState();
+
+      try
+      {
+        Log.Error($"AppDispatcherUnhandledException: {ex.Exception.Message}");
+        LogDetails(ex.Exception);
+      }
+      catch (Exception reporting)
+      {
+        ThreadBoundary.TraceFailure("Could not write the dispatcher exception to the log", reporting);
+      }
+
+      try
+      {
+        _splash?.SetErrorState();
+      }
+      catch (Exception splash)
+      {
+        ThreadBoundary.TraceFailure("Could not mark the splash window failed", splash);
+      }
     }
 
     private void TaskSchedulerUnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs ex)
     {
-      if (ex.Exception.InnerException is Exception { } inner)
+      // Observed before anything is printed: that marking is what stops the runtime escalating this later, and a logging fault must not cost it.
+      ex.SetObserved();
+
+      try
       {
-        if (inner.StackTrace?.Contains("EditControl") == true && inner.Message?.StartsWith("Index", StringComparison.OrdinalIgnoreCase) == true)
+        if (ex.Exception.InnerException is Exception { } inner
+          && inner.StackTrace?.Contains("EditControl") == true
+          && inner.Message?.StartsWith("Index", StringComparison.OrdinalIgnoreCase) == true)
         {
-          // Ignore EditControl index out of range exceptions
-          // May be fixed in Syncfusion updates
+          // Ignore the known EditControl index failure after marking the task observed.
           return;
         }
+
+        Log.Error($"TaskSchedulerUnobservedTaskException: {ex.Exception.Message}");
+        LogDetails(ex.Exception);
+      }
+      catch (Exception reporting)
+      {
+        ThreadBoundary.TraceFailure("Could not write the unobserved task exception to the log", reporting);
       }
 
-      Log.Error($"TaskSchedulerUnobservedTaskException: {ex.Exception.Message}");
-      LogDetails(ex.Exception);
-      ex.SetObserved();
-      _splash?.SetErrorState();
+      try
+      {
+        _splash?.SetErrorState();
+      }
+      catch (Exception splash)
+      {
+        ThreadBoundary.TraceFailure("Could not mark the splash window failed", splash);
+      }
     }
 
     private static void LogDetails(Exception ex)
     {
       Log.Error($"Thread ID: {Environment.CurrentManagedThreadId}");
       Log.Error($"Thread Name: {System.Threading.Thread.CurrentThread.Name}");
-      Log.Error(ex.StackTrace);
+      Log.Error(ex.StackTrace ?? "<no stack captured>");
 
       var inner = ex.InnerException;
       while (inner != null)
       {
         Log.Error($"Inner Exception: {inner.Message}");
-        Log.Error(inner.StackTrace);
+        Log.Error(inner.StackTrace ?? "<no stack captured>");
         inner = inner.InnerException;
       }
     }

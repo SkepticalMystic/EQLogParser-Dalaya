@@ -1,4 +1,6 @@
 using log4net;
+using Syncfusion.Licensing;
+using Syncfusion.UI.Xaml.Grid;
 using Syncfusion.Windows.Tools.Controls;
 using System;
 using System.Collections.Generic;
@@ -11,6 +13,26 @@ namespace EQLogParser
   internal static class SyncFusionUtil
   {
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
+
+    // The one home for the Syncfusion license key. The app (App..ctor) and the test host (Wpf.Test's
+    // [AssemblyInitialize]) both call LoadLicense instead of touching SyncfusionLicenseProvider directly, so
+    // however this constant is managed (committed or local-only) applies to both identically. An empty key is the
+    // vendor's own no-op (RegisterLicense returns on IsNullOrEmpty), so a fresh clone runs keyless everywhere -
+    // and Wpf.Test keeps its IsLicenseExceptionShown guard for exactly that state.
+    // Dalaya: the key is local-only (gitignored SyncfusionKey.cs behind the SYNCFUSION_KEY define) or comes from the
+    // SYNCFUSION_LICENSE_KEY environment variable, so a fresh clone still runs keyless.
+    private static string GetLicenseKey()
+    {
+#if SYNCFUSION_KEY
+      return SyncfusionKeyResource.Key;
+#else
+      return Environment.GetEnvironmentVariable("SYNCFUSION_LICENSE_KEY") ?? string.Empty;
+#endif
+    }
+
+    internal static void LoadLicense() => SyncfusionLicenseProvider.RegisterLicense(GetLicenseKey());
+
+    internal static void ConfigureFrozenCellAnimations(SfGridBase grid) => FrozenCellAnimations.Configure(grid);
 
     internal static void AddDocument(DockingManager dockSite, Type type, string name, string title, bool show = false)
     {
@@ -56,31 +78,40 @@ namespace EQLogParser
       DockingManager.SetDesiredWidthInFloatingMode(window, size);
     }
 
+    /*
+     * Show or hide a window from its menu item. Two properties the old shape got wrong for the edge panes.
+     *
+     * SHOW WHENEVER IT IS NOT ON SCREEN, not "when its state is Hidden". A window docked in a tab group behind another tab
+     * is not visible either, and under the old test its menu item HID it (state was already Dock), so a click on
+     * "Pet Owners" while its group showed something else made it disappear. "Not visible" is what the operator means.
+     *
+     * COME BACK THE WAY IT WENT AWAY. The Document/Dock ladder in ShowStateFor is for windows that live in the middle of the
+     * layout; a pane whose markup says SideInDockedMode=Right (the identity strip: Identity Table) has to
+     * return auto-hidden, because SetState(Dock) on it yanks the pane out of its strip and drops it over the tables - the
+     * exact relocation an operator never asked for and cannot undo from this menu.
+     */
     internal static void ToggleWindow(DockingManager dockSite, string name, bool force = false)
     {
       var opened = GetOpenWindows(dockSite);
       if (opened.TryGetValue(name, out var control))
       {
-        if (DockingManager.GetState(control) == DockState.Hidden || force)
+        if (force || DockingManager.GetState(control) == DockState.Hidden || !control.IsVisible)
         {
-          if (DockingManager.GetCanDocument(control))
+          var showState = ShowStateFor(control);
+          if (showState == DockState.Hidden)
           {
-            DockingManager.SetState(control, DockState.Document);
-          }
-          else if (DockingManager.GetCanDock(control))
-          {
-            DockingManager.SetState(control, DockState.Dock);
-          }
-          else if (DockingManager.GetCanFloat(control))
-          {
-            DockingManager.SetState(control, DockState.Float);
+            // A menu click that could not place the window is worth a Warn (the operator saw nothing happen), but say what the state was:
+            // ShowStateFor answered Hidden, which means neither visible nor dockable-by-rule for this pane.
+            Log.Warn($"dock: no show state for {name} - the click could not place the window");
           }
           else
           {
-            Log.Warn("Can not determine ControlControl state for: " + name);
+            // Debug: which shape a click chose, per window. Docking placement is invisible in the log otherwise and this is the
+            // one door that moves a window at all, so the line stays useful - just not as news in a player's file.
+            Log.Debug($"dock: {name} shown as {showState}");
+            DockingManager.SetState(control, showState);
+            dockSite.ActivateWindow(name);
           }
-
-          dockSite.ActivateWindow(name);
         }
         else
         {
@@ -92,6 +123,32 @@ namespace EQLogParser
           DockingManager.SetState(control, DockState.Hidden);
         }
       }
+    }
+
+    /*
+     * Which state a hidden window goes back to. Its own method because it is the whole policy of "show or hide, never
+     * relocate", and it reads only attached properties, so a test can ask it about a ContentControl without building a
+     * docking layout (which needs a realized DockingManager and therefore a live window).
+     *
+     * A STRIP PANE comes back auto-hidden, and a strip pane is a window that declares BOTH an edge side and that it cannot be
+     * a document - which is exactly how the XAML writes the identity strip (SideInDockedMode="Right" plus CanDocument="False",
+     * every one of them). The side alone is NOT that declaration: SideInDockedMode is also a property the docking layout itself
+     * reports, so a window last sitting against an edge when the layout was saved comes back from dockSite.xml wearing that side,
+     * and a chart asked "open in the tab container" would slide out of a strip instead. Document-ness answers first because it is
+     * the one property here that only markup sets: AddDocument says true for the middle windows, CanDocument="False" marks the
+     * strips, nothing else touches either.
+     */
+    internal static DockState ShowStateFor(ContentControl window)
+    {
+      var canDocument = DockingManager.GetCanDocument(window);
+      var side = DockingManager.GetSideInDockedMode(window);
+      if (!canDocument && side is DockSide.Left or DockSide.Right or DockSide.Top or DockSide.Bottom) return DockState.AutoHidden;
+      if (canDocument) return DockState.Document;
+      if (DockingManager.GetCanDock(window)) return DockState.Dock;
+      if (DockingManager.GetCanFloat(window)) return DockState.Float;
+
+      // Nothing to show: reported back as Hidden so the caller warns instead of putting a window somewhere arbitrary.
+      return DockState.Hidden;
     }
 
     // This is where closing summary tables and line charts will get disposed
@@ -145,14 +202,14 @@ namespace EQLogParser
           }
           catch (Exception ex)
           {
-            Log.Debug(ex);
+            Log.Debug("Docking state operation failed", ex);
           }
 
           disposable.Dispose();
         }
         catch (Exception e)
         {
-          Log.Debug(e);
+          Log.Debug("Docking window toggle failed", e);
         }
       }
       else if (window?.Content is IDocumentContent doc)
@@ -195,6 +252,14 @@ namespace EQLogParser
       var control = new ContentControl { Name = name };
       control.Content = Activator.CreateInstance(type);
       DockingManager.SetHeader(control, title);
+      // Say out loud what the next two lines mean. This is every window the app opens at runtime - the charts, timelines, hit
+      // frequency and death log from the summary toolbars, and the whole AddDocument fleet - and it asks for Document while
+      // turning CanDock OFF. Left unstated, document-ness is whatever the control defaults to, so both halves of "open this
+      // window" could miss: SetState here can be coerced away from a shape the window has no permission for, and a later menu
+      // show falls through CanDock to Float. The field report was charts opening as separate popup windows and one docked on
+      // the left instead of in the tab container. CanDocument is the property markup answers truthfully about (the XAML panes
+      // set it False), unlike SideInDockedMode, which a restored layout rewrites - see ShowStateFor.
+      DockingManager.SetCanDocument(control, true);
       DockingManager.SetState(control, DockState.Document);
       DockingManager.SetCanDock(control, false);
       dockSite.Children.Add(control);

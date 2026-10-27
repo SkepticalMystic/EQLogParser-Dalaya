@@ -6,7 +6,6 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.Dynamic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -37,33 +36,30 @@ namespace EQLogParser
     internal static event Action<PlayerStatsSelectionChangedEventArgs> EventsTankingSelectionChanged;
     internal static readonly HttpClient TheHttpClient = new();
 
-    private const string PetsListTitle = "Verified Pets";
-    private const string PlayerListTitle = "Verified Players";
-    private const string PetOwnersTitle = "Pet Owners";
-    public static readonly ObservableCollection<dynamic> VerifiedPlayersView = [];
-    public static readonly ObservableCollection<dynamic> VerifiedPetsView = [];
+    /*
+     * The class list every class dropdown offers — here, in the Identity Table's cell editor, and in the summary panes' menus.
+     * It is a plain List that is FILLED ONCE at startup (InitClassList) and then only read: the collections this file used to
+     * carry beside it (Verified Players, Verified Pets, Pet Owners) were UI-side copies of identity state, sorted one insert per
+     * registry sighting on the UI thread, and they went stale the moment a verdict moved. The identity pane's census is the list now.
+     */
     public static readonly List<string> ClassList = [];
-    public static readonly ObservableCollection<PetMapping> PetPlayersView = [];
-    private static readonly object VerifiedPlayersViewLock = new();
-    private static readonly object VerifiedPetsViewLock = new();
-    private static readonly object PetPlayersViewLock = new();
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     private static readonly JsonSerializerOptions DiscordSerializationOptions = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static bool _isDone;
     private static MainWindow _mainWindow;
 
-    static MainActions()
-    {
-      BindingOperations.EnableCollectionSynchronization(VerifiedPlayersView, VerifiedPlayersViewLock);
-      BindingOperations.EnableCollectionSynchronization(VerifiedPetsView, VerifiedPetsViewLock);
-      BindingOperations.EnableCollectionSynchronization(PetPlayersView, PetPlayersViewLock);
-    }
-
     internal static void AddAndCopyDamageParse(CombinedStats combined, List<PlayerStats> selected) => _mainWindow?.AddAndCopyDamageParse(combined, selected);
     internal static void AddAndCopyTankParse(CombinedStats combined, List<PlayerStats> selected) => _mainWindow?.AddAndCopyTankParse(combined, selected);
     internal static void CopyToEqClick(string label) => _mainWindow?.CopyToEqClick(label);
-    internal static void CloseDamageOverlay(bool reopen) => _mainWindow?.CloseDamageOverlay(reopen);
+    internal static void ClearAllFights() => _mainWindow?.ClearAllFights();
+    internal static void CloseDamageOverlay(bool reopen, DamageOverlayWindow expected = null) =>
+      _mainWindow?.CloseDamageOverlay(reopen, expected);
+    internal static void DamageOverlayClosed(DamageOverlayWindow window) => _mainWindow?.DamageOverlayClosed(window);
     internal static List<Fight> GetFights(bool selected) => _mainWindow?.GetFights(selected);
+
+    // The scoped variant the death viewer wants - see MainWindow.GetFightsOverlapping for the rule.
+    internal static List<Fight> GetFightsOverlapping(double fromT, double toT) =>
+      _mainWindow?.GetFightsOverlapping(fromT, toT) ?? [];
     internal static void FireChartOpened(string name) => EventsChartOpened?.Invoke(name);
     internal static void FireDamageSelectionChanged(PlayerStatsSelectionChangedEventArgs args) => EventsDamageSelectionChanged?.Invoke(args);
     internal static void FireTankingSelectionChanged(PlayerStatsSelectionChangedEventArgs args) => EventsTankingSelectionChanged?.Invoke(args);
@@ -263,150 +259,24 @@ namespace EQLogParser
       }
     }
 
-    // ---- Player / Pet UI helpers ----
-
-    // should already run on the UI thread
-    internal static void Clear(ContentControl petsWindow, ContentControl playersWindow, ContentControl petMappingWindow)
-    {
-      PetPlayersView.Clear();
-      VerifiedPetsView.Clear();
-      VerifiedPlayersView.Clear();
-
-      var entry = new ExpandoObject() as dynamic;
-      entry.Name = Labels.Unassigned;
-      VerifiedPlayersView.Add(entry);
-      DockingManager.SetHeader(petsWindow, $"{PetsListTitle} ({VerifiedPetsView.Count})");
-      DockingManager.SetHeader(playersWindow, $"{PlayerListTitle} ({VerifiedPlayersView.Count})");
-      DockingManager.SetHeader(petMappingWindow, $"{PetOwnersTitle} ({PetPlayersView.Count})");
-    }
-
-    // should already run on the UI thread
-    internal static void InitPetOwners(MainWindow main, ContentControl petMappingWindow)
-    {
-      PlayerRegistry.Instance.EventsNewPetMapping += async (mapping) =>
-      {
-        await UiUtil.InvokeAsync(() =>
-        {
-          InsertPetMapping(mapping);
-          DockingManager.SetHeader(petMappingWindow, $"{PetOwnersTitle} ({PetPlayersView.Count})");
-        }, DispatcherPriority.DataBind);
-
-        main.CheckComputeStats();
-      };
-    }
-
-    // should already run on the UI thread
-    internal static void InitVerifiedPlayers(ContentControl playersWindow, ContentControl petMappingWindow)
+    /*
+     * The Player/Pet UI helper region is gone (2026-10-09): it was six methods whose only job was keeping three window-side
+     * COPIES of identity state in sorted order — Verified Players, Verified Pets and Pet Owners — one Dispatcher post per registry
+     * sighting (`EventsNewVerifiedPlayer`/`EventsNewVerifiedPet`/`EventsNewPetMapping`, each inserting into a sorted
+     * ObservableCollection and rewriting its dock header), plus two bulk fills at log open and a clear at close. The panes are
+     * retired shells now, and the state they copied is answered in one place: the Identity Table's census (which the derive
+     * rebuilds, so it cannot go stale) carries the verdict, the class AND the owner column.
+     *
+     * What survived, and why: `ClassList` below (game data, not identity state); `PlayerRegistry.EventsNewVerifiedPlayer`,
+     * `EventsNewVerifiedPet` and the two removal events (the derivation subscribes — CombatCapture turns a sighting into an
+     * IdentityEvent — so they are not UI plumbing); and `EventsNewPetMapping`'s declaration is DELETED with its only subscriber,
+     * because nothing else listens for a learned pair.
+     */
+    internal static void InitClassList()
     {
       ClassList.Clear();
       ClassList.Add("");
       ClassList.AddRange(EQDataStore.Instance.GetClassList());
-      PlayerRegistry.Instance.EventsNewVerifiedPlayer += async (name) =>
-      {
-        await UiUtil.InvokeAsync(() =>
-        {
-          UiUtil.InsertNameIntoSortedList(name, VerifiedPlayersView, true);
-          DockingManager.SetHeader(playersWindow, $"{PlayerListTitle} ({VerifiedPlayersView.Count})");
-        }, DispatcherPriority.DataBind);
-      };
-
-      PlayerRegistry.Instance.EventsUpdateDefaultPlayerClass += async (mapping) =>
-      {
-        await UiUtil.InvokeAsync(() =>
-        {
-          var entry = new ExpandoObject() as dynamic;
-          entry.Name = mapping.Player;
-          int index = VerifiedPlayersView.ToList().BinarySearch(entry, UiUtil.TheSortableNameComparer);
-          if (index >= 0)
-          {
-            VerifiedPlayersView[index].PlayerClass = mapping.ClassName;
-          }
-        }, DispatcherPriority.DataBind);
-      };
-
-      PlayerRegistry.Instance.EventsRemoveVerifiedPlayer += async (name) =>
-      {
-        await UiUtil.InvokeAsync(() =>
-        {
-          var found = VerifiedPlayersView.FirstOrDefault(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-          if (found != null)
-          {
-            VerifiedPlayersView.Remove(found);
-            DockingManager.SetHeader(playersWindow, $"{PlayerListTitle} ({VerifiedPlayersView.Count})");
-
-            var existing = PetPlayersView.FirstOrDefault(item => item.Owner.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (existing != null)
-            {
-              PetPlayersView.Remove(existing);
-              DockingManager.SetHeader(petMappingWindow, $"{PetOwnersTitle} ({PetPlayersView.Count})");
-            }
-
-            _mainWindow?.CheckComputeStats();
-          }
-        }, DispatcherPriority.DataBind);
-      };
-    }
-
-    internal static void InitVerifiedPets(MainWindow main, ContentControl petsWindow, ContentControl petMappingWindow)
-    {
-      PlayerRegistry.Instance.EventsNewVerifiedPet += (name) => main.Dispatcher.InvokeAsync(async () =>
-      {
-        await UiUtil.InvokeAsync(() =>
-        {
-          UiUtil.InsertNameIntoSortedList(name, VerifiedPetsView);
-          DockingManager.SetHeader(petsWindow, $"{PetsListTitle} ({VerifiedPetsView.Count})");
-        }, DispatcherPriority.DataBind);
-      });
-
-      PlayerRegistry.Instance.EventsRemoveVerifiedPet += async (name) =>
-      {
-        await UiUtil.InvokeAsync(() =>
-        {
-          var found = VerifiedPetsView.FirstOrDefault(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-          if (found != null)
-          {
-            VerifiedPetsView.Remove(found);
-            DockingManager.SetHeader(petsWindow, $"{PetsListTitle} ({VerifiedPetsView.Count})");
-
-            var existing = PetPlayersView.FirstOrDefault(item => item.Pet.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (existing != null)
-            {
-              PetPlayersView.Remove(existing);
-              DockingManager.SetHeader(petMappingWindow, $"{PetOwnersTitle} ({PetPlayersView.Count})");
-            }
-
-            main.CheckComputeStats();
-          }
-        }, DispatcherPriority.DataBind);
-      };
-    }
-
-    // keep this on UI thread
-    internal static void LoadVerified(ContentControl playersWindow, ContentControl petsWindow, List<string> players, List<string> pets)
-    {
-      UpdateWindow(VerifiedPlayersView, playersWindow, players, PlayerListTitle, true);
-      UpdateWindow(VerifiedPetsView, petsWindow, pets, PetsListTitle, false);
-
-      static void UpdateWindow(ObservableCollection<dynamic> view, ContentControl window, List<string> names, string title, bool isPlayer)
-      {
-        foreach (var name in names)
-        {
-          UiUtil.InsertNameIntoSortedList(name, view, isPlayer);
-        }
-
-        DockingManager.SetHeader(window, $"{title} ({view.Count})");
-      }
-    }
-
-    // keep this on UI thread
-    internal static void LoadPetOwners(ContentControl petMappingWindow, List<PetMapping> mappings)
-    {
-      foreach (var mapping in mappings)
-      {
-        InsertPetMapping(mapping);
-      }
-
-      DockingManager.SetHeader(petMappingWindow, $"{PetOwnersTitle} ({PetPlayersView.Count})");
     }
 
     internal static void FireDamageSummaryOptionsChanged(string option) => EventsDamageSummaryOptionsChanged?.Invoke(option);
@@ -639,7 +509,7 @@ namespace EQLogParser
             // stray Fight entries on re-parse.
             if (defenderNames != null)
             {
-              var damageRecord = DamageLineParser.Instance.ParseLine(action);
+              var damageRecord = DamageLineParser.ParseLine(action);
               if (damageRecord != null && !defenderNames.Contains(damageRecord.Defender))
               {
                 continue;
@@ -760,6 +630,85 @@ namespace EQLogParser
       dialog.ShowDialog();
     }
 
+    // Selected fact membership and frozen identity travel to the worker; no board records are materialized.
+    internal static void ExportWorkbook(DerivedSnapshot snapshot, IReadOnlyList<DerivedFight> fights, string customTitle)
+    {
+      var engine = DeriveEngine.Active;
+      if (engine is null || snapshot?.Facts is null)
+      {
+        new MessageWindow("No Parsed Log Opened. Nothing to Export.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
+        return;
+      }
+
+      var fileName = $"eqlog_{ConfigUtil.PlayerName}_{ConfigUtil.ServerName}-detailed.xlsx";
+      var pickedFile = FileDialogUtil.SaveFile(GetOwner(), null, "detailed fight export", "Excel Workbook (*.xlsx)|*.xlsx",
+        string.Join("", fileName.Split(Path.GetInvalidFileNameChars())));
+      if (pickedFile == null) return;
+
+      var facts = snapshot.Facts;
+      var heals = snapshot.Heals;
+      var localPlayer = ConfigUtil.PlayerName ?? string.Empty;
+      var eventNames = string.Join(", ", fights.Select(f => f.Name).Distinct().Take(4));
+      if (fights.Select(f => f.Name).Distinct().Count() > 4) eventNames += " \u2026";
+
+      var title = string.IsNullOrWhiteSpace(customTitle) ? eventNames : customTitle;
+      var sourceFile = AppSettings.CurrentLogFile ?? string.Empty;
+
+      var dialog = new MessageWindow($"Saving {fights.Count} Selected Fights to Excel.", Resource.FILEMENU_SAVE_FIGHTS,
+        MessageWindow.IconType.Save);
+      string resultMessage = null;
+
+      // Written beside its target under a temporary name, then moved: the chosen path is replaced only by a COMPLETE
+      // package, so a throw halfway through no longer leaves a half-written .xlsx sitting where the operator clicked.
+      var tempFile = pickedFile + "." + Guid.NewGuid().ToString("N") + ".eqlogtmp";
+
+      Task.Delay(150).ContinueWith(_ =>
+      {
+        try
+        {
+          // Selection copying can be large too; preparation and writing both stay off the dispatcher.
+          var options = engine.PrepareExport(snapshot, fights, title, sourceFile, localPlayer);
+          if (options is null)
+          {
+            resultMessage = "Export canceled because the active log changed. "
+              + "Select fights in the current log and try again.";
+            return;
+          }
+          var summary = CaptureExport.Write(tempFile, facts, heals, options);
+          File.Move(tempFile, pickedFile, true);
+          Log.Info($"detailed export: {summary} to {pickedFile}");
+        }
+        catch (Exception ex)
+        {
+          Log.Error(ex);
+          resultMessage = "Problem saving workbook. Check Error Log for details.";
+        }
+        finally
+        {
+          try
+          {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+          }
+          catch (Exception ex)
+          {
+            Log.Debug($"detailed export: temp file left behind: {ex.Message}");
+          }
+
+          UiUtil.InvokeAsync(() =>
+          {
+            dialog.Close();
+            if (resultMessage is not null)
+            {
+              new MessageWindow(resultMessage, Resource.FILEMENU_SAVE_FIGHTS,
+                MessageWindow.IconType.Warn).ShowDialog();
+            }
+          });
+        }
+      }, TaskScheduler.Default);
+
+      dialog.ShowDialog();
+    }
+
     internal static void ExportAsHtml(Dictionary<string, SummaryTable> tables)
     {
       try
@@ -822,23 +771,6 @@ namespace EQLogParser
       if (fileAppender is not null)
       {
         OpenFileWithDefault("\"" + fileAppender.File + "\"");
-      }
-    }
-
-    private static void InsertPetMapping(PetMapping mapping)
-    {
-      var existing = PetPlayersView.FirstOrDefault(item => item.Pet.Equals(mapping.Pet, StringComparison.OrdinalIgnoreCase));
-      if (existing != null)
-      {
-        if (existing.Owner != mapping.Owner)
-        {
-          PetPlayersView.Remove(existing);
-          UiUtil.InsertPetMappingIntoSortedList(mapping, PetPlayersView);
-        }
-      }
-      else
-      {
-        UiUtil.InsertPetMappingIntoSortedList(mapping, PetPlayersView);
       }
     }
   }

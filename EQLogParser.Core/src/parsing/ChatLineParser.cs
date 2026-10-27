@@ -1,5 +1,4 @@
-using log4net;
-using System.Reflection;
+using System.Buffers;
 
 namespace EQLogParser
 {
@@ -45,34 +44,46 @@ namespace EQLogParser
 
   public static class ChatLineParser
   {
-    private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
+        /*
+         * One ordinal scan for the whole gate. This list IS the rejection condition, copied from the chain of eight IndexOf calls it replaces: a line
+         * matching nothing is not chat and falls through, and one matching anything still goes to CheckOtherCriteria. Keep that rule: every shape
+         * CheckOtherCriteria recognises must appear here too, or the gate eats real chat. Worth doing because this question is asked of every line and
+         * combat lines used to pay eight scans to reach "no".
+         */
+    private static readonly SearchValues<string> ChatMarkers = SearchValues.Create(
+      // " auction" also covers " auctions", so the longer marker would be dead weight.
+      [" says", " tells ", " told ", " shouts", " auction", " -> ", "'My leader is"],
+      StringComparison.Ordinal);
 
     public static ChatType ParseChatType(string action)
     {
-      if (!string.IsNullOrEmpty(action))
+      if (string.IsNullOrEmpty(action) || action.Length < 5)
       {
-        try
-        {
-          var span = action.AsSpan();
-          return span.StartsWith("You ") ? CheckYouCriteria(span) : CheckOtherCriteria(span);
-        }
-        catch (Exception ex)
-        {
-          // Every other line parser (Damage/Healing/Misc/Cast) guards itself the same way —
-          // this one didn't, and an edge case (an EQ client "You told <word>, ..." bounce
-          // where <word> contains punctuation before any separator) took down LogProcessor's
-          // whole background consumer task. See LogProcessorTest for the resulting hang.
-          Log.Error($"Error parsing chat line: {action}", ex);
-        }
+        return null;
       }
 
-      return null;
+      var span = action.AsSpan();
+
+      // Quick prefix check for common chat patterns before expensive scanning
+      if (span.StartsWith("You "))
+      {
+        return CheckYouCriteria(span);
+      }
+
+      // Fast path: no marker of any kind means this cannot be chat, so do not scan for a sender at all.
+      if (span.IndexOfAny(ChatMarkers) == -1)
+      {
+        return null;
+      }
+
+      return CheckOtherCriteria(span);
     }
 
     public static ChatType CheckOtherCriteria(ReadOnlySpan<char> span)
     {
       var origSpan = span;
-      if (MatchAnyPlayer(span, out var sender) is var end && end == -1)
+      var end = MatchAnyPlayer(span, out var sender);
+      if (end == -1)
       {
         return null;
       }
@@ -170,9 +181,10 @@ namespace EQLogParser
           if (start.EndsWith("'My leader is") && start.Length > "'My leader is".Length)
           {
             start = start[..^" 'My leader is".Length];
-            if (start.EndsWith(" says") && start.LastIndexOf(' ') is var last and > -1)
+            var verb = start.EndsWith(" says,") ? " says," : " says";
+            if (start.EndsWith(verb) && start.Length > verb.Length)
             {
-              sender = start[..last].ToString();
+              sender = start[..^verb.Length].ToString();
               return new ChatType(ChatChannels.Say, sender, 27 + start.Length + 2);
             }
           }
@@ -180,6 +192,28 @@ namespace EQLogParser
       }
 
       return null;
+    }
+
+    // Live, older and EMU chat differ in commas, periods and whether TextStart includes the opening quote.
+    // Strip chat delimiters independently of sentence punctuation; this recognises an owner, not a pet verdict.
+    // docs/DesignNotes.md → "A summon's own sentence about its master".
+    internal static bool TryPetLeaderOwner(ChatType chat, out string owner)
+    {
+      owner = null;
+      if (chat?.Text is not { Length: > 0 } text || chat.TextStart < 0 || chat.TextStart >= text.Length) return false;
+
+      var body = text.AsSpan(chat.TextStart).TrimStart(" '");
+      const string Marker = "My leader is ";
+      if (!body.StartsWith(Marker, StringComparison.OrdinalIgnoreCase)) return false;
+
+      var rest = body[Marker.Length..].Trim().TrimEnd('\'').TrimEnd();
+      var dot = rest.IndexOf('.');
+      if (dot >= 0) rest = rest[..dot];
+      rest = rest.Trim();
+      if (rest.Length is < 2 or > 64) return false;
+
+      owner = rest.ToString();
+      return true;
     }
 
     public static ChatType CheckYouCriteria(ReadOnlySpan<char> span)
@@ -323,8 +357,9 @@ namespace EQLogParser
 
         if (span[i] == '\'')
         {
-          // No whitespace/comma seen before the quote (e.g. a receiver-less bounce like
-          // "You told I'm, 'I'm is not online at this time'") — not a name we can extract.
+          // Dalaya: no whitespace/comma seen before the quote (a receiver-less bounce like
+          // "You told I'm, 'I'm is not online at this time'") is not a name we can extract.
+          // Slicing with wsIndex == -1 threw and took down the log pipeline's consumer task.
           if (wsIndex == -1)
           {
             return -1;

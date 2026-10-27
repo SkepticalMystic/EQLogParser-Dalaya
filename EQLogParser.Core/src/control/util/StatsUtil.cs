@@ -1,7 +1,5 @@
-using log4net;
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -18,8 +16,6 @@ namespace EQLogParser
     internal const int SpecialOffset = 15;
     internal const int DeathOffset = 15;
 
-    private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
-
     private static readonly ConcurrentDictionary<string, byte> RegularMeleeTypes = new(new Dictionary<string, byte>
     {
       { "Bites", 1 }, { "Claws", 1 }, { "Crushes", 1 }, { "Pierces", 1 }, { "Punches", 1 }, { "Slashes", 1 }
@@ -30,7 +26,7 @@ namespace EQLogParser
       return record.Type is Labels.Melee or Labels.Miss or Labels.Parry or Labels.Dodge or Labels.Block or Labels.Invulnerable or Labels.Riposte or Labels.Absorb;
     }
 
-    internal static bool CheckNewFrame(Dictionary<string, double> prevPlayerTimes, string name, double beginTime)
+    internal static bool CheckNewFrame<T>(Dictionary<T, double> prevPlayerTimes, T name, double beginTime) where T : notnull
     {
       if (!prevPlayerTimes.TryGetValue(name, out var prevTime))
       {
@@ -79,21 +75,57 @@ namespace EQLogParser
       };
     }
 
-    internal static PlayerSubStats CreatePlayerSubStats(ICollection<PlayerSubStats> individualStats, string subType, string type)
+    /*
+     * Find (or create) one row of a player's per-spell breakdown, in O(1).
+     *
+     * This used to `lock` the list and SCAN it with a string compare per entry, on EVERY record: a raider with 60 spell keys
+     * paid up to 60 comparisons per swing, which is where a large slice of the damage board's walk lived. The map that
+     * replaces the scan lives beside the list it indexes and is an ACCELERATOR only — the published order stays the list's,
+     * and nothing adds to these lists except through here (grep `.SubStats.Add`), so one insert per key is all a map ever
+     * sees. Callers reach it through PlayerStats.SubStatOf / SubStat2Of and PlayerSubStats.SubSubStatOf, which is what keeps
+     * a list from being paired with another list's map.
+     *
+     * Keyed by `CreateRecordKey`, i.e. exactly what the scan compared: NOT by the (type, subType) pair, tempting as that is.
+     * Two pairs can fold to one key — every non-DD/DoT type returns the subtype unchanged, so ("Spell", "Foo") and
+     * ("Melee", "Foo") are the SAME row today — and a board whose sub-stat rows split differently is a different report.
+     * The price kept is the one concatenation DD/DoT rows need; the price dropped is the scan.
+     */
+    internal static PlayerSubStats SubStatLookup(ref SubStatIndex index, ICollection<PlayerSubStats> individualStats, string subType, string type)
     {
-      var key = CreateRecordKey(type, subType);
-      PlayerSubStats stats;
-
       lock (individualStats)
       {
-        stats = individualStats.FirstOrDefault(indStats => indStats.Key == key);
-        if (stats == null)
-        {
-          stats = new PlayerSubStats { ClassName = "", Name = string.Intern(subType ?? string.Empty), Type = string.Intern(type ?? string.Empty), Key = key };
-          individualStats.Add(stats);
-        }
-      }
+        index ??= new SubStatIndex();
 
+        /*
+         * The pair the caller already holds is tried first, so a repeat sighting never pays for the key string. This is not a second
+         * rule about which row a record belongs to: entries land here only as the result of the key lookup below, so folding pairs
+         * (("Melee","Foo") and ("Spell","Foo") are one row today) happens exactly where it always did.
+         */
+        var pair = (type, subType);
+        if (index.ByPair is not null && index.ByPair.TryGetValue(pair, out var fast)) return fast;
+
+        var key = CreateRecordKey(type, subType);
+
+        PlayerSubStats row;
+        if (key is null)
+        {
+          row = index.NoName ??= NewRow(individualStats, subType, type, key);
+        }
+        else if (!index.ByKey.TryGetValue(key, out row))
+        {
+          row = NewRow(individualStats, subType, type, key);
+          index.ByKey[key] = row;
+        }
+
+        (index.ByPair ??= [])[(type, subType)] = row;
+        return row;
+      }
+    }
+
+    private static PlayerSubStats NewRow(ICollection<PlayerSubStats> individualStats, string subType, string type, string key)
+    {
+      var stats = new PlayerSubStats { ClassName = "", Name = StringCache.GetOrAdd(subType), Type = StringCache.GetOrAdd(type), Key = key };
+      individualStats.Add(stats);
       return stats;
     }
 
@@ -109,6 +141,16 @@ namespace EQLogParser
 
       return key;
     }
+
+    /*
+     * The prefix a board puts in front of the fight name when its numbers cover more than one encounter. Two surfaces read the
+     * result and they do not have the same room: a summary pane has a title line to itself and spells the word out, while the
+     * damage meter's title bar shares its row with the total, DPS and seconds and asks for the shorthand
+     * (GenerateStatsOptions.ShorthandCombinedCount). The words live here because all three builders need them; which one a
+     * surface gets is asked at its own door, never guessed from the count.
+     */
+    internal static string CombinedPrefix(int fightCount, bool shorthand)
+      => fightCount > 1 ? (shorthand ? "C(" : "Combined (") + fightCount + "): " : "";
 
     internal static string FormatTitle(string targetTitle, string timeTitle, string damageTitle = "")
     {
@@ -148,6 +190,24 @@ namespace EQLogParser
 
       return result;
     }
+
+    /*
+     * A rate over an elapsed DURATION: a total divided by the seconds that produced it, rounded before it is stored as whole damage per
+     * second. Encounter DPS on every board, each builder's raid line, the meter's own raid cell and a chart series' aggregate all divide
+     * here, so a DPS cell and its raid total cannot disagree about one formula. A caller whose seconds can be zero asks first (a cast of
+     * an infinity is not a rate), as ChartSeriesBuilder.SetRates does. A fixed whole-second window takes RateOverWholeSeconds instead.
+     */
+    internal static long RatePerSecond(long total, double seconds) => (long)Math.Round(total / seconds, 2);
+
+    /*
+     * A rate over a WHOLE-NUMBER window — the six logged seconds behind meter RDPS and the charts' rolling lane — divides as integers,
+     * deliberately. Such a sum can sit past 2^53, where a double holds not every integer and rounding through one would drop units the
+     * amounts themselves still carry (ChartRollingSeriesTest.WideAmountsAreNeverRoundedThroughFloatingPoint).
+     * Truncation is part of that law rather than an oversight: the quotient stays
+     * exact, and a window holding less than one damage per logged second prints 0, which is what the RDPS section of DesignNotes requires.
+     * Nothing writes `/ 6` in place.
+     */
+    internal static long RateOverWholeSeconds(long total, int seconds) => total / seconds;
 
     internal static void UpdateMinMaxTimes(PlayerStats raidTotals, GenerateStatsOptions options, out double startTime, out double stopTime)
     {
@@ -225,16 +285,22 @@ namespace EQLogParser
       }
     }
 
-    internal static void UpdateAllStatsTimeRanges(PlayerStats stats, ConcurrentDictionary<string, TimeRange> playerTimeRanges,
+    /* Returns the span TotalSeconds was read out of (null when this name has none), so a reader that needs the same coverage - BusyTimePolicy -
+       can cut against it instead of building a second one. */
+    internal static TimeRange UpdateAllStatsTimeRanges(PlayerStats stats, ConcurrentDictionary<string, TimeRange> playerTimeRanges,
       ConcurrentDictionary<string, ConcurrentDictionary<string, TimeRange>> playerSubTimeRanges, double minTime = double.NaN, double maxTime = double.NaN)
     {
+      TimeRange covered = null;
+
       if (playerTimeRanges.TryGetValue(stats.Name, out var range))
       {
-        var filteredRange = FilterTimeRange(range, minTime, maxTime);
-        stats.TotalSeconds = filteredRange.GetTotal();
+        covered = FilterTimeRange(range, minTime, maxTime);
+        stats.TotalSeconds = covered.GetTotal();
       }
 
       UpdateSubStatsTimeRanges(stats, playerSubTimeRanges, minTime, maxTime);
+
+      return covered;
     }
 
     internal static void UpdateSubStatsTimeRanges(PlayerStats stats, ConcurrentDictionary<string, ConcurrentDictionary<string, TimeRange>> playerSubTimeRanges,
@@ -290,7 +356,19 @@ namespace EQLogParser
       }
     }
 
-    internal static void UpdateStats(PlayerSubStats stats, HitRecord record, bool newFrame = false, bool isPet = false)
+    /*
+     * Count one damage event.
+     *
+     * Damage and healing shared this routine through their common base, which cost both of them a field they
+     * cannot use and a switch they cannot land on: the labels below are damage vocabulary (Absorb, Parry,
+     * Bane), the melee and bow counters mean nothing to a heal, and OverTotal sat in every damage record for
+     * the pair. Splitting them is what lets HitRecord hold only what both kinds write; the heal half is
+     * UpdateHealStats.
+     */
+    internal static bool CountsAsDamageHit(string type) => type is not (Labels.Absorb or Labels.Block
+      or Labels.Dodge or Labels.Miss or Labels.Parry or Labels.Riposte or Labels.Invulnerable);
+
+    internal static void UpdateDamageStats(PlayerSubStats stats, DamageRecord record, bool newFrame = false, bool isPet = false)
     {
       var newMeleeHit = false;
       var parseModifiers = true;
@@ -305,7 +383,6 @@ namespace EQLogParser
           break;
         case Labels.Bane:
           stats.BaneHits++;
-          stats.Hits += 1;
           break;
         case Labels.Block:
           stats.Blocks++;
@@ -335,23 +412,17 @@ namespace EQLogParser
         case Labels.Dot:
         case Labels.Dd:
           stats.SpellHits++;
-          stats.Hits++;
-          break;
-        case Labels.Hot:
-        case Labels.Heal:
-          stats.SpellHits++;
-          stats.Hits += 1;
           break;
         case Labels.Ds:
         case Labels.Rs:
-          stats.Hits += 1;
           break;
         default:
-          stats.Hits += 1;
           stats.MeleeAttempts++;
           newMeleeHit = true;
           break;
       }
+
+      if (CountsAsDamageHit(record.Type)) stats.Hits++;
 
       if (newMeleeHit)
       {
@@ -379,25 +450,54 @@ namespace EQLogParser
 
         if (newFrame)
         {
-          stats.BestSec = Math.Max(stats.BestSec, stats.BestSecTemp);
-          stats.BestSecTemp = 0;
+          CloseBestSecond(stats);
         }
 
         stats.BestSecTemp += record.Total;
       }
 
-      if (record.OverTotal > 0)
+      // nothing is ever asked for beyond what lands: damage carries no OverTotal (HealRecord does)
+      stats.MaxPotentialHit = Math.Max(record.Total, stats.MaxPotentialHit);
+
+      // a miss can arrive with a mask on it (a riposte line reads as a miss), and its attacker did not do those things
+      if (parseModifiers && record.Type != Labels.Miss)
+      {
+        LineModifiersParser.UpdateStats(record.ModifiersMask, record.Total, stats);
+      }
+    }
+
+    /*
+     * Count one heal. Its type is Heal or HoT and nothing else (HealingLineParser writes only those), so there
+     * is no label switch to walk and no melee bookkeeping — just the amount, the overheal the line asked for,
+     * and whichever modifier bits a heal can carry (Critical, Twincast, Lucky).
+     */
+    internal static void UpdateHealStats(PlayerSubStats stats, HealRecord record)
+    {
+      stats.SpellHits++;
+      stats.Hits += 1;
+
+      if (record.Total > 0)
+      {
+        stats.Total += record.Total;
+        stats.Max = Math.Max(stats.Max, record.Total);
+        stats.Min = GetMin(stats.Min, record.Total);
+        stats.BestSecTemp += record.Total;
+      }
+
+      /*
+       * The paren is what the line ASKED for, so the overheal is the part above what landed - and it cannot be
+       * negative. EQ prints some HOT ticks with the paren below the landed amount (`… over time for -146133 (47344)
+       * hit points …`, where 146133 is what healed), and an unguarded subtraction posts a negative into Extra, which
+       * is the overheal column. HealFact.Overheal clamps the same way at the fact layer.
+       */
+      if (record.OverTotal > record.Total)
       {
         stats.Extra += record.OverTotal - record.Total;
       }
 
-      var hitPotential = record.Total + record.OverTotal;
-      stats.MaxPotentialHit = Math.Max(hitPotential, stats.MaxPotentialHit);
+      stats.MaxPotentialHit = Math.Max(record.Total + record.OverTotal, stats.MaxPotentialHit);
 
-      if (parseModifiers)
-      {
-        LineModifiersParser.UpdateStats(record, stats);
-      }
+      LineModifiersParser.UpdateStats(record.ModifiersMask, record.Total, stats);
     }
 
     internal static void MergeStats(PlayerSubStats to, PlayerSubStats from)
@@ -412,6 +512,9 @@ namespace EQLogParser
         to.Dodges += from.Dodges;
         to.Misses += from.Misses;
         to.Parries += from.Parries;
+        // Present on a record like the other outcomes (`INVULNERABLE!` parses to a hit with its own label), listed beside Blocks/Dodges/
+        // Parries here - and then absent, so an aggregated row simply kept the first source's count and lost every later one.
+        to.Invulnerable += from.Invulnerable;
         to.MeleeAttempts += from.MeleeAttempts;
         to.MeleeHits += from.MeleeHits;
         to.Total += from.Total;
@@ -434,7 +537,11 @@ namespace EQLogParser
         to.CritHits += from.CritHits;
         to.NonTwincastCritHits += from.NonTwincastCritHits;
         to.NonTwincastLuckyHits += from.NonTwincastLuckyHits;
-        to.DoubleBowHits = from.DoubleBowHits;
+        // Accumulated like every sibling, not assigned: this primitive folds N sources into one row (the damage summary's Group View and
+        // the Damage Breakdown), and an assignment here left the aggregate holding ONLY the last source's value while `BowHits` below it
+        // summed - so a group of five rangers printed a double-barb rate computed from one member's double-bow count over all five
+        // members' bow swings. Plausible, wrong, and invisible: the percentage always looked like a percentage.
+        to.DoubleBowHits += from.DoubleBowHits;
         to.FinishingHits += from.FinishingHits;
         to.FlurryHits += from.FlurryHits;
         to.HeadHits += from.HeadHits;
@@ -451,14 +558,111 @@ namespace EQLogParser
       }
     }
 
+    /*
+     * The boundary step for best-second scratch, in one place: a running second is accumulated in `BestSecTemp` and moves into `BestSec`
+     * when the frame ends. Extracted from `UpdateDamageStats` so a cell cache can close its OWN boundary (a partial row must be drained
+     * before it is folded - see `MergeStatsRecursive`) without a second copy of the rule drifting away from the walk's.
+     */
+    internal static void CloseBestSecond(PlayerSubStats stats)
+    {
+      if (stats is null)
+      {
+        return;
+      }
+
+      stats.BestSec = Math.Max(stats.BestSec, stats.BestSecTemp);
+      stats.BestSecTemp = 0;
+    }
+
+    /*
+     * Fold one PARTIAL row into another: the primitive a cell cache needs, where a refresh re-counts only what is new and hands the rest of
+     * the night over as accumulated rows (the design notes are a local working document, not in git; the durable half — the measured case
+     * against row-granularity reuse — is docs/DesignNotes.md -> "How much a whole-row cache would actually save").
+     *
+     * Three rules, each one there because the alternative is silent:
+     *
+     *   - **Children are reached through the model's own funnels** (`SubStatOf` / `SubStat2Of` / `SubSubStatOf`), never by inserting into a
+     *     list directly. That keeps the key rule (`CreateRecordKey`, where ("Spell","Foo") and ("Melee","Foo") are deliberately the SAME row)
+     *     and the per-list accelerator consistent with what a live walk would have produced. A folded row must be indistinguishable from a
+     *     counted one, or the fold becomes a second implementation of every future column.
+     *   - **Extrema fold, they do not replace** — `MergeStats` already takes Max/Min/BestSec that way; nothing below may overwrite them.
+     *   - **Nothing derived is copied.** Rates, Dps and percentages are finalize output; the caller runs finalize over the folded row, which
+     *     is exactly how Group View already orders reset -> fold -> `CalculateRates`.
+     *
+     * Requires drained best-second scratch on both sides. `BestSecTemp` holds a running second that a boundary step moves into `BestSec`, so
+     * folding an unfinished second would either lose it or count it twice - and a cell snapshot taken mid-second is exactly that. Rather than
+     * quietly ignoring the field, ask: an un-drained fold target fails here, by name, instead of printing a plausible best second.
+     *
+     * NOT covered, deliberately: `TotalSeconds` (a union of ranges the caller recomputes, as Group View does) and anything the walk LEARNS
+     * while counting - pet mapping and per-frame history are order-dependent inside a build, so a cell-based build must replay that learning
+     * over the new records or take the full-build path. See DesignNotes -> "The three preconditions behind the cell cache".
+     */
+    internal static void MergeStatsRecursive(PlayerSubStats to, PlayerSubStats from)
+    {
+      if (to is null || from is null)
+      {
+        return;
+      }
+
+      if (from.BestSecTemp != 0 || to.BestSecTemp != 0)
+      {
+        throw new InvalidOperationException($"MergeStatsRecursive needs drained best-second scratch on both rows ({to.Name}):"
+          + $" target={to.BestSecTemp}, source={from.BestSecTemp}. Close the running second before folding a partial row.");
+      }
+
+      MergeStats(to, from);
+
+      to.Ranges.Add(from.Ranges.TimeSegments);
+      to.AllRanges.Add(from.AllRanges.TimeSegments);
+
+      foreach (var child in from.SubSubStats)
+      {
+        MergeStatsRecursive(to.SubSubStatOf(child.Name, child.Type), child);
+      }
+
+      if (to is not PlayerStats target || from is not PlayerStats source)
+      {
+        return;
+      }
+
+      foreach (var child in source.SubStats)
+      {
+        MergeStatsRecursive(target.SubStatOf(child.Name, child.Type), child);
+      }
+
+      foreach (var child in source.SubStats2)
+      {
+        MergeStatsRecursive(target.SubStat2Of(child.Name, child.Type), child);
+      }
+
+      foreach (var special in source.Specials)
+      {
+        target.Specials.TryAdd(special.Key, special.Value);
+      }
+
+      foreach (var resist in source.ResistCounts)
+      {
+        var into = target.ResistCounts.GetOrAdd(resist.Key, _ => new ConcurrentDictionary<string, int>());
+        foreach (var count in resist.Value)
+        {
+          into.AddOrUpdate(count.Key, count.Value, (_, existing) => existing + count.Value);
+        }
+      }
+
+      foreach (var death in source.Deaths)
+      {
+        target.Deaths.Add(death);
+      }
+    }
+
     internal static void CalculateRates(PlayerSubStats stats, PlayerStats raidStats, PlayerStats subStats)
     {
       if (stats.Hits > 0)
       {
         stats.Potential = stats.Total + stats.Extra;
-        stats.Dps = (long)Math.Round(stats.Total / stats.TotalSeconds, 2);
-        stats.Sdps = (long)Math.Round(stats.Total / raidStats.TotalSeconds, 2);
-        stats.Pdps = (long)Math.Round(stats.Potential / stats.TotalSeconds, 2);
+        stats.Dps = RatePerSecond(stats.Total, stats.TotalSeconds);
+        stats.Sdps = RatePerSecond(stats.Total, raidStats.TotalSeconds);
+        stats.Pdps = RatePerSecond(stats.Potential, stats.TotalSeconds);
         stats.Avg = (long)Math.Round(Convert.ToDecimal(stats.Total) / stats.Hits, 2);
 
         if ((stats.CritHits - stats.LuckyHits) is var nonLucky and > 0)
@@ -530,11 +734,11 @@ namespace EQLogParser
         if (subStats is { Total: > 0 })
         {
           stats.Percent = (float)Math.Round((float)stats.Total / subStats.Total * 100, 2);
-          stats.Sdps = (long)Math.Round(stats.Total / subStats.TotalSeconds, 2);
+          stats.Sdps = RatePerSecond(stats.Total, subStats.TotalSeconds);
         }
         else if (subStats == null)
         {
-          stats.Sdps = (long)Math.Round(stats.Total / raidStats.TotalSeconds, 2);
+          stats.Sdps = RatePerSecond(stats.Total, raidStats.TotalSeconds);
         }
       }
     }
@@ -562,12 +766,19 @@ namespace EQLogParser
 
       CalculatePercentOfRaid(stats, raidTotals);
 
-      // remaining amount
-      if (stats.BestSecTemp > 0)
-      {
-        stats.BestSec = Math.Max(stats.BestSec, stats.BestSecTemp);
-        stats.BestSecTemp = 0;
-      }
+      /*
+       * The running total for the second in progress, folded into the best. It is NOT zeroed here, and that is load-bearing rather than
+       * untidiness: this routine runs when a report goes OUT, and the accumulator it drains is the one the next batch of records still has to
+       * write into. Zeroing made a publish destructive — 100 damage published, 60 more arriving in the SAME second, and the name's best second
+       * came back as 60 where one uninterrupted pass says 160 (`StatResumeTest.APublishedReportLeavesTheCurrentSecondAbleToGrow`, red against
+       * the old shape). Nothing publishes twice per build today, so nothing but that test can see it; an incremental refresh publishes on every
+       * tick, which is why the accumulator and the published report have to be different things.
+       *
+       * Leaving it alone costs nothing: folding is `Math.Max`, so re-folding the same running total is idempotent, and the day the count moves to
+       * a new second the caller's frame (`newFrame`) folds and clears it exactly as before — which `ANewSecondAfterAPublishStartsFresh` pins from
+       * the other side, because "never drain" would be as wrong as "always drain".
+       */
+      if (stats.BestSecTemp > 0) stats.BestSec = Math.Max(stats.BestSec, stats.BestSecTemp);
 
       // handle sub stats
       if (stats is PlayerStats playerStats)
@@ -604,8 +815,8 @@ namespace EQLogParser
       var allDeaths = RecordsStore.Instance.GetAllDeaths().ToList();
       var temp = new HashSet<IAction>();
       var actions = new List<IAction>();
-      var usedSpecials = new List<int>();
-      var usedDeaths = new List<int>();
+      var usedSpecials = new HashSet<int>();
+      var usedDeaths = new HashSet<int>();
 
       foreach (var segment in raidStats.AllRanges.TimeSegments)
       {
@@ -618,12 +829,12 @@ namespace EQLogParser
           {
             for (var j = specialStart; j < allSpecials.Count; j++)
             {
+              if (allSpecials[j].Item1 > segment.EndTime) break;
               if (allSpecials[j].Item1 >= offsetBegin && allSpecials[j].Item1 <= segment.EndTime)
               {
                 specialStart = j + 1;
-                if (!usedSpecials.Contains(j))
+                if (usedSpecials.Add(j))
                 {
-                  usedSpecials.Add(j);
                   actions.Add(allSpecials[j].Item2);
                 }
               }
@@ -640,12 +851,12 @@ namespace EQLogParser
           {
             for (var j = deathStart; j < allDeaths.Count; j++)
             {
+              if (allDeaths[j].Item1 > offsetEnd) break;
               if (allDeaths[j].Item1 >= offsetBegin && allDeaths[j].Item1 <= offsetEnd)
               {
                 deathStart = j + 1;
-                if (!usedDeaths.Contains(j))
+                if (usedDeaths.Add(j))
                 {
-                  usedDeaths.Add(j);
                   actions.Add(allDeaths[j].Item2);
                   raidStats.Deaths.Add(new DeathEvent
                   {
@@ -667,22 +878,33 @@ namespace EQLogParser
           {
             for (var j = resistStart; j < allResists.Count; j++)
             {
+              if (allResists[j].Item1 > offsetEnd) break;
               if (allResists[j].Item1 >= offsetBegin && allResists[j].Item1 <= offsetEnd)
               {
+                var resist = allResists[j].Item2;
                 resistStart = j;
-                if (!raidStats.ResistCounts.TryGetValue(allResists[j].Item2.Attacker, out var perPlayer))
+
+                /*
+                 * A resist with no caster or no spell cannot key these maps: ConcurrentDictionary throws on a null key,
+                 * and that throw took the WHOLE board build down — see MiscLineParser's `resisted` branch, where a blank
+                 * Player Name used to mint exactly that record. The parser no longer writes one, but a store restored from
+                 * an older session still holds them, so the reader refuses rather than trusting what it was handed.
+                 */
+                if (string.IsNullOrEmpty(resist.Attacker) || string.IsNullOrEmpty(resist.Spell)) continue;
+
+                if (!raidStats.ResistCounts.TryGetValue(resist.Attacker, out var perPlayer))
                 {
                   perPlayer = new ConcurrentDictionary<string, int>();
-                  raidStats.ResistCounts[allResists[j].Item2.Attacker] = perPlayer;
+                  raidStats.ResistCounts[resist.Attacker] = perPlayer;
                 }
 
-                if (perPlayer.TryGetValue(allResists[j].Item2.Spell, out var currentCount))
+                if (perPlayer.TryGetValue(resist.Spell, out var currentCount))
                 {
-                  perPlayer[allResists[j].Item2.Spell] = currentCount + 1;
+                  perPlayer[resist.Spell] = currentCount + 1;
                 }
                 else
                 {
-                  perPlayer[allResists[j].Item2.Spell] = 1;
+                  perPlayer[resist.Spell] = 1;
                 }
               }
             }
@@ -866,7 +1088,8 @@ namespace EQLogParser
       }
     }
 
-    private static uint GetMin(uint to, uint from)
+    // Amounts, not counts: the smallest non-zero amount seen, on the same domain a hit carries.
+    private static long GetMin(long to, long from)
     {
       if (to == 0 && from > 0)
       {

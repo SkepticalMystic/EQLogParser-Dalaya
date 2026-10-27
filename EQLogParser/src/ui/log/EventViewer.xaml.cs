@@ -35,6 +35,7 @@ namespace EQLogParser
     public EventViewer()
     {
       InitializeComponent();
+      SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
       EventData = [];
       DataContext = this;
 
@@ -51,7 +52,7 @@ namespace EQLogParser
       UiElementUtil.SetComboBoxTitle(selectedOptions, Resource.EVENT_TYPES_SELECTED);
       ThemeConfig.EventsThemeChanged += EventsThemeChanged;
 
-      eventFilter.Text = Resource.EVENT_FILTER_TEXT;
+      UiElementUtil.SetWatermark(eventFilter, Resource.EVENT_FILTER_TEXT);
       _filterTimer = new DispatcherTimer { Interval = new TimeSpan(0, 0, 0, 0, 750) };
       _filterTimer.Tick += (_, _) =>
       {
@@ -72,12 +73,29 @@ namespace EQLogParser
     private void Load()
     {
       var list = new List<EventRow>();
+
+      // "Is this one of the capture's mobs?" asked of the classified timeline - the same answer NamesTable shows -
+      // rather than "did this name carry a legacy fight row": a name no rule placed is Unknown, and that is the honest
+      // word for a text-choice question. npcs.txt still counts, as before.
+      //
+      // The timeline belongs to the derive worker, which folds verdicts into it on a task thread; this window reads it
+      // here, so every read is taken under EntityTimeline.SyncRoot (docs/DesignNotes.md -> "The one seam that answers").
+      // An unlocked Dictionary read racing an insert can throw, and a throw in a window's Load is a crash.
+      var timeline = DeriveEngine.Active?.Snapshot?.Timeline;
+      bool SaidNpc(string name)
+      {
+        if (timeline is null || EQDataStore.Instance.IsKnownNpc(name)) return EQDataStore.Instance.IsKnownNpc(name);
+        // Spell joins NPC here because this asks "is the dead name a thing rather than a person"; R21's rows answered that as
+        // NPC before the kind existed, and a death line naming an effect should read the same way it always did.
+        lock (timeline.SyncRoot) return timeline.Identity(name) is IdentityKind.Npc or IdentityKind.Spell;
+      }
+
       foreach (var (beginTime, record) in RecordsStore.Instance.GetAllDeaths())
       {
         if (!(PlayerRegistry.Instance.IsVerifiedPet(record.Killed) && !PlayerRegistry.IsPossiblePlayerName(record.Killed)))
         {
-          var isActorNpc = FightManager.Instance.IsLifetimeNpc(record.Killer) || EQDataStore.Instance.IsKnownNpc(record.Killer);
-          var isTargetNpc = FightManager.Instance.IsLifetimeNpc(record.Killed) || EQDataStore.Instance.IsKnownNpc(record.Killed);
+          var isActorNpc = SaidNpc(record.Killer);
+          var isTargetNpc = SaidNpc(record.Killed);
           var isActorPlayer = PlayerRegistry.Instance.IsPetOrPlayerOrSpell(record.Killer);
           var isTargetPlayer = PlayerRegistry.Instance.IsPetOrPlayerOrMerc(record.Killed);
 
@@ -203,27 +221,8 @@ namespace EQLogParser
     {
       if (e.Key == Key.Escape)
       {
-        eventFilter.Text = Resource.EVENT_FILTER_TEXT;
-        eventFilter.FontStyle = FontStyles.Italic;
+        UiElementUtil.RestoreWatermark(eventFilter, Resource.EVENT_FILTER_TEXT);
         dataGrid.Focus();
-      }
-    }
-
-    private void FilterGotFocus(object sender, RoutedEventArgs e)
-    {
-      if (eventFilter.Text == Resource.EVENT_FILTER_TEXT)
-      {
-        eventFilter.Text = "";
-        eventFilter.FontStyle = FontStyles.Normal;
-      }
-    }
-
-    private void FilterLostFocus(object sender, RoutedEventArgs e)
-    {
-      if (string.IsNullOrEmpty(eventFilter.Text))
-      {
-        eventFilter.Text = Resource.EVENT_FILTER_TEXT;
-        eventFilter.FontStyle = FontStyles.Italic;
       }
     }
 

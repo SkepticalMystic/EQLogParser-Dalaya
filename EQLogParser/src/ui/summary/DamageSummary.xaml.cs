@@ -21,29 +21,51 @@ namespace EQLogParser
   {
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     public static readonly List<string> GroupNumbers = ["", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"];
-    private static readonly List<string> NoRostersList = ["No Raid Rosters Found"];
+    private static readonly List<string> NoRostersList = ["No Rosters Found"];
+    private readonly ComboBoxItem _selectRosterItem = new() { Content = "Select Roster", Tag = "" };
     private readonly DispatcherTimer _selectionTimer;
-    private readonly DamageStatsBuilder _damageStatsBuilder;
-    private readonly IDamageSummaryHost _host;
+
+    /*
+     * "Calculating DPS..." and the emptied grid, shown only if the build is still running when a short delay expires. Showing them the instant
+     * a build starts cannot work: the answer is posted at the same dispatcher priority as the busy state, so on a fast build or a congested UI
+     * thread the clear is filled back in before it ever reaches the screen. See DeferredBusyState.
+     */
+    private readonly DeferredBusyState _busyState = new();
     private int _currentGroupCount;
     private readonly ViewOptionRegistry _viewOptions;
     private bool _ready;
 
-    // Group view tracking for incremental updates (master Group View feature)
+    // Group view tracking for incremental updates
     private List<GroupEntry> _groupEntries;
-    private PlayerStats _currentEditPlayer = null!;
+    /* The row the group popup is editing. It starts unset until a selection arrives (the handler below asks), and this
+     * project builds with Nullable=disable, so no null-forgiving initializer is needed to satisfy anything — one would only
+     * hide the real state from whoever reads it next (docs/CodingStandards.md → Nullable Reference Types). */
+    private PlayerStats _currentEditPlayer;
 
-    // XAML requires a public parameterless ctor. The main DPS Summary tab instantiates the
-    // control via XAML and gets the live singleton + MainActions forwarding. Other hosts
-    // (e.g. the Raid Damage window) construct via the injected overload so the two views
-    // can't stomp on each other's state or events.
-    public DamageSummary() : this(DamageStatsBuilder.Instance, new MainActionsHost(), null) { }
+    private readonly DamageStatsBuilder _builder;
+    private readonly ISummaryHost _host;
 
-    internal DamageSummary(DamageStatsBuilder damageStatsBuilder, IDamageSummaryHost host, string columnPersistenceKey)
+    public DamageSummary() : this(DamageStatsBuilder.Instance, MainActionsSummaryHost.Instance, null)
     {
-      _damageStatsBuilder = damageStatsBuilder;
+    }
+
+    // An embedded pane (Raid Damage) is handed its own builder and host, plus the key its column choices persist under.
+    internal DamageSummary(DamageStatsBuilder builder, ISummaryHost host, string columnsKey)
+    {
+      _builder = builder;
       _host = host;
+      Embedded = !host.FollowsMainWindow;
       InitializeComponent();
+      if (columnsKey != null)
+      {
+        selectedColumns.Tag = columnsKey;
+      }
+
+      SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
+
+      // The four identity words come from one builder (IdentityVerdictMenu) rather than from markup, so the three summary panes and the
+      // fight list cannot drift about their spelling or their write.
+      IdentityVerdictMenu.Populate(menuItemSetKind, ApplyVerdict);
 
       _viewOptions = new ViewOptionRegistry();
       _viewOptions.AddOption(Labels.ByGroupOption, OnViewOptionChanged);
@@ -58,14 +80,6 @@ namespace EQLogParser
       CreateClassMenuItems(menuItemShowSpellCasts, DataGridSpellCastsByClassClick, false, DataGridShowSpellCastsClick);
       CreateClassMenuItems(menuItemShowBreakdown, DataGridShowBreakdownByClassClick, false, DataGridShowBreakdownClick);
       CreateClassMenuItems(menuItemSetPlayerClass, DataGridSetPlayerClassClick, true);
-
-      // Override the XAML default Tag="DamageSummaryColumns" so multiple DamageSummary
-      // instances (main tab + embedded raid-damage view) persist column visibility under
-      // separate ConfigUtil keys and don't overwrite each other on save.
-      if (!string.IsNullOrEmpty(columnPersistenceKey))
-      {
-        selectedColumns.Tag = columnPersistenceKey;
-      }
 
       // call after everything else is initialized
       InitSummaryTable(title, dataGrid, selectedColumns, classesList);
@@ -86,7 +100,7 @@ namespace EQLogParser
         else if (prog.Icon == EFontAwesomeIcon.Solid_HourglassEnd)
         {
           prog.Visibility = Visibility.Hidden;
-          EventsDamageSummaryOptionsChanged();
+          EventsDamageSummaryOptionsChanged("hourglass after time change");
           _selectionTimer.Stop();
         }
       };
@@ -117,10 +131,9 @@ namespace EQLogParser
           // Copy/send options always available
           copyDamageParseToEQClick.IsEnabled = copyOptions.IsEnabled = true;
 
-          // Player-only options: disabled for group selections
-          menuItemSetPlayerClass.IsEnabled = false;
-          menuItemSetAsPet.IsEnabled = false;
-          menuItemSetAsPlayer.IsEnabled = false;
+          // Player-only options: disabled for group selections. The two Assign items and the Set cascade are NOT reset in this chain —
+          // the block below this one enables them from the selection (exactly one row, or they grey out), which is the same answer the
+          // fight list's menu gives (IdentityVerdictMenu.Present).
           menuItemShowSpellCasts.IsEnabled = false;
           menuItemShowSpellCounts.IsEnabled = false;
           menuItemShowBreakdown.IsEnabled = false;
@@ -138,11 +151,6 @@ namespace EQLogParser
 
             if (dataGrid.SelectedItem is PlayerStats playerStats && dataGrid.SelectedItems.Count == 1)
             {
-              menuItemSetPlayerClass.IsEnabled = PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName);
-              menuItemSetAsPet.IsEnabled = playerStats.OrigName != Labels.Unk && playerStats.OrigName != Labels.Rs &&
-              !PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName) && !PlayerRegistry.Instance.IsMerc(playerStats.OrigName);
-              menuItemSetAsPlayer.IsEnabled = !PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName) &&
-              PlayerRegistry.IsPossiblePlayerName(playerStats.OrigName);
               selectedName = playerStats.OrigName;
               menuItemShowDeathLog.IsEnabled = !string.IsNullOrEmpty(playerStats.Special) && playerStats.Special.Contains('X');
             }
@@ -155,18 +163,30 @@ namespace EQLogParser
         else
         {
           menuItemShowBreakdown.IsEnabled = menuItemShowDamageLog.IsEnabled =
-          menuItemSetAsPet.IsEnabled = menuItemSetAsPlayer.IsEnabled = menuItemShowSpellCounts.IsEnabled = menuItemShowHitFreq.IsEnabled = copyDamageParseToEQClick.IsEnabled =
-          copyOptions.IsEnabled = menuItemShowAdpsTimeline.IsEnabled = menuItemShowSpellCasts.IsEnabled = menuItemSetPlayerClass.IsEnabled =
+          menuItemShowSpellCounts.IsEnabled = menuItemShowHitFreq.IsEnabled = copyDamageParseToEQClick.IsEnabled =
+          copyOptions.IsEnabled = menuItemShowAdpsTimeline.IsEnabled = menuItemShowSpellCasts.IsEnabled =
           menuItemShowDeathLog.IsEnabled = menuItemShowManaEfficiency.IsEnabled = false;
         }
 
+        /*
+         * The two Assign items name their subject the way they always did ("Unknown" being the generic wording when nothing usable is
+         * selected). The cascade says the same thing in its own shape and under the stricter law: `IdentityVerdictMenu.Present` takes ONE
+         * name — the row a verdict can honestly be about — so a ctrl-clicked block greys the cascade out rather than heading it with a
+         * count. That is not timidity: a ruling re-routes sides, rows and `+Pets` folding for every name it covers and identity-overrides.txt
+         * keeps only the latest word, so there is no undo (AGENTS: force one selected row).
+         */
         menuItemSetAsPet.Header = $"Assign {selectedName} as Pet of";
-        menuItemSetAsPlayer.Header = $"Set {selectedName} as Verified Player";
         menuItemSetPlayerClass.Header = $"Assign Default Class for {selectedName}";
+
+        // Exactly one selected row, or these verbs sleep. The two Assign items follow the same law: "whose pet is this" is as much a
+        // one-name judgement as "what is this", and a group header or a block of rows answers neither.
+        var verdictName = SelectedVerdictName();
+        menuItemSetAsPet.IsEnabled = menuItemSetPlayerClass.IsEnabled = verdictName != null;
+        IdentityVerdictMenu.Present(menuItemSetKind, verdictName);
       });
     }
 
-    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEqClick(Labels.DamageParse);
+    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.DamageParse);
     internal override bool IsPetsCombined() => _viewOptions?.GetSelectedOptionName() == Labels.PetPlayerOption;
     private void DataGridSelectionChanged(object sender, GridSelectionChangedEventArgs e) => DataGridSelectionChanged();
 
@@ -175,7 +195,9 @@ namespace EQLogParser
       menuItemPetOptions.Children.Clear();
       if (CurrentStats != null)
       {
-        foreach (var stats in CurrentStats.StatsList.Where(stats => PlayerRegistry.Instance.IsVerifiedPlayer(stats.OrigName)).OrderBy(stats => stats.OrigName))
+        // The "assign owner" list is built from the same question, so the grid and this dropdown can never disagree
+        // about who may own a pet — one seam, one answer (docs/DesignNotes.md → "Memory: one import, three files").
+        foreach (var stats in CurrentStats.StatsList.Where(stats => IdentityLookup.IsOneOfUs(stats.OrigName)).OrderBy(stats => stats.OrigName))
         {
           var item = new MenuItem { IsEnabled = true, Header = stats.OrigName };
           item.Click += AssignOwnerClick;
@@ -188,19 +210,27 @@ namespace EQLogParser
     {
       if (dataGrid.SelectedItem is PlayerStats stats && sender is MenuItem { Header: string header })
       {
-        PlayerRegistry.Instance.AddPetToPlayer(stats.OrigName, header);
-        PlayerRegistry.Instance.AddVerifiedPet(stats.OrigName);
+        PetAssignment.Assign(stats.OrigName, header);
       }
     }
 
-    private void SetAsPlayerClick(object sender, RoutedEventArgs e)
-    {
-      if (dataGrid.SelectedItem is PlayerStats stats)
-      {
-        var name = stats.OrigName;
-        PlayerRegistry.Instance.AddVerifiedPlayer(name, DateUtil.ToDotNetSeconds(DateTime.Now));
-      }
-    }
+    /*
+     * The ONE name the identity verbs act on: exactly one selected player row (group headers select nothing), otherwise null — which is what
+     * greys the menu. Refusing a multi-selection is the operator's rule, not a missing feature: a verdict re-routes sides, rows and +Pets
+     * folding for every name it covers, so a ctrl-click block would rewrite routing across rows nobody inspected — and there is no undo,
+     * identity-overrides.txt keeps only the latest word. No batch path is kept "for later" either: an unreachable one drifts into reachable.
+     */
+    private string SelectedVerdictName()
+      => dataGrid.SelectedItems.Count == 1 && dataGrid.SelectedItem is PlayerStats stats && stats is not GroupEntry && !string.IsNullOrEmpty(stats.OrigName)
+        ? stats.OrigName
+        : null;
+
+    /*
+     * The cascade's four picks (greyed unless exactly one row is selected). Written to identity-overrides.txt + the ledger row dropped, then
+     * re-derived (IdentityVerdictMenu.Write): a verdict is a new READING of the facts, so the grid repaints from the next pass rather than
+     * being patched here.
+     */
+    private void ApplyVerdict(IdentityKind kind) => IdentityVerdictMenu.Write(SelectedVerdictName(), kind);
 
     private void ListSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -251,35 +281,59 @@ namespace EQLogParser
         Tag = $"{r.BeginTicks}"
       }).ToList();
 
-      displayItems.Insert(0, new ComboBoxItem { Content = "Select Raid Roster", Tag = "" });
+      displayItems.Insert(0, _selectRosterItem);
       rosterSelector.ItemsSource = displayItems;
 
       // Restore selection
-      if (selectedTag != null)
-      {
-        rosterSelector.SelectedIndex = displayItems.FindIndex(i => i.Tag?.ToString() == selectedTag);
-      }
-      else
-      {
-        rosterSelector.SelectedIndex = 0;
-      }
+      rosterSelector.SelectedIndex = (selectedTag != null) ? displayItems.FindIndex(i => i.Tag?.ToString() == selectedTag) : 0;
     }
 
     private void RosterSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-      if (sender is not ComboBox combo || combo.SelectedIndex < 1 || CurrentStats?.StatsList == null ||
-        combo.SelectedItem is not ComboBoxItem selectedItem ||
-        !long.TryParse(selectedItem.Tag?.ToString(), CultureInfo.InvariantCulture, out var ticks))
+      var changed = false;
+      if (sender is not ComboBox combo || CurrentStats?.StatsList == null || combo.SelectedItem is not ComboBoxItem selectedItem)
         return;
+
+      if (combo.SelectedIndex == 0)
+      {
+        _selectRosterItem.Content = "Select Roster";
+        if (e.RemovedItems?.Count > 0)
+        {
+          foreach (var stats in CurrentStats.StatsList)
+          {
+            if (AssignGroup(stats, 0))
+            {
+              changed = true;
+            }
+          }
+
+          if (changed)
+          {
+            UpdateList();
+          }
+        }
+
+        return;
+      }
+
+      _selectRosterItem.Content = "Clear Roster";
+
+      if (!long.TryParse(selectedItem.Tag?.ToString(), CultureInfo.InvariantCulture, out var ticks))
+      {
+        Log.Warn($"Roster selected but could not parse time ({selectedItem.Content}).");
+        return;
+      }
 
       // Get the roster record
       var rosters = RaidRosterStore.Instance.GetRosterRecords();
       var roster = rosters.FirstOrDefault(r => r.BeginTicks == ticks);
       if (roster?.Players == null)
+      {
+        Log.Warn($"Roster selected but could not find roster for time ({ticks}).");
         return;
+      }
 
       // Apply roster assignments to players
-      var changed = false;
       foreach (var stats in CurrentStats.StatsList)
       {
         stats.AssignedGroup = 0;
@@ -288,10 +342,8 @@ namespace EQLogParser
 
         if (roster.Players.TryGetValue(stats.OrigName, out var groupId))
         {
-          if (stats.AssignedGroup != groupId)
+          if (AssignGroup(stats, groupId))
           {
-            stats.AssignedGroup = groupId;
-            DamageStatsBuilder.Instance.SetPlayerAssignedGroup(stats.OrigName, groupId);
             changed = true;
           }
         }
@@ -398,6 +450,22 @@ namespace EQLogParser
       return [.. nonEmptyGroups.OrderBy(g => g.Total).Reverse()];
     }
 
+    private bool AssignGroup(PlayerStats stats, int groupId)
+    {
+      if (stats.AssignedGroup != groupId)
+      {
+        stats.AssignedGroup = groupId;
+
+        if (!string.IsNullOrEmpty(stats?.OrigName))
+        {
+          _builder.SetPlayerAssignedGroup(stats.OrigName, groupId);
+        }
+
+        return true;
+      }
+      return false;
+    }
+
     private static string GetGroupName(int groupId)
     {
       return groupId < 1 ? "Unassigned Group" : $"Raid Group {groupId}";
@@ -438,6 +506,28 @@ namespace EQLogParser
       _groupEntries?.Clear();
     }
 
+    /*
+     * This pane's own door into the damage builder — separate from the fight list's selection, and it bypasses MainWindow's single-flight
+     * gate entirely, which is why "the grid filled three times" was invisible until each door had a name. `option` says who asked: a view
+     * dial from the toolbar, this pane being shown for the first time, or the hourglass timer finishing after a time-window change (which
+     * fires on startup by itself, because setting the saved min/max values moves the dependency properties). StatsBuildTrace prints it.
+     */
+    private void EventsDamageSummaryOptionsChanged(string option = null)
+    {
+      var statOptions = new GenerateStatsOptions
+      {
+        Source = $"damage pane options [{option ?? "time window"}]",
+        MinSeconds = (long)minTimeChooser.Value,
+        MaxSeconds = ((long)maxTimeChooser.Value > 0) ? (long)maxTimeChooser.Value : -1
+      };
+
+      if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
+      {
+        _ = Task.Run(() => _builder.RebuildTotalStats(statOptions)).ContinueWith(t =>
+          Log.Error("Problem building damage stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
+      }
+    }
+
     private void EditGroupMouseLeftButton(object sender, MouseButtonEventArgs e)
     {
       if (sender is not ImageAwesome ia || ia.DataContext is not PlayerStats stats)
@@ -460,14 +550,14 @@ namespace EQLogParser
       if (sender is not ComboBox combo || combo.SelectedIndex == -1)
         return;
 
-      if (_currentEditPlayer == null || _currentEditPlayer.AssignedGroup == combo.SelectedIndex)
+      if (_currentEditPlayer is null || _currentEditPlayer.AssignedGroup == combo.SelectedIndex)
         return;
 
       var oldGroupId = _currentEditPlayer.AssignedGroup;
 
       // IMMEDIATELY persist the change to player object BEFORE any rebuild
       _currentEditPlayer.AssignedGroup = combo.SelectedIndex;
-      DamageStatsBuilder.Instance.SetPlayerAssignedGroup(_currentEditPlayer.OrigName, combo.SelectedIndex);
+      _builder.SetPlayerAssignedGroup(_currentEditPlayer.OrigName, combo.SelectedIndex);
 
       // If we're in Group View, use incremental update with progress indicator
       if (_viewOptions?.GetSelectedOptionName() == Labels.ByGroupOption)
@@ -593,6 +683,8 @@ namespace EQLogParser
 
     private void EventsClearedActiveData(bool cleared)
     {
+      _busyState.Cancel();   // a cleared capture has no build left to announce
+
       if (cleared && _viewOptions?.GetSelectedOptionName() == Labels.ByGroupOption)
       {
         CleanupGroupTracking();
@@ -644,6 +736,10 @@ namespace EQLogParser
       }
     }
 
+    /*
+     * "No board here" is an EMPTY COLLECTION, never null: SfDataGrid answers a null ItemsSource with a spinner claiming work is still
+     * happening. Safe because no guard asks the widget whether an answer exists — they read CurrentStats. See SummaryTable's note.
+     */
     private void ClearData()
     {
       CurrentStats = null;
@@ -654,13 +750,17 @@ namespace EQLogParser
 
     private void EventsGenerationStatus(StatsGenerationEvent e)
     {
-      Dispatcher.InvokeAsync(() =>
+      DispatchGenerationStatus(e, () =>
       {
+        // Any state of a build ends the promise made by the one before it; STARTED makes a new one, on its own delay.
+        _busyState.Cancel();
+
         switch (e.State)
         {
           case "STARTED":
-            title.Content = "Calculating DPS...";
-            dataGrid.ItemsSource = NoResultsList;
+            // The title is the whole busy state; rows stay. An empty grid is a second indicator nobody controls, and the
+            // previous board is wrong by milliseconds rather than absent (docs/DesignNotes.md → "Where a board build's time actually goes").
+            _busyState.Arm(() => title.Content = "Calculating DPS...", "damage");
             break;
           case "COMPLETED":
             CurrentStats = e.CombinedStats;
@@ -701,6 +801,11 @@ namespace EQLogParser
           case "NONPC":
           case "NODATA":
             CurrentStats = null;
+            // A build that found nothing has to answer for the rows already on screen: shifting the last row
+            // out of the fight list announces zero fights, this branch sets the title, and without clearing the
+            // grid the old selection's rows stayed visible underneath "No NPCs". Empty collection, not null — this
+            // is a finished answer with no rows, not data that has not arrived.
+            dataGrid.ItemsSource = NoResultsList;
             maxTimeChooser.MaxValue = 0;
             minTimeChooser.MaxValue = 0;
             title.Content = e.State == "NONPC" ? Labels.NoNpcs : Labels.NoData;
@@ -732,12 +837,12 @@ namespace EQLogParser
 
           var name = playerStats.Name;
           var className = playerStats.ClassName;
-          var isPet = PlayerRegistry.Instance.IsVerifiedPet(name);
+          var isPet = IdentityLookup.IsPet(name);
 
           if (isPet)
           {
-            var ownerName = PlayerRegistry.Instance.GetPlayerFromPet(name);
-            if (!string.IsNullOrEmpty(ownerName) && ownerName != Labels.Unassigned)
+            var ownerName = IdentityLookup.OwnerOf(name);
+            if (!string.IsNullOrEmpty(ownerName) && !Labels.IsUnassignedOwner(ownerName))
             {
               var owner = CurrentStats?.ExpandedStatsList.FirstOrDefault(s => s.Name == ownerName);
               if (owner != null)
@@ -767,9 +872,14 @@ namespace EQLogParser
       }
     }
 
+    /*
+     * The dial only has work to do when there is a board to re-slice, and "is there a board?" is a question about the ANSWER
+     * (`CurrentStats`), not about what the grid happens to be holding. Reading the grid made an empty placeholder — the one this pane
+     * used to install while busy and after clearing — look like data: hourglass over nothing, and a rebuild of a board that is not there.
+     */
     private void TimeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-      if (dataGrid.ItemsSource != null)
+      if (CurrentStats != null)
       {
         _selectionTimer.Stop();
         _selectionTimer.Start();
@@ -827,7 +937,7 @@ namespace EQLogParser
         // outside Group View. Empty here means "no group rows selected", which is what FireChartEvent
         // expects; the players themselves already arrive through GetSelectedStats().
         var groups = dataGrid.SelectedItems.OfType<GroupEntry>().ToList();
-        _damageStatsBuilder.FireChartEvent("UPDATE", selected, groups);
+        _builder.FireChartEvent("UPDATE", selected, groups);
       }
     }
 
@@ -855,7 +965,30 @@ namespace EQLogParser
 
     internal override List<PlayerStats> GetSelectedStats()
     {
-      return base.GetSelectedStats().Where(s => s is not GroupEntry).ToList();
+      var selected = base.GetSelectedStats();
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      var result = new List<PlayerStats>();
+
+      foreach (var item in selected)
+      {
+        if (item is GroupEntry group)
+        {
+          // Expand group into its member players so charts and other consumers work
+          foreach (var member in group.Members)
+          {
+            if (seen.Add(member.OrigName))
+            {
+              result.Add(member);
+            }
+          }
+        }
+        else if (item is PlayerStats player && seen.Add(player.OrigName))
+        {
+          result.Add(player);
+        }
+      }
+
+      return result;
     }
 
     internal override void FireSelectionChangedEvent(List<PlayerStats> selected)
@@ -865,42 +998,45 @@ namespace EQLogParser
         var selectionChanged = new PlayerStatsSelectionChangedEventArgs();
         selectionChanged.Selected.AddRange(selected);
         selectionChanged.CurrentStats = CurrentStats;
+
+        // Extract GroupEntry objects from the raw grid selection so the chart can aggregate groups
+        foreach (var item in dataGrid.SelectedItems)
+        {
+          if (item is GroupEntry group)
+          {
+            selectionChanged.SelectedGroups.Add(group);
+          }
+        }
+
         _host.FireDamageSelectionChanged(selectionChanged);
       });
-    }
-
-    private void EventsDamageSummaryOptionsChanged(string option = null)
-    {
-      var statOptions = new GenerateStatsOptions
-      {
-        MinSeconds = (long)minTimeChooser.Value,
-        MaxSeconds = ((long)maxTimeChooser.Value > 0) ? (long)maxTimeChooser.Value : -1
-      };
-
-      if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
-      {
-        _ = Task.Run(() => _damageStatsBuilder.RebuildTotalStats(statOptions)).ContinueWith(t =>
-          Log.Error("Problem building damage stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
-      }
     }
 
     private void ContentLoaded(object sender, RoutedEventArgs e)
     {
       if (VisualParent != null && !_ready)
       {
-        _damageStatsBuilder.EventsGenerationStatus += EventsGenerationStatus;
-        _host.EventsClearedActiveData += EventsClearedActiveData;
-        _host.EventsChartOpened += EventsChartOpened;
-        _host.EventsDamageSummaryOptionsChanged += EventsDamageSummaryOptionsChanged;
+        _builder.EventsGenerationStatus += EventsGenerationStatus;
+        if (_host.FollowsMainWindow)
+        {
+          CombatEvents.ActiveDataCleared += EventsClearedActiveData;
+        }
+
+        if (_host.FollowsMainWindow)
+        {
+          MainActions.EventsChartOpened += EventsChartOpened;
+        }
+
+        MainActions.EventsDamageSummaryOptionsChanged += EventsDamageSummaryOptionsChanged;
         RaidRosterStore.EventsRosterUpdated += OnRosterUpdated;
 
-        if (_damageStatsBuilder.GetLastStats() is { } stats)
+        if (_builder.GetLastStats() is { } stats)
         {
           EventsGenerationStatus(stats);
         }
         else
         {
-          EventsDamageSummaryOptionsChanged();
+          EventsDamageSummaryOptionsChanged("pane shown, no prior build");
         }
 
         _ready = true;
@@ -909,10 +1045,11 @@ namespace EQLogParser
 
     public void HideContent()
     {
-      _damageStatsBuilder.EventsGenerationStatus -= EventsGenerationStatus;
-      _host.EventsClearedActiveData -= EventsClearedActiveData;
-      _host.EventsDamageSummaryOptionsChanged -= EventsDamageSummaryOptionsChanged;
-      _host.EventsChartOpened -= EventsChartOpened;
+      _busyState.Cancel();   // a hidden pane must not wake to "Calculating DPS..." on nobody's screen
+      _builder.EventsGenerationStatus -= EventsGenerationStatus;
+      CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
+      MainActions.EventsDamageSummaryOptionsChanged -= EventsDamageSummaryOptionsChanged;
+      MainActions.EventsChartOpened -= EventsChartOpened;
       RaidRosterStore.EventsRosterUpdated -= OnRosterUpdated;
 
       if (_viewOptions?.GetSelectedOptionName() == Labels.ByGroupOption)
@@ -924,7 +1061,8 @@ namespace EQLogParser
 
       if ((long)minTimeChooser.Value != 0 || (long)maxTimeChooser.Value != (long)maxTimeChooser.MaxValue)
       {
-        _damageStatsBuilder.RebuildTotalStats(new GenerateStatsOptions(), true);
+        _builder.RebuildTotalStats(
+          new GenerateStatsOptions { Source = "damage pane hidden (time window was narrowed)" }, true);
       }
 
       _ready = false;

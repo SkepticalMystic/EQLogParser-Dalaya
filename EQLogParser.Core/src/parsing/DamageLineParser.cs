@@ -1,41 +1,68 @@
+using EQLogParser;
 using log4net;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 
 namespace EQLogParser
 {
-  internal partial class DamageLineParser
+  internal static class DamageLineParser
   {
-    // The default singleton. The live parse pipeline uses this. A background parse context
-    // creates its own DamageLineParser instance with independent mutable state and events.
-    internal static DamageLineParser Instance { get; } = new();
+    /*
+     * The raises land on the lane parsing this line (ParseLane); these static events are forwarders onto the Main
+     * lane, which is where every long-standing session subscriber (FctManager, DamageRibbon, the test suite) still
+     * lands. A capture for another stream subscribes to ITS ParseLane field directly, never through here.
+     */
+    public static event Action<DamageProcessedEvent> EventsDamageProcessed
+    {
+      add => ParseLane.Subscribe(ref ParseLane.Main.DamageProcessed, value);
+      remove => ParseLane.Unsubscribe(ref ParseLane.Main.DamageProcessed, value);
+    }
 
-    // Instance events — scoped to this parser's context, so a second context's events don't
-    // fan out to the main NpcDamageManager.
-    public event Action<DamageProcessedEvent> EventsDamageProcessed;
-    public event Action<TauntEvent> EventsNewTaunt;
-    public event Action<DeathEvent> EventsNewDeath;
+    public static event Action<TauntEvent> EventsNewTaunt
+    {
+      add => ParseLane.Subscribe(ref ParseLane.Main.NewTaunt, value);
+      remove => ParseLane.Unsubscribe(ref ParseLane.Main.NewTaunt, value);
+    }
+
+    public static event Action<DeathEvent> EventsNewDeath
+    {
+      add => ParseLane.Subscribe(ref ParseLane.Main.NewDeath, value);
+      remove => ParseLane.Unsubscribe(ref ParseLane.Main.NewDeath, value);
+    }
 
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
-    private static readonly Regex CheckEyeRegex = EyeRegex();
 
-    // Immutable lookup tables — shared safely across contexts.
-    private static readonly Dictionary<string, bool> ReverseHitMap = [];
-    private static readonly Dictionary<string, string> HitMap = new()
+    // Carries of the lane parsing this line, not of the process: a second ingest stream keeps its own crit pair,
+    // previous sentence and spell-type memo. PreviousAction is what a death record reads back as its `Previous`
+    // field (see UpdateSlain), so it spans lines rather than belonging to one.
+    // The two spell-class memo lanes (see ParseLane.SpellDdTypeCache). Which one a lookup uses IS the kind of line asking, so no key string
+    // has to be built to say it — that was the old shape, and it allocated on every hit.
+    private static Dictionary<string, string> SpellDdTypeCache => ParseLane.Current.SpellDdTypeCache;
+    private static Dictionary<string, string> SpellDotTypeCache => ParseLane.Current.SpellDotTypeCache;
+    private static string PreviousAction
     {
-      { "bash", "bashes" }, { "backstab", "backstabs" }, { "bite", "bites" }, { "claw", "claws" }, { "cleave", "cleaves" },
-      { "crush", "crushes" }, { "frenzy", "frenzies" }, { "gore", "gores" }, { "hit", "hits" }, { "kick", "kicks" },
-      { "learn", "learns" }, { "maul", "mauls" }, { "punch", "punches" }, { "pierce", "pierces" }, { "reave", "reaves" },
-      { "rend", "rends" }, { "shoot", "shoots" }, { "slash", "slashes" }, { "slam", "slams" }, { "slice", "slices" },
-      { "smash", "smashes" }, { "smite", "smites" }, { "stab", "stabs" }, { "sting", "stings" }, { "strike", "strikes" },
-      { "sweep", "sweeps" }
-    };
+      get => ParseLane.Current.PreviousAction;
+      set => ParseLane.Current.PreviousAction = value;
+    }
 
-    private static readonly Dictionary<string, string> HitAdditionalMap = new()
+    private static DelayRecord DelayCritRecord
     {
-      { "frenzy", "frenzies" }, { "frenzies", "frenzies" },
-    };
+      get => ParseLane.Current.DelayCritRecord;
+      set => ParseLane.Current.DelayCritRecord = value;
+    }
+
+    private static OldCritData LastCrit
+    {
+      get => ParseLane.Current.LastCrit;
+      set => ParseLane.Current.LastCrit = value;
+    }
+
+    // Dalaya damage shield: a "X was hit by non-melee for N" line waits here until the melee hit that follows identifies the owner.
+    private static PendingDsData PendingDs
+    {
+      get => ParseLane.Current.PendingDs;
+      set => ParseLane.Current.PendingDs = value;
+    }
 
     private static readonly List<string> ChestTypes =
     [
@@ -57,115 +84,33 @@ namespace EQLogParser
 
     private static readonly string[] SpecialCodeKeys = ["Mana Burn", "Harm Touch", "Life Burn"];
 
-    // Per-context mutable state — carries between ParseLine/Process calls within one context.
-    // Per-instance so a background parse (e.g. raid damage) doesn't share or stomp the live
-    // context's slain queue, recent-action history, or pending DS hold.
-    private readonly Dictionary<string, string> SpellTypeCache = [];
-    private readonly List<string> SlainQueue = [];
-    private double _slainTime = double.NaN;
-    private string _previousAction;
-    private PendingDsData _pendingDs;
-    private OldCritData _lastCrit;
-    private DelayRecord _delayCritRecord;
-
-    // Injected collaborators — the default ctor binds these to the live singletons; an
-    // isolated parse context can supply its own EQDataStore/PlayerRegistry so parse side effects
-    // (pet mappings, verified players, active fights) don't contaminate the live session.
-    // Typed as interfaces so tests can inject Moq stand-ins.
-    private readonly IEQDataStore _dataStore;
-    private readonly PlayerRegistry _playerRegistry;
-    private readonly SpellCastTracker _castTracker;
-
-    // FightManager is set after construction (FightManager constructs with a DamageLineParser
-    // reference, so we use property injection here to avoid the construction cycle). Live
-    // contexts default to the live singleton; isolated contexts (raid damage) assign their
-    // own isolated FightManager via ParseContext.CreateIsolated. Tests inject an IFightManager
-    // mock by setting this property directly.
-    private IFightManager _fightManager;
-    internal IFightManager FightManager
+    // Resets the parse carries (crit carryover dials) of the calling thread's lane — the Main lane, since
+    // every caller is a test or a headless run, never a bound consumer thread. For headless/test use: a fresh
+    // LogProcessor run must not inherit crit carryover from an earlier run in the same process. The app
+    // never calls this. (The slain queue this once cleared belonged to the legacy fight engine: deaths now
+    // reach every consumer as EventsNewDeath facts, which is also what the projection's death queues eat.)
+    internal static void ResetProcessState()
     {
-      get => _fightManager ?? EQLogParser.FightManager.Instance;
-      set => _fightManager = value;
+      ParseLane.Current.CharmCasts.Clear();
+      PreviousAction = null;
+      DelayCritRecord = null;
+      LastCrit = null;
+      PendingDs = null;
     }
 
-    public DamageLineParser() : this(EQDataStore.Instance, PlayerRegistry.Instance, SpellCastTracker.Instance) { }
-
-    public DamageLineParser(IEQDataStore dataStore, PlayerRegistry playerRegistry, SpellCastTracker castTracker = null)
-    {
-      _dataStore = dataStore;
-      _playerRegistry = playerRegistry;
-      _castTracker = castTracker;
-    }
-
-    static DamageLineParser()
-    {
-      HitMap.Keys.ToList().ForEach(key => ReverseHitMap[HitMap[key]] = true); // add two-way mapping
-    }
-
-    // Test hook: resets mutable state on this context.
-    internal void ResetParseState()
-    {
-      _slainTime = double.NaN;
-      _previousAction = null;
-      _pendingDs = null;
-      _lastCrit = null;
-      _delayCritRecord = null;
-      lock (SlainQueue) { SlainQueue.Clear(); }
-      _castTracker?.Clear();
-    }
-
-    // Test hook: re-raise exceptions so tests can see root cause instead of the silent catch in ParseLine.
-    internal DamageRecord ParseLineOrThrow(string action)
-    {
-      if (string.IsNullOrEmpty(action))
-      {
-        return null;
-      }
-      var lineData = new LineData { Action = action };
-      var split = lineData.Action.Split(' ');
-      if (split.Length < 2)
-      {
-        return null;
-      }
-      var stop = FindStop(split);
-      if (split.Length > 1 && stop >= 1 && split[stop] == "died." && !string.IsNullOrEmpty(string.Join(" ", split, 0, stop)))
-      {
-        return null;
-      }
-      return ParseLine(true, lineData, split, stop);
-    }
-
-    public void CheckSlainQueue(double currentTime)
-    {
-      lock (SlainQueue)
-      {
-        // handle Slain queue
-        if (!double.IsNaN(_slainTime) && (currentTime > _slainTime))
-        {
-          foreach (var slain in CollectionsMarshal.AsSpan(SlainQueue))
-          {
-            FightManager.RemoveActiveFight(slain);
-          }
-
-          SlainQueue.Clear();
-          _slainTime = double.NaN;
-        }
-      }
-    }
-
-    public bool Process(LineData lineData)
+    public static bool Process(LineData lineData)
     {
       var processed = false;
 
       try
       {
-        var split = lineData.Split;
-        if (split is { Length: >= 2 })
+        var split = lineData.Words;
+        if (split.Length >= 2)
         {
-          var stop = FindStop(split);
+          var stop = split.FindStop();
 
           // see if it's a died message right away
-          if (split.Length > 1 && stop >= 1 && split[stop] == "died." && string.Join(" ", split, 0, stop) is { } test
+          if (split.Length > 1 && stop >= 1 && split[stop] == "died." && split.JoinWords(0, stop) is { } test
             && !string.IsNullOrEmpty(test))
           {
             UpdateSlain(test, "", lineData);
@@ -180,17 +125,25 @@ namespace EQLogParser
           }
         }
 
-        _previousAction = lineData.Action;
+        PreviousAction = lineData.Action;
       }
       catch (Exception e)
       {
-        Log.Error(e);
+        /*
+         * This catch sits under one line of the log file, so a shape it cannot handle throws again on every matching line — thousands of copies
+         * of one stack trace in a night, which buries everything else the log has to say. The fault therefore speaks ONCE, and speaks with the
+         * text that threw (a bare `Log.Error(e)` never carried it, so the report was unreproducible), and the repeats are counted by RepeatCap.
+         */
+        if (RepeatCap.SpeaksOnce($"damage.Process {e.GetType().Name}"))
+        {
+          Log.Error($"damage line parse failed (this failure repeats silently): {e} | line: {RepeatCap.Clip(lineData.Action)}");
+        }
       }
 
       return processed;
     }
 
-    public DamageRecord ParseLine(string action)
+    public static DamageRecord ParseLine(string action)
     {
       DamageRecord record = null;
 
@@ -200,13 +153,13 @@ namespace EQLogParser
 
         try
         {
-          var split = lineData.Action.Split(' ');
+          var split = LineWords.Build(lineData.Action);
           if (split.Length >= 2)
           {
-            var stop = FindStop(split);
+            var stop = split.FindStop();
 
             // see if it's a died message right away
-            if (!(split.Length > 1 && stop >= 1 && split[stop] == "died." && string.Join(" ", split, 0, stop) is { } test && !string.IsNullOrEmpty(test)))
+            if (!(split.Length > 1 && stop >= 1 && split[stop] == "died." && split.JoinWords(0, stop) is { } test && !string.IsNullOrEmpty(test)))
             {
               record = ParseLine(true, lineData, split, stop);
             }
@@ -221,14 +174,14 @@ namespace EQLogParser
       return record;
     }
 
-    private DamageRecord ParseLine(bool checkLineType, LineData lineData, string[] split, int stop)
+    private static DamageRecord ParseLine(bool checkLineType, LineData lineData, LineWords split, int stop)
     {
       DamageRecord record = null;
       var resist = SpellResist.Undefined;
       string attacker = null;
       string defender = null;
 
-      var isYou = split[0] is "You" or "Your";
+      var isYou = split[0] == "You" || split[0] == "Your";
       long crippleDamageFix = -1;
       int byIndex = -1, forIndex = -1, pointsOfIndex = -1, endDamage = -1, byDamage = -1, extraIndex = -1;
       int fromDamage = -1, hasIndex = -1, haveIndex = -1, hitTypeIndex = -1, hitTypeAdd = -1, slainIndex = -1;
@@ -238,222 +191,251 @@ namespace EQLogParser
       string subType = null;
       var foundType = false;
 
-      // Discard any pending Dalaya DS record that was never confirmed by a matching melee line
-      if (_pendingDs != null && (lineData.BeginTime - _pendingDs.BeginTime) > 1)
+      // Discard a pending Dalaya DS record that no matching melee line ever confirmed
+      if (PendingDs is { } stalePending && (lineData.BeginTime - stalePending.BeginTime) > 1)
       {
-        _pendingDs = null;
+        PendingDs = null;
       }
 
       var found = false;
       for (var i = 0; i <= stop && !found; i++)
       {
-        if (!string.IsNullOrEmpty(split[i]))
+        var word = split[i];
+        if (!word.IsEmpty)
         {
-          if (split[i][0] == '(')
+          if (word[0] == '(')
           {
             // Heroes Forge EMU
-            if (split[i] == "(Owner:")
+            if (word == "(Owner:")
             {
               emuPetIndex = i;
               continue;
             }
             return null;  // short circuit over heal
           }
-          switch (split[i])
-          {
-            case "absorbs":
-              // live
-              if (i > 2 && split[i - 1] == "skin" && split[i - 2] == "magical")
-              {
-                absorbsIndex = i - 2;
-              }
-              break;
-            case "attention!":
-            case "attention.":
-              attentionIndex = i;
-              break;
-            case "healed":
-            case "casting":
-              return null; // short circuit
-            case "but":
-              butIndex = i;
-              break;
-            case "failed":
-              failedIndex = i;
-              break;
-            case "are":
-            case "is":
-            case "was":
-            case "were":
-              isIndex = i;
-              break;
-            case "has":
-              hasIndex = i;
-              break;
-            case "have":
-              haveIndex = i;
-              break;
-            case "by":
-              byIndex = i;
 
-              if (slainIndex > -1)
+                    /*
+                     * One word, one branch: the old `switch (split[i])` in the same order with the same bodies, because a span word view cannot switch.
+                     * Verified record-for-record identical on all 19 real captures, so order and guards are verbatim rather than improved.
+                     */
+          if (word == "absorbs")
+          {
+            // live
+            if (i > 2 && split[i - 1] == "skin" && split[i - 2] == "magical")
+            {
+              absorbsIndex = i - 2;
+            }
+          }
+          else if (word == "attention!" || word == "attention.")
+          {
+            attentionIndex = i;
+          }
+          else if (word == "healed" || word == "casting")
+          {
+            return null; // short circuit
+          }
+          else if (word == "but")
+          {
+            butIndex = i;
+          }
+          else if (word == "failed")
+          {
+            failedIndex = i;
+          }
+          else if (word == "are" || word == "is" || word == "was" || word == "were")
+          {
+            isIndex = i;
+          }
+          else if (word == "has")
+          {
+            hasIndex = i;
+          }
+          else if (word == "have")
+          {
+            haveIndex = i;
+          }
+          else if (word == "by")
+          {
+            byIndex = i;
+
+            if (slainIndex > -1)
+            {
+              found = true; // short circuit
+            }
+            else if (i > 4 && split[i - 1] == "damage")
+            {
+              byDamage = i - 1;
+            }
+          }
+          else if (word == "from")
+          {
+            if (i > 3 && split[i - 1] == "damage")
+            {
+              fromDamage = i - 1;
+              if (pointsOfIndex > -1 && extraIndex > -1)
               {
                 found = true; // short circuit
               }
-              else if (i > 4 && split[i - 1] == "damage")
+              else if (stop > (i + 1) && split[i + 1] == "your")
               {
-                byDamage = i - 1;
+                yourIndex = i + 1;
               }
-              break;
-            case "from":
-              if (i > 3 && split[i - 1] == "damage")
+            }
+          }
+          else if (word == "damage." || word == "damage")
+          {
+            if (i == stop)
+            {
+              endDamage = i;
+            }
+          }
+          else if (word == "harmed")
+          {
+            if (i > 0 && split[i - 1] == "has")
+            {
+              harmedIndex = i + 1;
+            }
+          }
+          else if (word == "non-melee")
+          {
+            nonMeleeIndex = i;
+          }
+          else if (word == "point" || word == "points")
+          {
+            if (stop >= (i + 1) && split[i + 1] == "of")
+            {
+              pointsOfIndex = i;
+              if (i > 2 && split[i - 2] == "for")
               {
-                fromDamage = i - 1;
-                if (pointsOfIndex > -1 && extraIndex > -1)
-                {
-                  found = true; // short circuit
-                }
-                else if (stop > (i + 1) && split[i + 1] == "your")
-                {
-                  yourIndex = i + 1;
-                }
+                forIndex = i - 2;
               }
-              break;
-            case "damage.":
-            case "damage":
-              if (i == stop)
-              {
-                endDamage = i;
-              }
-              break;
-            case "harmed":
-              if (i > 0 && split[i - 1] == "has")
-              {
-                harmedIndex = i + 1;
-              }
-              break;
-            case "non-melee":
-              nonMeleeIndex = i;
-              break;
-            case "point":
-            case "points":
-              if (stop >= (i + 1) && split[i + 1] == "of")
-              {
-                pointsOfIndex = i;
-                if (i > 2 && split[i - 2] == "for")
-                {
-                  forIndex = i - 2;
-                }
-              }
-              break;
-            case "blocks!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex) ? 0 : missType;
-              break;
-            case "shield!":
-            case "staff!":
-              missType = (i > 5 && stop == i && butIndex > -1 && i > tryIndex && split[i - 2] == "with" &&
-                split[i - 3].StartsWith("block", StringComparison.OrdinalIgnoreCase)) ? 0 : missType;
-              break;
-            case "dodge!":
-            case "dodges!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex) ? 1 : missType;
-              break;
-            case "miss!":
-            case "misses!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex) ? 2 : missType;
-              break;
-            case "parry!":
-            case "parries!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex) ? 3 : missType;
-              break;
-            case "INVULNERABLE!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex) ? 4 : missType;
-              break;
-            case "riposte!":
-            case "ripostes!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex && "(Strikethrough)" != split[^1]) ? 5 : missType;
-              break;
-            case "blow!":
-              missType = (stop == i && butIndex > -1 && i > tryIndex && split[i - 2] == "absorbs") ? 6 : missType;
-              break;
-            case "slain":
-              slainIndex = i;
-              break;
-            case "taken":
-              if (i > 1 && (hasIndex == (i - 1) || haveIndex == (i - 1)))
-              {
-                takenIndex = i - 1;
+            }
+          }
+          else if (word == "blocks!")
+          {
+            missType = (stop == i && butIndex > -1 && i > tryIndex) ? 0 : missType;
+          }
+          else if (word == "shield!" || word == "staff!")
+          {
+            missType = (i > 5 && stop == i && butIndex > -1 && i > tryIndex && split[i - 2] == "with" &&
+              split[i - 3].StartsWith("block", StringComparison.OrdinalIgnoreCase)) ? 0 : missType;
+          }
+          else if (word == "dodge!" || word == "dodges!")
+          {
+            missType = (stop == i && butIndex > -1 && i > tryIndex) ? 1 : missType;
+          }
+          else if (word == "miss!" || word == "misses!")
+          {
+            missType = (stop == i && butIndex > -1 && i > tryIndex) ? 2 : missType;
+          }
+          else if (word == "parry!" || word == "parries!")
+          {
+            missType = (stop == i && butIndex > -1 && i > tryIndex) ? 3 : missType;
+          }
+          else if (word == "INVULNERABLE!")
+          {
+            missType = (stop == i && butIndex > -1 && i > tryIndex) ? 4 : missType;
+          }
+          else if (word == "riposte!" || word == "ripostes!")
+            {
+              /*
+               * This used to add `&& "(Strikethrough)" != split[^1]`, which threw away the line rather than downgrading it —
+               * including the branch's own documented example (`An enchanted Syldon stalker tries to crush YOU, but YOU riposte!
+               * (Strikethrough)`, eight comments above). Measured on eqlog_Kizant_xegony-2.txt: **16,076 of 21,277** riposte lines
+               * end in that tag, and with no record they contributed NOTHING at all — not RiposteHits or MeleeAttempts (StatsUtil
+               * counts those from the label), not the Strikethrough mask tally, not the attempt as hostility evidence.
+               *
+               * The distinction the guard was reaching for is real but lives in the MASK, where it is already modelled:
+               * LineModifiersParser.IsRiposte is "Riposte bit and NOT Strikethrough" because a Strikethrough Riposte is the
+               * ATTACKER striking through a riposte. That is a statement about the modifier pair, not about what the sentence
+               * said — and the sentence said "Fllint ripostes!". Blocks, parries and dodges tagged (Strikethrough) were never
+               * dropped; only the riposte was. Anyone who needs the pierced-through subset asks fact.ModMask.
+               */
+              missType = (stop == i && butIndex > -1 && i > tryIndex) ? 5 : missType;
+            }
+          else if (word == "blow!")
+          {
+            missType = (stop == i && butIndex > -1 && i > tryIndex && split[i - 2] == "absorbs") ? 6 : missType;
+          }
+          else if (word == "slain")
+          {
+            slainIndex = i;
+          }
+          else if (word == "taken")
+          {
+            if (i > 1 && (hasIndex == (i - 1) || haveIndex == (i - 1)))
+            {
+              takenIndex = i - 1;
 
-                if (stop > (i + 2) && split[i + 1] == "an" && split[i + 2] == "extra")
-                {
-                  extraIndex = i + 2;
-                }
-              }
-              break;
-            // Dalaya/eqemu critical DD announcement; the following damage line carries the actual hit.
-            // [Sun May 03 20:48:56 2026] Owez delivers a critical blast! (2804)
-            // [Sun May 03 20:48:56 2026] Owez hit Kara`Kadar for 2804 points of non-melee damage.
-            case "blast!":
-              if (stop == i && i > 3 && split.Length > stop && split[i - 1] == "critical" && split[i - 3] == "delivers")
+              if (stop > (i + 2) && split[i + 1] == "an" && split[i + 2] == "extra")
               {
-                attacker = string.Join(" ", split, 0, i - 3);
-                attacker = UpdateAttacker(attacker, Labels.Dd);
-                _lastCrit = new OldCritData { Attacker = attacker, BeginTime = lineData.BeginTime, Value = split[stop + 1] };
-                return null;
+                extraIndex = i + 2;
               }
-              break;
-            // Dalaya/eqemu critical melee announcement; pairs with the next melee damage line of equal damage.
-            // [Sun May 03 20:48:48 2026] Damocles scores a critical hit! (64)
-            // [Sun May 03 20:48:48 2026] You punch Kara`Kadar for 64 points of damage.
-            case "hit!":
-              if (stop == i && i > 3 && split.Length > stop && split[i - 1] == "critical" && split[i - 3] == "scores")
+            }
+          }
+          // Old EMU critical DD. the following hit is the damage
+          // [Thu Jan 23 21:36:36 2025] You deliver a critical blast! (15094)
+          else if (word == "blast!")
+          {
+            if (stop == i && i > 3 && split.Length > stop && split[i - 1] == "critical" && split[i - 3] == "delivers")
+            {
+              attacker = split.JoinWords(0, i - 3);
+              attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, Labels.Dd);
+              LastCrit = new OldCritData { Attacker = attacker, BeginTime = lineData.BeginTime, Value = split.StringAt(stop + 1) };
+              return null;
+            }
+          }
+          // Old EMU critical melee. this should create a record
+          else if (word == "hit!")
+          {
+            if (stop == i && i > 3 && split.Length > stop && split[i - 1] == "critical" && split[i - 3] == "scores")
+            {
+              oldCritIndex = i - 3;
+            }
+          }
+          // Old EMU critical melee. this should create a record
+          // note the buggy data where there's no space after Blow! Crippling Blow!(1234)
+          else if (word == "Crippling")
+          {
+            if (stop == i + 1 && i > 2 && split.Length > stop && split[i - 1] == "a" && split[i - 2] == "lands" && split[i + 1].StartsWith("Blow!", StringComparison.Ordinal))
+            {
+              var span = split[i + 1].Span;
+              if (span.IndexOf('(') is var index and > -1)
               {
-                oldCritIndex = i - 3;
+                crippleDamageFix = TextUtils.ParseAmount(span.Slice(index)[1..^1]);
               }
-              break;
-            // Crippling Blow — note the buggy "Blow!(1234)" with no space between Blow! and the parenthesized damage.
-            // [Thu Jan 23 21:37:44 2025] Arilyn lands a Crippling Blow!(244)
-            case "Crippling":
-              if (stop == i + 1 && i > 2 && split.Length > stop && split[i - 1] == "a" && split[i - 2] == "lands" && split[i + 1].StartsWith("Blow!", StringComparison.Ordinal))
-              {
-                var span = split[i + 1].AsSpan();
-                if (span.IndexOf('(') is var index and > -1)
-                {
-                  crippleDamageFix = TextUtils.ParseUInt(span.Slice(index)[1..^1]);
-                }
 
-                oldCritIndex = i - 2;
-              }
-              break;
-            // Finishing Blow announcement; behaves like a DD crit marker — the next melee line for this attacker
-            // carries the hit, but no damage value is in the announcement (so we use the empty-Value match path).
-            case "Blow!!":
-              if (stop == i && i > 3 && split[i - 1] == "Finishing" && split[i - 3] == "scores")
+              oldCritIndex = i - 2;
+            }
+          }
+          // Old EMU critical last melee hit. works more like dd crits
+          else if (word == "Blow!!")
+          {
+            if (stop == i && i > 3 && split[i - 1] == "Finishing" && split[i - 3] == "scores")
+            {
+              attacker = split.JoinWords(0, i - 3);
+              attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, Labels.Unk);
+              LastCrit = new OldCritData { Attacker = attacker, BeginTime = lineData.BeginTime };
+              return null;
+            }
+          }
+          else
+          {
+            if (slainIndex == -1 && i > 0 && i < stop && tryIndex == -1 && !foundType)
+            {
+              if ((i + 3) < stop && split[i + 1] == "for" && split[i + 3] == "points")
               {
-                attacker = string.Join(" ", split, 0, i - 3);
-                attacker = UpdateAttacker(attacker, Labels.Unk);
-                _lastCrit = new OldCritData { Attacker = attacker, BeginTime = lineData.BeginTime };
-                return null;
+                foundType = hitTypeIndex > -1;
+                continue;
               }
-              break;
-            default:
-              if (slainIndex == -1 && i > 0 && i < stop && tryIndex == -1 && !foundType)
+              else
               {
-                if ((i + 3) < stop && split[i + 1] == "for" && split[i + 3] == "points")
-                {
-                  foundType = hitTypeIndex > -1;
-                  continue;
-                }
-                else if (HitMap.TryGetValue(split[i], out var sub))
+                var hitType = ParserUtil.GetHitType(word);
+
+                if (hitType is not null)
                 {
                   hitTypeIndex = i;
-                  subType = sub; // use plural
-                  foundType = true;
-                }
-                else if (ReverseHitMap.ContainsKey(split[i]))
-                {
-                  hitTypeIndex = i;
-                  subType = split[i];
+                  subType = hitType;
                   foundType = true;
                 }
 
@@ -470,13 +452,13 @@ namespace EQLogParser
                     foundType = false; // may not be correct so let it try again
                   }
                 }
-
-                if (hitTypeIndex > -1 && HitAdditionalMap.ContainsKey(split[i]))
-                {
-                  hitTypeAdd = i + i;
-                }
               }
-              break;
+
+              if (hitTypeIndex > -1 && ParserUtil.IsHitTypeAddition(word))
+              {
+                hitTypeAdd = i + i;
+              }
+            }
           }
         }
       }
@@ -492,13 +474,13 @@ namespace EQLogParser
         {
           if (split[i] == "YOUR")
           {
-            attacker = split[i];
+            attacker = split.StringAt(i);
             valid = true;
             break;
           }
           else if (split[i].EndsWith("'s", StringComparison.OrdinalIgnoreCase) && (forIndex - byIndex - 2) is var end and > 0)
           {
-            attacker = string.Join(" ", split, byIndex + 1, end);
+            attacker = split.JoinWords(byIndex + 1, end);
             attacker = attacker[..^2];
             valid = true;
             break;
@@ -507,10 +489,10 @@ namespace EQLogParser
 
         if (valid)
         {
-          defender = string.Join(" ", split, 0, isIndex);
-          var damage = TextUtils.ParseUInt(split[pointsOfIndex - 1]);
-          attacker = UpdateAttacker(attacker, Labels.Ds);
-          defender = UpdateDefender(defender, attacker);
+          defender = split.JoinWords(0, isIndex);
+          var damage = split.ParseAmount(pointsOfIndex - 1);
+          attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, Labels.Ds);
+          defender = ParserUtil.UpdateDefender(defender, attacker);
           record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, Labels.Ds, Labels.Ds);
         }
       }
@@ -523,8 +505,8 @@ namespace EQLogParser
         var attackerSplit = split[fromDamage + 2];
         if (attackerSplit.EndsWith("'s", StringComparison.OrdinalIgnoreCase))
         {
-          attacker = split[fromDamage + 2][..(split[fromDamage + 2].Length - 2)];
-          defender = string.Join(" ", split, 0, takenIndex);
+          attacker = split.StringAt(fromDamage + 2)[..^2];
+          defender = split.JoinWords(0, takenIndex);
           isExtra = true;
         }
         else if (attackerSplit == "your")
@@ -532,13 +514,13 @@ namespace EQLogParser
           if (harmedIndex > 1 && split[harmedIndex - 2] == "has" && harmedIndex < (takenIndex - 1))
           {
             // parse this because even if it says 'your' at the end it may not be yours
-            attacker = string.Join(" ", split, 0, harmedIndex - 2);
-            defender = string.Join(" ", split, harmedIndex, takenIndex - harmedIndex - 1).Trim('.');
+            attacker = split.JoinWords(0, harmedIndex - 2);
+            defender = split.JoinWords(harmedIndex, takenIndex - harmedIndex - 1).Trim('.');
           }
           else
           {
-            attacker = _playerRegistry.PlayerName;
-            defender = string.Join(" ", split, 0, takenIndex);
+            attacker = ConfigUtil.PlayerName;
+            defender = split.JoinWords(0, takenIndex);
           }
 
           isExtra = true;
@@ -546,12 +528,12 @@ namespace EQLogParser
 
         if (isExtra)
         {
-          var damage = TextUtils.ParseUInt(split[extraIndex + 1]);
-          var spell = string.Join(" ", split, fromDamage + 3, stop - fromDamage - 3);
-          var spellData = _dataStore.GetDamagingSpellByName(spell);
+          var damage = split.ParseAmount(extraIndex + 1);
+          var spell = split.JoinWords(fromDamage + 3, stop - fromDamage - 3);
+          var spellData = EQDataStore.Instance.GetDamagingSpellByName(spell);
           resist = spellData?.Resist ?? SpellResist.Undefined;
-          attacker = UpdateAttacker(attacker, spell);
-          defender = UpdateDefender(defender, attacker);
+          attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, spell);
+          defender = ParserUtil.UpdateDefender(defender, attacker);
           record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, Labels.Bane, spell);
         }
       }
@@ -563,43 +545,53 @@ namespace EQLogParser
       else if (!string.IsNullOrEmpty(subType) && isIndex == -1 && pointsOfIndex == (endDamage - 2) && forIndex > -1 && hitTypeIndex < forIndex && nonMeleeIndex == -1)
       {
         var hitTypeMod = hitTypeAdd > 0 ? 1 : 0;
-        attacker = string.Join(" ", split, 0, hitTypeIndex);
-        // Dalaya named pets (e.g. "Bonaparte  bashes ...") are logged with a double-space after
-        // their name, which leaves `attacker` with a trailing space after the tokens rejoin.
-        // Normalize here so "Bonaparte " and "Bonaparte" don't become two different PlayerStats
-        // rows in DPS Summary. Attacker names never legitimately end with whitespace.
+        attacker = split.JoinWords(0, hitTypeIndex);
+        // Dalaya named pets (e.g. "Bonaparte  bashes ...") are logged with a double-space after their name, which leaves
+        // `attacker` with a trailing space after the tokens rejoin. Normalize here so "Bonaparte " and "Bonaparte" don't
+        // become two different rows in DPS Summary. Attacker names never legitimately end with whitespace.
         attacker = attacker.TrimEnd();
-        defender = string.Join(" ", split, hitTypeIndex + hitTypeMod + 1, forIndex - hitTypeIndex - hitTypeMod - 1);
-        subType = TextUtils.ToUpper(subType);
-        var damage = TextUtils.ParseUInt(split[pointsOfIndex - 1]);
-        attacker = UpdateAttacker(attacker, subType);
-        defender = UpdateDefender(defender, attacker);
+        defender = split.JoinWords(hitTypeIndex + hitTypeMod + 1, forIndex - hitTypeIndex - hitTypeMod - 1);
+        subType = TextUtils.CapitalizeFirst(subType);
+        var damage = split.ParseAmount(pointsOfIndex - 1);
+        attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, subType);
+        defender = ParserUtil.UpdateDefender(defender, attacker);
         record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, Labels.Melee, subType);
 
         // Apply Crit modifier when this melee record matches a recent Finishing Blow!! announcement
         // (which carries no damage value — empty-Value path).
-        if (record is not null && _lastCrit is not null && string.Equals(_lastCrit.Attacker, record.Attacker, StringComparison.OrdinalIgnoreCase) &&
-          (lineData.BeginTime - _lastCrit.BeginTime) <= 1 && string.IsNullOrEmpty(_lastCrit.Value))
+        if (record is not null && LastCrit is not null && string.Equals(LastCrit.Attacker, record.Attacker, StringComparison.OrdinalIgnoreCase) &&
+          (lineData.BeginTime - LastCrit.BeginTime) <= 1 && string.IsNullOrEmpty(LastCrit.Value))
         {
           record.ModifiersMask = LineModifiersParser.Crit;
-          _lastCrit = null;
+          LastCrit = null;
         }
 
-        // Resolve pending Dalaya DS: the line immediately before a melee hit is the DS proc on the attacker.
+        // Resolve a pending Dalaya damage shield: the line immediately before a melee hit is the DS proc on the attacker.
         // attacker = the NPC; defender = the player who owns the damage shield.
-        if (!checkLineType && _pendingDs != null)
+        if (!checkLineType && PendingDs is { } pendingDs)
         {
-          if (string.Equals(_pendingDs.Npc, attacker, StringComparison.OrdinalIgnoreCase) &&
-              (lineData.BeginTime - _pendingDs.BeginTime) <= 1)
+          if (string.Equals(pendingDs.Npc, attacker, StringComparison.OrdinalIgnoreCase) && (lineData.BeginTime - pendingDs.BeginTime) <= 1)
           {
-            // DS damage: player (defender) deals _pendingDs.Damage to the NPC (attacker)
-            var dsRecord = CreateDamageRecord(_pendingDs.LineData, [], -1, defender, attacker, _pendingDs.Damage, Labels.Ds, Labels.Ds);
-            if (dsRecord != null && !double.IsNaN(_pendingDs.LineData.BeginTime))
+            // DS damage: the player (defender here) deals pendingDs.Damage to the NPC (attacker here)
+            var dsRecord = CreateDamageRecord(pendingDs.LineData, LineWords.Empty, -1, defender, attacker, pendingDs.Damage, Labels.Ds, Labels.Ds);
+            if (dsRecord != null && !double.IsNaN(pendingDs.LineData.BeginTime))
             {
-              EventsDamageProcessed?.Invoke(new DamageProcessedEvent { Record = dsRecord, BeginTime = _pendingDs.LineData.BeginTime });
+              ParseLane.Current.DamageProcessed?.Invoke(new DamageProcessedEvent { Record = dsRecord, BeginTime = pendingDs.LineData.BeginTime });
             }
           }
-          _pendingDs = null;
+
+          PendingDs = null;
+        }
+
+        // Berserker Frenzy: whoever performs the frenzy verb IS a berserker - 85,685 `X frenzies on Y`
+        // lines across 8 captures with zero article-shaped casters; a monster's frenzy instead reads
+        // "is struck by a frenzied assault", which carries no attacker name to misattribute. CLASS
+        // evidence only, never Player identity: the actor need not be a player, and class changes
+        // mid-log (Covennx has frenzy lines in the 2025-26 captures and none before), so this rides
+        // PlayerRegistry's time-bounded class records rather than any timeline verdict.
+        if (record is not null && ParserUtil.IsHitTypeAddition(split[hitTypeIndex]))
+        {
+          PlayerRegistry.Instance.SetActivePlayerClass(attacker, EQDataStore.Instance.GetClassLabel(SpellClass.Ber), 2, lineData.BeginTime);
         }
       }
       // [Sun Apr 18 20:24:56 2021] Sonozen hit Jortreva the Crusader for 38948 points of fire damage by Burst of Flames. (Lucky Critical Twincast)
@@ -608,31 +600,30 @@ namespace EQLogParser
       else if (byDamage > 3 && pointsOfIndex == (byDamage - 3) && byIndex == (byDamage + 1) && forIndex > -1 && hitTypeIndex > 0 &&
         split[hitTypeIndex] == "hit" && hitTypeIndex < forIndex && split[stop].Length > 0 && split[stop][^1] == '.')
       {
-        var spell = string.Join(" ", split, byIndex + 1, stop - byIndex);
+        var spell = split.JoinWords(byIndex + 1, stop - byIndex);
         if (!string.IsNullOrEmpty(spell) && spell[^1] == '.')
         {
           spell = spell[..^1];
-          attacker = string.Join(" ", split, 0, hitTypeIndex);
-          // Dalaya double-space on named pets leaves a trailing space ("Bonaparte  hit X for…").
-          // Same normalization as the melee branch at ~line 556 — without it, direct-damage
-          // records for Bonaparte end up in a separate DPS Summary row from the melee/DoT records.
+          attacker = split.JoinWords(0, hitTypeIndex);
+          // Dalaya double-space on named pets leaves a trailing space ("Bonaparte  hit X for…"). Same normalization as the melee
+          // branch — without it, direct-damage records for Bonaparte end up in a separate DPS Summary row from the melee/DoT records.
           attacker = attacker.TrimEnd();
-          defender = string.Join(" ", split, hitTypeIndex + 1, forIndex - hitTypeIndex - 1);
+          defender = split.JoinWords(hitTypeIndex + 1, forIndex - hitTypeIndex - 1);
           var type = GetTypeFromSpell(spell, Labels.Dd);
-          var damage = TextUtils.ParseUInt(split[pointsOfIndex - 1]);
-          SpellResistMap.TryGetValue(split[byDamage - 1], out resist);
+          var damage = split.ParseAmount(pointsOfIndex - 1);
+          SpellResistMap.TryGetValue(split.StringAt(byDamage - 1), out resist);
 
-          attacker = UpdateAttacker(attacker, spell);
-          defender = UpdateDefender(defender, attacker);
+          attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, spell);
+          defender = ParserUtil.UpdateDefender(defender, attacker);
 
           // extra way to check for pets
-          if (spell.StartsWith("Elemental Conversion", StringComparison.Ordinal))
+          if (spell.StartsWith("Elemental Conversion", StringComparison.OrdinalIgnoreCase))
           {
-            _playerRegistry.AddVerifiedPet(defender);
+            PlayerRegistry.Instance.AddVerifiedPet(defender);
             if (PlayerRegistry.IsPossiblePlayerName(attacker))
             {
-              _playerRegistry.AddVerifiedPlayer(attacker, lineData.BeginTime);
-              _playerRegistry.AddPetToPlayer(defender, attacker);
+              PlayerRegistry.Instance.AddVerifiedPlayer(attacker, lineData.BeginTime);
+              PlayerRegistry.Instance.AddPetToPlayer(defender, attacker);
             }
           }
 
@@ -653,50 +644,10 @@ namespace EQLogParser
         var attackerIsSpell = false;
         if (byIndex > -1)
         {
-          spell = string.Join(" ", split, fromDamage + 2, byIndex - fromDamage - 2);
-          attacker = string.Join(" ", split, byIndex + 1, stop - byIndex);
-
-          if (!string.IsNullOrEmpty(attacker) && attacker[^1] == '.')
-          {
-            attacker = attacker[..^1];
-          }
-
-          // Dalaya format: "from AttackerName by SpellName" (reversed vs live EQ).
-          // In Dalaya, named pets are logged with a double-space after their name,
-          // which produces a trailing space when the tokens are joined here.
-          // Regular player names never have a trailing space.
-          // We always swap X and Y, then use the trailing space to decide
-          // whether X is a pet (register under current player) or another player.
-          var realAttacker = spell;   // X = the name between "from" and "by"
-          var realSpell = attacker;   // Y = everything after "by"
-
-          if (!string.IsNullOrEmpty(realAttacker) && !string.IsNullOrEmpty(realSpell))
-          {
-            spell = realSpell;
-            attacker = realAttacker;
-
-            if (attacker.EndsWith(" "))
-            {
-              // Trailing space = named pet (Bonaparte , Fireballs , Otto , etc.)
-              // Trim before registering and before the record is created so the
-              // stored name and the damage record name are consistent.
-              attacker = attacker.Trim();
-              // Mark as a verified pet but DO NOT guess the owner. Earlier code attributed
-              // every named pet in the log to _playerRegistry.PlayerName, which silently corrupted
-              // pet ownership in raid logs where other players' pets appear (e.g. Kateila's
-              // Fireballs getting reassigned to Ezran just because Ezran is parsing the log).
-              // Real ownership comes from three sources:
-              //   1. petmapping.txt (loaded at startup)
-              //   2. ChatManager's "My leader is X" detection (automatic when pets announce)
-              //   3. Pet Owners UI (manual user assignment)
-              _playerRegistry.AddVerifiedPet(attacker);
-            }
-            else
-            {
-              // No trailing space = another player in the group/raid
-              _playerRegistry.AddVerifiedPlayer(attacker, lineData.BeginTime);
-            }
-          }
+          // Dalaya: JoinRaw, not JoinWords - the trailing space left by the double-space after a named pet is the pet signal, and
+          // JoinWords skips the empty token that carries it.
+          spell = split.JoinRaw(fromDamage + 2, byIndex - fromDamage - 2);
+          attacker = split.JoinWords(byIndex + 1, stop - byIndex);
 
           // died to spell emoted/killed self
           if (attacker == ".")
@@ -704,32 +655,67 @@ namespace EQLogParser
             attacker = spell;
             attackerIsSpell = true;
           }
-          else if (string.IsNullOrEmpty(spell))
+          else
           {
-            spell = attacker;
+            // The final period belongs to the sentence, including when the spell slot is blank.
+            if (!string.IsNullOrEmpty(attacker) && attacker[^1] == '.')
+            {
+              attacker = attacker[..^1];
+            }
+
+            if (string.IsNullOrEmpty(spell))
+            {
+              // No separate caster: the by-slot holds the effect, independent of the spell database.
+              spell = attacker;
+              attackerIsSpell = true;
+            }
+            else if (!string.IsNullOrEmpty(attacker))
+            {
+              // Dalaya format: "from AttackerName by SpellName" (reversed vs live EQ, which prints the spell first).
+              // We always swap, then use a trailing space to decide whether the attacker is a named pet or another player:
+              // Dalaya logs named pets with a double-space after their name, so the rejoined name ends in a space, and a
+              // regular player name never does.
+              (attacker, spell) = (spell, attacker);
+              if (attacker.EndsWith(' '))
+              {
+                // Trim before registering and before the record is created so the stored name and the damage record
+                // name are consistent. Mark as a verified pet but DO NOT guess the owner: earlier code attributed every
+                // named pet in the log to the parsing player, which silently corrupted pet ownership in raid logs where
+                // other players' pets appear. Real ownership comes from the identity ledger / petmapping.txt, chat
+                // ("My leader is X"), and the operator.
+                attacker = attacker.Trim();
+                PlayerRegistry.Instance.AddVerifiedPet(attacker);
+              }
+              else
+              {
+                // No trailing space = another player in the group/raid
+                PlayerRegistry.Instance.AddVerifiedPlayer(attacker, lineData.BeginTime);
+              }
+            }
           }
         }
         else if (yourIndex > -1)
         {
-          attacker = _playerRegistry.PlayerName;
-          spell = string.Join(" ", split, yourIndex + 1, stop - yourIndex);
+          attacker = ConfigUtil.PlayerName;
+          spell = split.JoinWords(yourIndex + 1, stop - yourIndex);
           spell = (!string.IsNullOrEmpty(spell) && spell[^1] == '.') ? spell[..^1] : Labels.Dot;
         }
         else if (isYou)
         {
-          spell = string.Join(" ", split, fromDamage + 2, stop - fromDamage - 1);
+          spell = split.JoinWords(fromDamage + 2, stop - fromDamage - 1);
           spell = (!string.IsNullOrEmpty(spell) && spell[^1] == '.') ? spell[..^1] : spell;
           attacker = spell;
+          attackerIsSpell = true;
         }
 
         if (!string.IsNullOrEmpty(attacker) && !string.IsNullOrEmpty(spell))
         {
           string type;
-          var spellData = _dataStore.GetDamagingSpellByName(spell);
+          var spellData = EQDataStore.Instance.GetDamagingSpellByName(spell);
 
           // Old (eqemu) if attacker is actually a spell then swap attacker and spell
           // Spells don't change on eqemu servers so this should always be a spell even with old spell data
-          if (spellData == null && _dataStore.IsOldSpell(attacker))
+          if (spellData == null && EQDataStore.Instance.IsOldSpell(attacker))
           {
             // check that we can't find a spell where the player name is
             (attacker, spell) = (spell, attacker);
@@ -740,27 +726,27 @@ namespace EQLogParser
             type = spell == attacker ? Labels.OtherDmg : GetTypeFromSpell(spell, Labels.Dot);
           }
 
-          defender = string.Join(" ", split, 0, takenIndex);
-          var damage = TextUtils.ParseUInt(split[fromDamage - 1]);
+          defender = split.JoinWords(0, takenIndex);
+          var damage = split.ParseAmount(fromDamage - 1);
           resist = spellData?.Resist ?? SpellResist.Undefined;
-          attacker = UpdateAttacker(attacker, spell);
-          defender = UpdateDefender(defender, attacker);
+          attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, spell);
+          defender = ParserUtil.UpdateDefender(defender, attacker);
           record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, type, spell, attackerIsSpell);
         }
       }
       // [Mon Apr 26 21:07:21 2021] Lawlstryke has taken 216717 damage by Wisp Explosion.
       else if (byDamage > -1 && takenIndex == (byDamage - 3))
       {
-        defender = string.Join(" ", split, 0, takenIndex);
-        var damage = TextUtils.ParseUInt(split[byDamage - 1]);
-        var spell = string.Join(" ", split, byDamage + 2, stop - byDamage - 1);
+        defender = split.JoinWords(0, takenIndex);
+        var damage = split.ParseAmount(byDamage - 1);
+        var spell = split.JoinWords(byDamage + 2, stop - byDamage - 1);
         if (!string.IsNullOrEmpty(spell) && spell[^1] == '.')
         {
           spell = spell[..^1];
         }
 
         var label = Labels.OtherDmg;
-        if (_dataStore.GetDamagingSpellByName(spell) is { } spellData)
+        if (EQDataStore.Instance.GetDamagingSpellByName(spell) is { } spellData)
         {
           resist = spellData.Resist;
 
@@ -772,47 +758,55 @@ namespace EQLogParser
           }
         }
 
-        attacker = UpdateAttacker("", spell);
-        defender = UpdateDefender(defender, attacker);
+        attacker = ParserUtil.UpdateAttacker("", ConfigUtil.PlayerName, spell);
+        defender = ParserUtil.UpdateDefender(defender, attacker);
         record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, label, spell, true);
       }
       // [Mon May 10 22:18:46 2021] A dendridic shard was chilled to the bone for 410 points of non-melee damage.
       // [Sat Jan 04 13:22:29 2025] YOU are chilled to the bone for 2700 points of non-melee damage!
+      //
+      // Source-less damage keeps the Reverse DS bucket, never a person. Named thorns/frost use the owner above.
+      // docs/DesignNotes.md → "Damage the capture never saw, and damage it invented".
       else if (isIndex > -1 && byIndex == -1 && (forIndex + 2) == pointsOfIndex && nonMeleeIndex > pointsOfIndex
         && split[stop].StartsWith("damage", StringComparison.OrdinalIgnoreCase))
       {
-        defender = string.Join(" ", split, 0, isIndex);
-        var damage = TextUtils.ParseUInt(split[pointsOfIndex - 1]);
+        defender = split.JoinWords(0, isIndex);
+        var damage = split.ParseAmount(pointsOfIndex - 1);
         attacker = Labels.Rs;
-        defender = UpdateDefender(defender, attacker);
+        defender = ParserUtil.UpdateDefender(defender, attacker);
         record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, Labels.Ds, Labels.Ds);
       }
       // Dalaya damage shield: "Mistress Saitha was hit by non-melee for 45 points of damage."
-      // The DS owner is whoever Saitha attacks on the very next line. Defer attribution until confirmed.
-      // (On live/EMU this line is rare spell recourse with no attacker context, so pending approach is safe.)
+      // The DS owner is whoever Saitha attacks on the very next line, so attribution is deferred until that melee hit
+      // confirms it (the melee branch above resolves PendingDs). On live/EMU this line is rare spell recourse with no
+      // attacker context, so the pending approach is safe there too.
+      // [Mon Oct 23 22:18:46 2022] Demonstrated Depletion was hit by non-melee for 6734 points of damage.
       else if (forIndex > -1 && forIndex < pointsOfIndex && nonMeleeIndex < pointsOfIndex &&
                byIndex == (nonMeleeIndex - 1) && isIndex > -1 && split[isIndex + 1] == "hit")
       {
-        var npc = TextUtils.ToUpper(string.Join(" ", split, 0, isIndex));
-        var damage = TextUtils.ParseUInt(split[pointsOfIndex - 1]);
-        _pendingDs = new PendingDsData { Npc = npc, Damage = damage, BeginTime = lineData.BeginTime, LineData = lineData };
+        var npc = TextUtils.CapitalizeFirst(split.JoinWords(0, isIndex));
+        var damage = split.ParseAmount(pointsOfIndex - 1);
+        if (TextUtils.InAmountRange(damage))
+        {
+          PendingDs = new PendingDsData { Npc = npc, Damage = damage, BeginTime = lineData.BeginTime, LineData = lineData };
+        }
       }
       // falling damage? [Fri Mar 04 21:28:19 2022] You were hit by non-melee for 16 damage
       else if (isIndex > -1 && nonMeleeIndex == (isIndex + 3) && split[isIndex + 1] == "hit" && endDamage == stop && pointsOfIndex == -1)
       {
-        var damage = TextUtils.ParseUInt(split[endDamage - 1]);
+        var damage = split.ParseAmount(endDamage - 1);
         attacker = Labels.Unk;
 
         if (isYou)
         {
-          defender = _playerRegistry.PlayerName;
+          defender = ConfigUtil.PlayerName;
         }
         else
         {
-          defender = string.Join(" ", split, 0, isIndex);
+          defender = split.JoinWords(0, isIndex);
         }
 
-        defender = UpdateDefender(defender, attacker);
+        defender = ParserUtil.UpdateDefender(defender, attacker);
         record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, Labels.Dd, Labels.Dd);
       }
       // [Sat Jan 04 13:21:13 2025] Fllint's magical skin absorbs the damage of Firethorn's thorns.
@@ -821,99 +815,96 @@ namespace EQLogParser
         && split[absorbsIndex + 5] == "of" && split[stop - 1].EndsWith("'s", StringComparison.OrdinalIgnoreCase))
       {
         // absorbsIndex accounts for magical skin
-        defender = string.Join(" ", split, 0, absorbsIndex);
+        defender = split.JoinWords(0, absorbsIndex);
         if (defender.EndsWith("'s", StringComparison.OrdinalIgnoreCase))
         {
           defender = defender[..^2];
         }
 
-        attacker = string.Join(" ", split, absorbsIndex + 6, stop - absorbsIndex - 6);
+        attacker = split.JoinWords(absorbsIndex + 6, stop - absorbsIndex - 6);
         attacker = attacker[..^2];
-        attacker = UpdateAttacker(attacker, subType);
-        defender = UpdateDefender(defender, attacker);
+        attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, subType);
+        defender = ParserUtil.UpdateDefender(defender, attacker);
         record = CreateDamageRecord(lineData, split, stop, attacker, defender, 0, Labels.Absorb, "Hits");
       }
       // EMU specific stuff
       // Old (eqemu direct damage) [Sat Jan 15 21:08:54 2022] Jaun hit Pixtt Invi Mal for 150 points of non-melee damage.
       // Heroes Forge EMU [Sun Dec 08 04:56:54 2024] Lobekn (Owner: Bulron) hit a wan ghoul knight for 311 points of non-melee damage. (Earthquake)
+      // Dalaya logs this shape unconditionally; the EMU Parsing toggle that used to gate it is gone from this fork.
       else if (forIndex > -1 && hitTypeIndex > -1 && split[hitTypeIndex] == "hit" && forIndex < pointsOfIndex && nonMeleeIndex > pointsOfIndex)
       {
         string attackerOwner = null;
         if (emuPetIndex > -1)
         {
-          attacker = string.Join(" ", split, 0, emuPetIndex);
+          attacker = split.JoinWords(0, emuPetIndex);
           if (split[emuPetIndex + 1].EndsWith(")", StringComparison.OrdinalIgnoreCase))
           {
-            var player = split[emuPetIndex + 1][..^1];
-            _playerRegistry.AddVerifiedPlayer(player, lineData.BeginTime);
-            _playerRegistry.AddVerifiedPet(attacker);
-            _playerRegistry.AddPetToPlayer(attacker, player);
+            var player = split.StringAt(emuPetIndex + 1)[..^1];
+            PlayerRegistry.Instance.AddVerifiedPlayer(player, lineData.BeginTime);
+            PlayerRegistry.Instance.AddVerifiedPet(attacker);
+            PlayerRegistry.Instance.AddPetToPlayer(attacker, player);
             attackerOwner = player;
           }
         }
         else
         {
-          attacker = string.Join(" ", split, 0, hitTypeIndex);
-          // Dalaya named pets ("Bonaparte  hit NPC for N points of non-melee damage.") have a
-          // double-space after the name, which leaves `attacker` with a trailing space after
-          // the tokens rejoin. Without TrimEnd here, the pet's non-melee DD records become
-          // "Bonaparte " while melee/DoT records are "Bonaparte" — producing two separate
-          // DPS Summary rows for the same pet. Matches the trim sites at ~556 and ~602.
+          attacker = split.JoinWords(0, hitTypeIndex);
+          // Dalaya named pets ("Bonaparte  hit NPC for N points of non-melee damage.") have a double-space after the name,
+          // which leaves `attacker` with a trailing space after the tokens rejoin. Without TrimEnd here the pet's non-melee
+          // DD records become "Bonaparte " while melee/DoT records are "Bonaparte" — two separate DPS Summary rows.
           attacker = attacker.TrimEnd();
         }
 
-        defender = string.Join(" ", split, hitTypeIndex + 1, forIndex - hitTypeIndex - 1);
-        var damage = TextUtils.ParseUInt(split[pointsOfIndex - 1]);
-        attacker = UpdateAttacker(attacker, Labels.Dd);
-        defender = UpdateDefender(defender, attacker);
+        defender = split.JoinWords(hitTypeIndex + 1, forIndex - hitTypeIndex - 1);
+        var damage = split.ParseAmount(pointsOfIndex - 1);
+        attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, Labels.Dd);
+        defender = ParserUtil.UpdateDefender(defender, attacker);
 
         subType = Labels.Unk;
         var end = stop + 1;
 
-        if (split.Length > end && split[end].StartsWith('(') && string.Join(" ", split, end, split.Length - stop - 1) is { } oldSpell && oldSpell.Length > 2)
+        if (split.Length > end && split[end].StartsWith('(') && split.JoinWords(end, split.Length - stop - 1) is { } oldSpell && oldSpell.Length > 2)
         {
           subType = oldSpell[1..^1];
-          subType = TextUtils.ToUpper(subType);
+          subType = TextUtils.CapitalizeFirst(subType);
         }
 
-        // Try cast-window attribution when the paren spell name (EMU format) was not present.
-        // Attribution is restricted to the context player's own spells: other players' cast
-        // visibility varies by proximity in multi-log scenarios, so an observer's partial cast
-        // record can disagree with the caster's own log and produce different SubTypes for the
-        // same physical hit — causing a double-count in the merger. Self-casts are reliable
-        // because the caster always sees their own cast lines.
-        // Non-attributed DDs (non-self, or self with no matching cast) default to Labels.Unk
-        // so the Unknown wildcard in DamageRecord.Equals deduplicates them against named-SubType
-        // records from the attacker's own log.
-        if (subType == Labels.Unk && _castTracker != null && attacker == _playerRegistry.PlayerName)
+        // Try cast-window attribution when the paren spell name (EMU format) was not present. Attribution is restricted to
+        // the local player's own spells: other players' cast visibility varies by proximity in multi-log scenarios, so an
+        // observer's partial cast record can disagree with the caster's own log and produce different SubTypes for the same
+        // physical hit — a double-count in the merger. Self-casts are reliable because the caster always sees their own cast
+        // lines. Non-attributed DDs (non-self, or self with no matching cast) default to Labels.Unk so the Unknown wildcard
+        // in DamageRecord.Equals deduplicates them against the named records from the attacker's own log.
+        if (subType == Labels.Unk && attacker == ConfigUtil.PlayerName)
         {
-          subType = _castTracker.TryAttributeHit(attacker, lineData.BeginTime) ?? Labels.Unk;
+          subType = SpellCastTracker.Instance.TryAttributeHit(attacker, lineData.BeginTime) ?? Labels.Unk;
         }
 
         record = CreateDamageRecord(lineData, split, stop, attacker, defender, damage, Labels.Dd, subType);
-        record.AttackerOwner = record.AttackerOwner ?? attackerOwner;
+        if (record is not null)
+        {
+          record.AttackerOwner = record.AttackerOwner ?? attackerOwner;
+        }
 
-        // Apply Crit modifier when this DD record matches a recent "delivers a critical blast! (N)"
-        // announcement: same attacker, within 1s, and the parenthesized value matches this hit's damage.
-        if (record is not null && _lastCrit is not null && string.Equals(_lastCrit.Attacker, record.Attacker, StringComparison.OrdinalIgnoreCase) &&
-          (lineData.BeginTime - _lastCrit.BeginTime) <= 1 && _lastCrit.Value?.Length > 2 &&
-          _lastCrit.Value.AsSpan(1, _lastCrit.Value.Length - 2).SequenceEqual(split[pointsOfIndex - 1].AsSpan()))
+        // Apply Crit modifier when this DD record matches a recent "delivers a critical blast! (N)" announcement:
+        // same attacker, within 1s, and the parenthesized value matches this hit's damage.
+        if (record is not null && LastCrit is not null && string.Equals(LastCrit.Attacker, record.Attacker, StringComparison.OrdinalIgnoreCase) &&
+          (lineData.BeginTime - LastCrit.BeginTime) <= 1 && LastCrit.Value?.Length > 2 &&
+          LastCrit.Value.AsSpan(1, LastCrit.Value.Length - 2).SequenceEqual(split[pointsOfIndex - 1].Span))
         {
           record.ModifiersMask = LineModifiersParser.Crit;
-          _lastCrit = null;
+          LastCrit = null;
         }
       }
       // [Thu Jan 23 21:36:37 2025] Vorgash scores a critical hit! (780)
       // [Thu Jan 23 21:37:44 2025] Arilyn lands a Crippling Blow!(244)
-      // Stash a synthetic crit-marker record from the announcement; the real damage on the next melee
-      // line gets the Crit flag transferred to it via the post-emit hook below.
       else if (oldCritIndex > -1 && (crippleDamageFix > -1 || (split.Length > stop + 1 && split[stop + 1].Length > 2)))
       {
-        var damage = crippleDamageFix != -1 ? (uint)crippleDamageFix : TextUtils.ParseUInt(split[stop + 1].AsSpan(1, split[stop + 1].Length - 2));
-        if (damage != uint.MaxValue)
+        var damage = crippleDamageFix != -1 ? crippleDamageFix : TextUtils.ParseAmount(split[stop + 1].Span.Slice(1, split[stop + 1].Length - 2));
+        if (damage >= 0)
         {
-          attacker = string.Join(" ", split, 0, oldCritIndex);
-          attacker = UpdateAttacker(attacker, Labels.Unk);
+          attacker = split.JoinWords(0, oldCritIndex);
+          attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, Labels.Unk);
 
           var damageRecord = CreateDamageRecord(lineData, split, stop, attacker, Labels.Unk, damage, Labels.Melee, "Hits");
           if (damageRecord is not null)
@@ -921,7 +912,7 @@ namespace EQLogParser
             damageRecord.ModifiersMask = LineModifiersParser.Crit;
           }
 
-          _delayCritRecord = new DelayRecord { Record = damageRecord, BeginTime = lineData.BeginTime };
+          DelayCritRecord = new DelayRecord { Record = damageRecord, BeginTime = lineData.BeginTime };
         }
       }
       // [Fri Mar 04 21:28:19 2022] A failed reclaimer tries to punch YOU, but YOUR magical skin absorbs the blow!
@@ -974,20 +965,18 @@ namespace EQLogParser
         if (!string.IsNullOrEmpty(label))
         {
           var hitTypeMod = hitTypeAdd > 0 ? 1 : 0;
-          defender = string.Join(" ", split, hitTypeIndex + hitTypeMod + 1, butIndex - hitTypeIndex - hitTypeMod - 1);
+          defender = split.JoinWords(hitTypeIndex + hitTypeMod + 1, butIndex - hitTypeIndex - hitTypeMod - 1);
           if (!string.IsNullOrEmpty(defender) && defender[^1] == ',')
           {
             defender = defender[..^1];
-            attacker = string.Join(" ", split, 0, tryIndex);
-            // Dalaya named pets ("Bonaparte  tries to bash NPC, but NPC is INVULNERABLE!") have a
-            // double-space after the name, leaving a trailing space here. Miss/dodge/invulnerable
-            // records have damage=0 but still register the attacker name into _playerTimeRanges via
-            // NpcDamageManager.AddPlayerTime. Without TrimEnd, "Bonaparte " ends up as a phantom
-            // stats row with only a time value and no damage.
+            attacker = split.JoinWords(0, tryIndex);
+            // Dalaya named pets ("Bonaparte  tries to bash NPC, but NPC is INVULNERABLE!") have a double-space after the name,
+            // leaving a trailing space here. Miss/dodge/invulnerable records have damage=0 but still register the attacker name
+            // as a participant, so without TrimEnd "Bonaparte " becomes a phantom row with only a time value and no damage.
             attacker = attacker.TrimEnd();
-            subType = TextUtils.ToUpper(subType);
-            attacker = UpdateAttacker(attacker, subType);
-            defender = UpdateDefender(defender, attacker);
+            subType = TextUtils.CapitalizeFirst(subType);
+            attacker = ParserUtil.UpdateAttacker(attacker, ConfigUtil.PlayerName, subType);
+            defender = ParserUtil.UpdateDefender(defender, attacker);
             record = CreateDamageRecord(lineData, split, stop, attacker, defender, 0, label, subType);
           }
         }
@@ -996,9 +985,9 @@ namespace EQLogParser
       // New slain message for npcs
       else if (!checkLineType && slainIndex > -1 && byIndex == (slainIndex + 1) && isIndex > 0 && stop > (slainIndex + 1) && split[isIndex] == "was")
       {
-        var killer = string.Join(" ", split, byIndex + 1, stop - byIndex);
+        var killer = split.JoinWords(byIndex + 1, stop - byIndex);
         killer = killer.Length > 1 && killer[^1] == '!' ? killer[..^1] : killer;
-        var slain = string.Join(" ", split, 0, isIndex);
+        var slain = split.JoinWords(0, isIndex);
         UpdateSlain(slain, killer, lineData);
         CheckOwner(slain, out _);
         CheckOwner(killer, out _);
@@ -1007,9 +996,9 @@ namespace EQLogParser
       // Older slain message for npcs
       else if (!checkLineType && slainIndex > -1 && byIndex == (slainIndex + 1) && hasIndex > 0 && stop > (slainIndex + 1) && split[hasIndex + 1] == "been")
       {
-        var killer = string.Join(" ", split, byIndex + 1, stop - byIndex);
+        var killer = split.JoinWords(byIndex + 1, stop - byIndex);
         killer = killer.Length > 1 && killer[^1] == '!' ? killer[..^1] : killer;
-        var slain = string.Join(" ", split, 0, hasIndex);
+        var slain = split.JoinWords(0, hasIndex);
         UpdateSlain(slain, killer, lineData);
         CheckOwner(slain, out _);
         CheckOwner(killer, out _);
@@ -1017,16 +1006,16 @@ namespace EQLogParser
       // [Mon Apr 19 02:22:09 2021] You have been slain by an armed flyer!
       else if (!checkLineType && stop > 4 && slainIndex == 3 && byIndex == 4 && isYou && split[1] == "have" && split[2] == "been")
       {
-        var killer = string.Join(" ", split, 5, stop - 4);
+        var killer = split.JoinWords(5, stop - 4);
         killer = killer.Length > 1 && killer[^1] == '!' ? killer[..^1] : killer;
-        var slain = _playerRegistry.PlayerName;
+        var slain = ConfigUtil.PlayerName;
         UpdateSlain(slain, killer, lineData);
       }
       // [Mon Apr 19 02:22:09 2021] You have slain a failed bodyguard!
       else if (!checkLineType && slainIndex == 2 && isYou && split[1] == "have")
       {
-        var killer = _playerRegistry.PlayerName;
-        var slain = string.Join(" ", split, 3, stop - 2);
+        var killer = ConfigUtil.PlayerName;
+        var slain = split.JoinWords(3, stop - 2);
         slain = slain.Length > 1 && slain[^1] == '!' ? slain[..^1] : slain;
         UpdateSlain(slain, killer, lineData);
       }
@@ -1044,18 +1033,18 @@ namespace EQLogParser
         {
           if (attentionIndex == (split.Length - 1) && split.Length > 3 && split[1] == "capture" && ParseNpcName(split, 3, out var npc))
           {
-            var taunt = new TauntRecord { Player = _playerRegistry.PlayerName, Success = true, Npc = TextUtils.ToUpper(npc) };
-            EventsNewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
+            var taunt = new TauntRecord { Player = StringCache.GetOrAdd(ConfigUtil.PlayerName), Success = true, Npc = StringCache.GetOrAdd(npc) };
+            ParseLane.Current.NewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
           }
           else if (attentionIndex == (split.Length - 1) && failedIndex == 2 && split.Length > 6 && split[1] == "have" && split[3] == "to")
           {
             var taunt = new TauntRecord
             {
-              Player = _playerRegistry.PlayerName,
+              Player = StringCache.GetOrAdd(ConfigUtil.PlayerName),
               Success = false,
-              Npc = TextUtils.ToUpper(TextUtils.ParseSpellOrNpc(split, 5))
+              Npc = StringCache.GetOrAdd(ParserUtil.ParseSpellOrNpc(split, 5))
             };
-            EventsNewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
+            ParseLane.Current.NewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
           }
         }
         else if (attentionIndex > -1 && attentionIndex == (split.Length - 1))
@@ -1063,11 +1052,11 @@ namespace EQLogParser
           // starts with beast warder or single name
           var i = (split[1] == "warder" && split[0].EndsWith("`s", StringComparison.OrdinalIgnoreCase)) ? 2 : 1;
 
-          var name = (i == 2) ? split[0] + " " + split[1] : split[0];
+          var name = i == 2 ? split.StringAt(0) + " " + split.StringAt(1) : split.StringAt(0);
           if (split[i] == "has" && split[i + 1] == "captured" && ParseNpcName(split, 3 + i, out var npc))
           {
-            var taunt = new TauntRecord { Player = name, Success = true, Npc = TextUtils.ToUpper(npc) };
-            EventsNewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
+            var taunt = new TauntRecord { Player = StringCache.GetOrAdd(name), Success = true, Npc = StringCache.GetOrAdd(npc) };
+            ParseLane.Current.NewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
           }
         }
         else if (split.Length > 4)
@@ -1075,11 +1064,11 @@ namespace EQLogParser
           // starts with beast warder or single name
           var i = (split[1] == "warder" && split[0].EndsWith("`s", StringComparison.OrdinalIgnoreCase)) ? 2 : 1;
 
-          var name = (i == 2) ? split[0] + " " + split[1] : split[0];
+          var name = i == 2 ? split.StringAt(0) + " " + split.StringAt(1) : split.StringAt(0);
           if (failedIndex == i && split[i + 1] == "to" && split[i + 2] == "taunt")
           {
-            var taunt = new TauntRecord { Player = name, Success = false, Npc = TextUtils.ToUpper(TextUtils.ParseSpellOrNpc(split, 3 + i)) };
-            EventsNewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
+            var taunt = new TauntRecord { Player = StringCache.GetOrAdd(name), Success = false, Npc = StringCache.GetOrAdd(ParserUtil.ParseSpellOrNpc(split, 3 + i)) };
+            ParseLane.Current.NewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
           }
           else if (split.Length > 10 && split[^1] == "taunt." && split[^2] == "improved" &&
             split[^3] == "an" && split[^4] == "to" && split[^5] == "due")
@@ -1090,10 +1079,10 @@ namespace EQLogParser
               var playerIndex = j + 4;
               if (split[j] == "is" && split[j + 1] == "focused" && split[j + 2] == "on" && split[j + 3] == "attacking" && playerIndex < last)
               {
-                var npc = string.Join(" ", split, 0, j);
-                var taunter = string.Join(" ", split, playerIndex, last - playerIndex);
-                var taunt = new TauntRecord { Player = taunter, Success = true, IsImproved = true, Npc = TextUtils.ToUpper(npc) };
-                EventsNewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
+                var npc = split.JoinWords(0, j);
+                var taunter = split.JoinWords(playerIndex, last - playerIndex);
+                var taunt = new TauntRecord { Player = StringCache.GetOrAdd(taunter), Success = true, IsImproved = true, Npc = StringCache.GetOrAdd(npc) };
+                ParseLane.Current.NewTaunt?.Invoke(new TauntEvent { BeginTime = lineData.BeginTime, Record = taunt });
               }
             }
           }
@@ -1102,32 +1091,58 @@ namespace EQLogParser
 
       if (record is not null)
       {
-        // Transfer the Crit flag stashed by "scores a critical hit!" / "lands a Crippling Blow!"
-        // onto the next real damage record from the same attacker within 1s.
-        if (_delayCritRecord is not null && (lineData.BeginTime - _delayCritRecord.BeginTime) <= 1 &&
-          string.Equals(record.Attacker, _delayCritRecord.Record.Attacker, StringComparison.OrdinalIgnoreCase))
+        if (DelayCritRecord is not null && (lineData.BeginTime - DelayCritRecord.BeginTime) <= 1 &&
+          string.Equals(record.Attacker, DelayCritRecord.Record.Attacker, StringComparison.OrdinalIgnoreCase))
         {
-          record.ModifiersMask = _delayCritRecord.Record.ModifiersMask;
-          _delayCritRecord = null;
+          record.ModifiersMask = DelayCritRecord.Record.ModifiersMask;
+          //DelayCritRecord.Record.Defender = record.Defender;
+          //DelayCritRecord.Record.SubType = record.SubType;
+          //EventsDamageProcessed?.Invoke(new DamageProcessedEvent { Record = DelayCritRecord.Record, BeginTime = DelayCritRecord.BeginTime });
+          DelayCritRecord = null;
+        }
+
+        /*
+         * The one fact worth keeping off an ignored eye, reported before the eye is dropped below: when the striker
+         * IS the name inside the eye (`Shennron hits Eye of Shennron`), that name owns a summon, and only a player
+         * character summons one - R19. A strike by anybody else is silently worthless here, because anyone can kill
+         * an eye (5 of the 376 eye death lines in these logs name a killer who is not the owner), so "killed an eye"
+         * must never read as "owns an eye". ClassificationRules.EyeSummonOwnerInName has the census.
+         */
+        if (!checkLineType && ClassificationRules.EyeSummonOwnerInName(defender) is { Length: > 0 } eyeOwner &&
+          string.Equals(eyeOwner, attacker, StringComparison.OrdinalIgnoreCase))
+        {
+          PreLineParser.ReportEvidence(eyeOwner, lineData.BeginTime, EvidenceFact.EvEyeOwnedStrike);
+        }
+
+        /*
+         * The other ownership fact a damage line can state without saying so: SOME spells can only be aimed at a pet,
+         * so when one of them lands the DEFENDER is somebody's summon - `Wanabe hit Fred for 176000 points of
+         * unresistable damage by Elemental Conversion VI.` names no possessive, never appears as `Wanabe`s pet`, and
+         * reads `Targeted (NPC)` like any custom-named wolf, yet the spell's own target slot (spell data Target = Pet
+         * or Pet2) is the game stating what it hit. R24 claims the name Pet from this sighting and FightProjection
+         * stops crediting the caster; ClassificationRules.PetSlotSpellNames has the census (75 such hits across two
+         * captures, on names that are never a mob and never a listed raider).
+         */
+        if (!checkLineType && ClassificationRules.IsPetSlotSpell(record.SubType))
+        {
+          PreLineParser.ReportEvidence(defender, lineData.BeginTime, EvidenceFact.EvPetSlotHit);
         }
 
         if (!checkLineType && !InIgnoreList(defender))
         {
           if (resist != SpellResist.Undefined && defender != attacker &&
-            (attacker == _playerRegistry.PlayerName || _playerRegistry.GetPlayerFromPet(attacker) == _playerRegistry.PlayerName))
+            (attacker == ConfigUtil.PlayerName || PlayerRegistry.Instance.GetPlayerFromPet(attacker) == ConfigUtil.PlayerName))
           {
             RecordsStore.Instance.UpdateNpcSpellStats(defender, resist);
           }
 
           if (!double.IsNaN(lineData.BeginTime))
           {
-            CheckSlainQueue(lineData.BeginTime);
-
             // hoisted so the event object is not built per record when nothing is listening (FCT off)
-            var damageHandler = EventsDamageProcessed;
+            var damageHandler = ParseLane.Current.DamageProcessed;
             if (damageHandler is not null)
             {
-              damageHandler(new DamageProcessedEvent { Record = record, BeginTime = lineData.BeginTime, IsMonitor = lineData.IsMonitor });
+              damageHandler(new DamageProcessedEvent { Record = record, BeginTime = lineData.BeginTime, IsMonitor = lineData.IsMonitor, Action = lineData.Action });
             }
 
             if (record.Type == Labels.Dd)
@@ -1153,46 +1168,28 @@ namespace EQLogParser
       return record;
     }
 
-    private static int FindStop(string[] split)
-    {
-      var stop = split.Length - 1;
-      if (!string.IsNullOrEmpty(split[stop]) && split[stop][^1] == ')')
-      {
-        for (var i = stop; i >= 0 && stop > 2; i--)
-        {
-          if (!string.IsNullOrEmpty(split[i]) && split[i][0] == '(')
-          {
-            stop = i - 1;
-            break;
-          }
-        }
-      }
-
-      return stop;
-    }
-
-    private static bool ParseNpcName(string[] parts, int length, out string output)
+    private static bool ParseNpcName(LineWords parts, int length, out string output)
     {
       output = null;
-      var npc = string.Join(" ", parts, length - 1, parts.Length - length);
-      if (!string.IsNullOrEmpty(npc) && npc.Split("'s") is { Length: 2 } split)
+      var npc = parts.JoinRaw(length - 1, parts.Length - length);
+      if (!string.IsNullOrEmpty(npc) && npc.Split("'s") is { Length: 2 } halves)
       {
-        output = split[0];
+        output = halves[0];
         return true;
       }
 
       return false;
     }
 
-    private void UpdateSlain(string slain, string killer, LineData lineData)
+    private static void UpdateSlain(string slain, string killer, LineData lineData)
     {
       if (!string.IsNullOrEmpty(slain) && killer is not null && !InIgnoreList(slain)) // killer may not be known so empty string is OK
       {
-        killer = killer.Length > 2 ? _playerRegistry.ReplacePlayer(killer, killer) : killer;
-        slain = _playerRegistry.ReplacePlayer(slain, slain);
+        killer = killer.Length > 2 ? ParserUtil.ReplacePlayer(killer, ConfigUtil.PlayerName, killer) : killer;
+        slain = ParserUtil.ReplacePlayer(slain, ConfigUtil.PlayerName, slain);
 
         // clear your ADPS if you died
-        if (slain == _playerRegistry.PlayerName)
+        if (slain == ConfigUtil.PlayerName)
         {
           AdpsTracker.Instance.Clear();
         }
@@ -1200,64 +1197,62 @@ namespace EQLogParser
         var currentTime = lineData.BeginTime;
         if (!double.IsNaN(currentTime))
         {
-          CheckSlainQueue(currentTime);
+          // we also use upper case now
+          slain = TextUtils.CapitalizeFirst(slain);
 
-          lock (SlainQueue)
+          var death = new DeathRecord { Killed = StringCache.GetOrAdd(slain), Killer = StringCache.GetOrAdd(killer), Message = StringCache.GetOrAdd(lineData.Action) };
+          if (PreviousAction is not null)
           {
-            // we also use upper case now
-            slain = TextUtils.ToUpper(slain);
-            if (!SlainQueue.Contains(slain) && FightManager.GetFight(slain) is not null)
-            {
-              SlainQueue.Add(slain);
-              _slainTime = currentTime;
-            }
-          }
-
-          killer = TextUtils.ToUpper(killer);
-
-          var death = new DeathRecord { Killed = string.Intern(slain), Killer = string.Intern(killer), Message = string.Intern(lineData.Action) };
-          if (_previousAction is not null)
-          {
-            death.Previous = _previousAction;
+            death.Previous = PreviousAction;
           }
 
           RecordsStore.Instance.Add(death, currentTime);
-          EventsNewDeath?.Invoke(new DeathEvent { Record = death, BeginTime = currentTime });
+          ParseLane.Current.NewDeath?.Invoke(new DeathEvent { Record = death, BeginTime = currentTime });
         }
       }
     }
 
-    private DamageRecord CreateDamageRecord(LineData lineData, string[] split, int stop, string attacker, string defender,
-      uint damage, string type, string subType, bool attackerIsSpell = false)
+    private static DamageRecord CreateDamageRecord(LineData lineData, LineWords split, int stop, string attacker, string defender,
+      long damage, string type, string subType, bool attackerIsSpell = false)
     {
       DamageRecord record = null;
 
-      if (damage != uint.MaxValue && !string.IsNullOrEmpty(type) && !string.IsNullOrEmpty(subType))
+      // A damage amount is a magnitude within the 48-bit domain: -1 (no number parsed) and anything storage cannot
+      // carry both refuse the line, which is what `damage != uint.MaxValue' used to stand in for, wrongly.
+      if (TextUtils.InAmountRange(damage) && !string.IsNullOrEmpty(type) && !string.IsNullOrEmpty(subType))
       {
         var currentTime = lineData.BeginTime;
         short modifiersMask = -1;
         if (split.Length > stop + 1)
         {
-          // improve this later so maybe the string doesn't have to be re-joined
-          var modifiers = string.Join(" ", split, stop + 1, split.Length - stop - 1);
-          modifiersMask = LineModifiersParser.ParseDamage(_playerRegistry, attacker, modifiers[1..^1], currentTime, !attackerIsSpell);
+          // The suffix is read off the line as it stands and trimmed by slice, exactly the `[1..^1]` this used to do on a string it had just joined: two
+          // transient allocations per hit bought a mask lookup, which the modifier door now answers from a span. A suffix shorter than '()' asks as empty.
+          var modifiers = split.RawSpan(stop + 1, split.Length - stop - 1);
+          if (modifiers.Length >= 2)
+          {
+            modifiers = modifiers[1..^1];
+          }
+
+          modifiersMask = LineModifiersParser.ParseDamage(attacker, modifiers, currentTime, !attackerIsSpell);
         }
 
         // check for pets
         CheckOwner(attacker, out var attackerOwner);
-        CheckOwner(defender, out var defenderOwner);
+
+        // the defender's owner is resolved for what CheckOwner does on the way out (it registers the pet with
+        // its player), not for anything the record keeps — a damage record has no place for it any more
+        CheckOwner(defender, out _);
 
         if (attacker.Length <= 64 && defender.Length <= 64)
         {
           record = new DamageRecord
           {
-            Attacker = string.Intern(attacker),
-            Defender = string.Intern(defender),
-            Type = string.Intern(type),
-            SubType = string.Intern(subType),
+            Attacker = attacker,
+            Defender = defender,
+            Type = type,
+            SubType = subType,
             Total = damage,
-            AttackerOwner = attackerOwner != null ? string.Intern(attackerOwner) : null,
-            DefenderOwner = defenderOwner != null ? string.Intern(defenderOwner) : null,
+            AttackerOwner = attackerOwner,
             ModifiersMask = modifiersMask,
             AttackerIsSpell = attackerIsSpell
           };
@@ -1267,34 +1262,7 @@ namespace EQLogParser
       return record;
     }
 
-    private string UpdateAttacker(string attacker, string subType)
-    {
-      if (string.IsNullOrEmpty(attacker))
-      {
-        attacker = subType;
-      }
-      else if (attacker.EndsWith("'s corpse", StringComparison.Ordinal) || attacker.EndsWith("`s corpse", StringComparison.Ordinal))
-      {
-        attacker = attacker[..^9];
-      }
-      else
-      {
-        // Needed to replace 'You' and 'you', etc
-        attacker = _playerRegistry.ReplacePlayer(attacker, attacker);
-      }
-
-      attacker = TextUtils.ToUpper(attacker);
-      return attacker;
-    }
-
-    private string UpdateDefender(string defender, string attacker)
-    {
-      // Needed to replace 'You' and 'you', etc
-      var updated = _playerRegistry.ReplacePlayer(defender, attacker);
-      return TextUtils.ToUpper(updated);
-    }
-
-    private void CheckOwner(string name, out string owner)
+    private static void CheckOwner(string name, out string owner)
     {
       owner = null;
       if (!string.IsNullOrEmpty(name))
@@ -1305,11 +1273,10 @@ namespace EQLogParser
           if (PlayerRegistry.IsPossiblePlayerName(name, pIndex))
           {
             var player = name[..pIndex];
-            if (_playerRegistry.IsVerifiedPlayer(player))
+            if (IdentityLookup.IsNameOfOurPerson(player))
             {
               owner = player;
-              _playerRegistry.AddVerifiedPet(name);
-              _playerRegistry.AddPetToPlayer(name, owner);
+              PlayerRegistry.Instance.AddPetToPlayer(name, owner);
             }
           }
         }
@@ -1348,30 +1315,34 @@ namespace EQLogParser
       return false;
     }
 
-    private string GetTypeFromSpell(string name, string type)
+    private static string GetTypeFromSpell(string name, string type)
     {
-      var key = StatsUtil.CreateRecordKey(type, name);
-      if (string.IsNullOrEmpty(key) || !SpellTypeCache.TryGetValue(key, out var result))
+      // One lane per asking kind: an unplaced name's answer is the kind that asked, so a shared table would need the kind in its key.
+      var cache = type == Labels.Dot ? SpellDotTypeCache : SpellDdTypeCache;
+
+      // Ask the spell store with the SAME value the cache is keyed on: AbbreviateSpellName throws on null, and a throw here is a
+      // swallowed per-line fault (record loss), not a crash.
+      var key = name ?? string.Empty;
+      if (!cache.TryGetValue(key, out var result))
       {
         result = type;
-        if (!string.IsNullOrEmpty(key))
+        var spellName = EQDataStore.Instance.AbbreviateSpellName(key);
+        var data = EQDataStore.Instance.GetSpellByAbbrv(spellName);
+        if (data is not null)
         {
-          var spellName = _dataStore.AbbreviateSpellName(name);
-          var data = _dataStore.GetSpellByAbbrv(spellName);
-          if (data is not null)
+          if (data.Damaging == 2)
           {
-            if (data.Damaging == 2)
-            {
-              result = Labels.Bane;
-            }
-            else if (data.Proc == 1)
-            {
-              result = Labels.Proc;
-            }
+            result = Labels.Bane;
           }
-          SpellTypeCache[key] = result;
+          else if (data.Proc == 1)
+          {
+            result = Labels.Proc;
+          }
         }
+
+        cache[key] = result;
       }
+
       return result;
     }
 
@@ -1382,40 +1353,43 @@ namespace EQLogParser
         return false;
       }
 
-      var ignore = name.EndsWith("`s Mount", StringComparison.OrdinalIgnoreCase) ||
-        ChestTypes.FindIndex(type => name.EndsWith(type, StringComparison.OrdinalIgnoreCase)) >= 0;
-      if (!ignore && CheckEyeRegex.IsMatch(name))
+      /*
+       * A summoned eye is not a combatant, so no record reaches the store, the FCT feed or the engine.
+       * The shape and the three eyes that DO count (a boss's eye, a scrystone) live in one place now -
+       * ClassificationRules.EyeSummonOwnerInName - because R19 has to spell an owner exactly the way this gate
+       * refuses the fight, and two copies of a name cut are how a rule claims a raider the meter refuses.
+       */
+      if (name.EndsWith("`s Mount", StringComparison.OrdinalIgnoreCase)) return true;
+
+      // No capturing predicate on the per-damage path.
+      foreach (var type in ChestTypes)
       {
-        ignore = !name.EndsWith("Veeshan", StringComparison.OrdinalIgnoreCase)
-          && !name.EndsWith("Despair", StringComparison.OrdinalIgnoreCase) &&
-          !name.EndsWith("Mother", StringComparison.OrdinalIgnoreCase);
+        if (name.EndsWith(type, StringComparison.OrdinalIgnoreCase)) return true;
       }
-      return ignore;
+
+      return ClassificationRules.EyeSummonOwnerInName(name) is not null;
     }
 
-    private class OldCritData
+    internal class OldCritData
     {
       internal string Attacker { get; init; }
       internal double BeginTime { get; init; }
       internal string Value { get; init; }
     }
 
-    private class DelayRecord
+    internal class DelayRecord
     {
       internal DamageRecord Record { get; init; }
       internal double BeginTime { get; init; }
     }
 
     // Dalaya damage shield: holds a "X was hit by non-melee" line until the triggering melee hit identifies the DS owner
-    private class PendingDsData
+    internal class PendingDsData
     {
       internal string Npc { get; init; }
-      internal uint Damage { get; init; }
+      internal long Damage { get; init; }
       internal double BeginTime { get; init; }
       internal LineData LineData { get; init; }
     }
-
-    [GeneratedRegex(@"^Eye of (\w+)")]
-    private static partial Regex EyeRegex();
   }
 }

@@ -82,10 +82,35 @@ The enforced choices that differ from what most editors default to:
 - `public` is used for UI components and public interfaces
 - `private` is used for implementation details
 
+## Comments
+
+**Short, and one job each.** A comment earns its lines by stating something the code cannot say: an invariant, a trap, a measurement that
+set a constant. Everything else belongs in `docs/DesignNotes.md` with a pointer here.
+
+- **Budget: 1–3 lines at a statement, up to ~5 for a type header.** A comment needing more has become a DesignNotes section; state the
+  constraint, name the note (`// docs/DesignNotes.md → "Section title".`) and stop.
+- **One job:** the rule, *or* the reason it exists, *or* the measurement behind a number. Not all three. Field-by-field narration of what
+  the code plainly does is not a comment, it is a second thing to keep correct.
+- **No history in code.** "Used to be X, now Y", the bug report that motivated a fix, the alternatives rejected, and the date of the change
+  go in DesignNotes. Keep a sentence in code only while the trap it describes is still live in the code below it.
+- **Never cite what a fresh clone cannot read** (see **Code Organization**): no deleted type, no deleted probe, no local note. If a comment
+  names something, `rg` must find it.
+- **Update by rewriting, not appending.** When behaviour changes, the comment above it gets rewritten in the same commit — two sentences that
+  describe two versions of the code are read as one law and believed as neither.
+- **Tests are exempt from the budget in one direction only:** say what breaks if the assertion is wrong; do not restate the assert call.
+
 ## Code Organization
 
-- Use `/* ... */` comment blocks for method, class, enum, and field documentation
-- XML documentation comments (`/// <summary>`) are **only** for WPF component class headers (e.g., `TriggersView`, `ConditionEditor`) where tooling or designers may consume them
+- **Comment blocks carry prose; `///` carries a one-line contract.** `/* ... */` is the shape for narrative — why a thing
+  exists, what was measured, what breaks if it changes. `/// <summary>` states what a member promises, and is used both on
+  WPF component class headers (`TriggersView`, `ConditionEditor`, where designers and tooling read them) and on engine APIs
+  (`ClassificationReport`, `IdentityVocabulary`, `FightSummarySource`): **39 of the 243 tracked `.cs` files** carry one, so it
+  is house style rather than an exception to hunt down. What the form may not do is grow: a `///` block needing three sentences
+  has become a DesignNotes entry with a pointer at the call site.
+- **A comment that cites a document may only cite one that ships.** `docs/DesignNotes.md`, `docs/CodingStandards.md`,
+  `docs/ReleaseChecklist.md` and `docs/TtsPacks.md` are in git; the rest of `docs/` is local working material (a design map, a
+  census dump) that a fresh clone will not contain. A pointer to a file nobody else has is worse than no pointer — it reads as
+  verification and cannot be followed. Durable reasoning goes **into** DesignNotes and the comment points there.
 - **Remove unused `using` statements** (IDE0005) — see **Visual Studio Cleanup Code**; the cleanup runs on every touched file before commit
 - Methods are ordered by visibility (public first, then internal, then private)
 - Related methods are grouped together
@@ -106,11 +131,10 @@ The setter enables test injection. Consumers access the singleton via `ClassName
 
 ## Interface Design
 
-Split large interfaces by responsibility:
-- `IDataManager` — static spell/NPC/class data (lookup methods)
-- `IFightManager` — runtime fight state (active fights, overlays, ADPS)
-
-Each interface has only the methods relevant to its responsibility. Classes that need both inject both interfaces.
+Split an interface by responsibility, and keep one when it earns its keep: the app's seams are `IAudioManager`/`ITtsEngine`
+(engine behind a host-facing contract) and `IFactTable` (the damage and heal captures share a sequence across two shapes). Both of
+the interfaces this section used as its example — `IDataManager` and `IFightManager` — were deleted with the legacy engine, which is
+the other half of the rule: an interface whose implementations are all gone is documentation for a program that no longer exists.
 
 ## Error Handling & User Communication
 
@@ -202,6 +226,25 @@ Settings and setup windows (`FctSettingsWindow`, `DamageMeterSettingsWindow`) fo
 - **Exit vocabulary.** Save and Cancel only — no close mark, no Esc. Changes preview live on the target but persist only on Save (staged-config pattern; see DesignNotes), and a control that cannot preview yet must not silently commit either.
 - **Never draw controls onto the thing they configure.** The settings form lives in its own companion window; the overlay stays pure display.
 
+## What Gets a Unit Test
+
+- **Tests cover the code we wrote and must not break: parsing, derivation, calculations, file formats, decisions.** A damage line that
+  parses into the wrong field, a duration that counts a second off, a ledger row that rewrites the wrong server's folder — none of it is
+  visible, all of it is arithmetic or grammar, and a test is the only place the rule can live.
+- **Cosmetic UI is not tested.** Whether a title bar sits above a table, a column's width, a label's wording that reads well on screen:
+  somebody opens the app, looks, and it is done in three seconds. A test for that costs more to write than the feature does, and asserts a
+  decision nobody can accidentally regress because they would see it.
+- **The dividing line is "can this break silently?", not "is it UI?".** A dock layout resetting itself for every user on restart, an
+  identity verdict flipping onto the wrong side, a pet folding under the wrong owner — those are UI *surfaces* whose failure is invisible
+  until someone loses work, so they are tested. Layout and appearance are not.
+- **When a UI rule really is logic, test the layer we own it in** — the function that decides (`ShowStateFor`'s edge branch) or the markup
+  declaration that states it (`SideInDockedMode="Right"`, `State="AutoHidden"` in `MainWindow.xaml`) — and never the pixel, the vendor's
+  property round-trip, or a control's internals. `EQLogParser.Test/src/ui/DockingMarkupTest.cs` is the shape: pin what we declare. What needs
+  a live window is a checklist line in `docs/ReleaseChecklist.md`, not a unit test that asserts its own inputs.
+- **A test that only ever confirms the assumption it was written from gets deleted, not re-lettered.** `AWindowInTheMiddleKeepsItsOwnShape`
+  asserted docking states for panes the test itself configured; on Windows the vendor getter returned something other than what was set and the
+  assertion measured coercion instead of behaviour (2026-11). Missing coverage leaves a note where it will be looked for.
+
 ## Performance Guidelines
 
 ### Collection Choices
@@ -232,7 +275,31 @@ Settings and setup windows (`FctSettingsWindow`, `DamageMeterSettingsWindow`) fo
 - Prefer `switch` expressions over `switch` statements
 - Use `OfType<T>()` for filtering collections instead of `ForEach(x as Type)`
 
+### Build Warnings
+- **The solution builds with zero warnings, and stays there.** Verify before committing:
+  `dotnet build EQLogParser.sln -p:EnableWindowsTargeting=true --no-incremental --nologo 2>&1 | grep -cE ": (warning|error) [A-Z]+[0-9]+"` prints **0**.
+  **`--no-incremental` is not decoration — MSBuild emits diagnostics only for projects it actually compiles.** Run the count after a `dotnet test`
+  or any earlier build and the tree is up to date, so the pipeline prints **0** about assemblies it never rebuilt: a brand-new file's warning can
+  sit in the compile you did not grep (that is how MSTEST0017 in `IdentityWriterInvariantTest.cs` reached a commit while the local count read 0).
+  The same trap makes a *passing* count worthless right after an IDE build. If the count is taken on an incremental build it did not happen.
+- **Analyzers are part of "the warnings", and not all of them are compiler warnings.** `MSTEST####` diagnostics come from the MSTest analyzer
+  package and fire on test-assembly code (`Assert.AreEqual` argument order = MSTEST0017), so a count that skips compiling `EQLogParser.Test` or
+  `EQLogParser.Wpf.Test` cannot see them even though it prints 0. Measured 2026-11: a full
+  `--no-incremental` solution build on Linux reported **0** for the file whose MSTEST0017 the Windows IDE flagged twice — so treat the analyzer class
+  of diagnostics as needing the Windows build (or the IDE) to be seen at all. When the two disagree, the IDE is not being fussy.
+  Match diagnostics, not the words: MSBuild's own summary ends with `0 Warning(s)` / `0 Error(s)`, so a grep for "warning" is never silent and teaches nobody to read the number.
+- **Fix the cause; never suppress.** No `#pragma warning disable` and no `<NoWarn>` in any project today — a suppressed warning is a rule somebody read as a fact later. If a warning is genuinely wrong for this codebase, the fix lands in a project property with a comment saying why, not in a pragma at the call site.
+- A new warning is fixed in the commit that introduced it, not queued: warnings arrive in fleets (one annotating file produced nine identical ones), so the count only stays readable if each one dies immediately.
+
 ### Nullable Reference Types
+- **`#nullable enable annotations` opens any file that writes `string?` / `T?`.** The app and `EQLogParser.Core` build with
+  `<Nullable>disable</Nullable>`; both test assemblies build with `enable`. In a disable-context file, every annotation is
+  CS8632 — the pragma is what makes an optional parameter mean something instead of being noise next to the signature. House
+  placement: after the usings, before the namespace, with the standing comment ("annotations only, no null-flow analysis"), as in
+  `IdentityPriorStore.cs`, `ClassificationReport.cs` and `FightSummarySource.cs`.
+- **`enable annotations`, not plain `enable`.** Flow analysis across code written before nullable existed is a project-sized
+  change nobody has scheduled; switching it on per-file would report on history rather than on the code in front of you. Saying
+  "this argument may be null" is the point; a warnings-flip of the whole tree is not.
 - **Never use `null!` (null-forgiving operator)** — it suppresses compiler null-safety checks and hides potential bugs
 - Make properties/fields `string?` when they can legitimately be null rather than using `null!` to silence warnings
 - Use `?? defaultValue` or null-conditional operators (`?.`, `?[`) instead of `!`

@@ -398,6 +398,7 @@ if os.path.isfile(DBSpellsFile):
     info['resist'] = resist
     info['skill'] = skill
     info['rank'] = rank
+    info['charm'] = charm
     info['level'] = minLevel
     info['recastTime'] = recastTime
     info['spellTarget'] = spellTarget
@@ -444,16 +445,16 @@ if os.path.isfile(DBSpellsFile):
   output = open('output.txt', 'w')
   for key in sorted(spells):
     sp = spells[key]
-    data = '%s^%s^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%s^%s^%s' % (sp['intId'], sp['name'], sp['level'], sp['maxDuration'], sp['beneficial'], sp['maxHits'], sp['spellTarget'], sp['classMask'], sp['damaging'], sp['combatSkill'], sp['resist'], sp['songWindow'], sp['adps'], sp['mgb'], sp['rank'], sp['landsOnYouAmbiguity'], sp['landsOnOtherAmbiguity'], sp['landsOnYou'], sp['landsOnOther'], sp['wearOff'])
+    data = '%s^%s^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%d^%s^%s^%s' % (sp['intId'], sp['name'], sp['level'], sp['maxDuration'], sp['beneficial'], sp['maxHits'], sp['spellTarget'], sp['classMask'], sp['damaging'], sp['combatSkill'], sp['resist'], sp['songWindow'], sp['adps'], sp['mgb'], sp['rank'], sp['charm'],sp['landsOnYouAmbiguity'], sp['landsOnOtherAmbiguity'], sp['landsOnYou'], sp['landsOnOther'], sp['wearOff'])
     output.write(data)
     output.write('\n')
-  output.write('900001^Glyph of Destruction I^254^20^1^0^6^65407^0^0^0^0^3^0^1^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
+  output.write('900001^Glyph of Destruction I^254^20^1^0^6^65407^0^0^0^0^3^0^1^0^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
   output.write('\n')
-  output.write('900002^Glyph of Destruction II^254^20^1^0^6^65407^0^0^0^0^3^0^2^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
+  output.write('900002^Glyph of Destruction II^254^20^1^0^6^65407^0^0^0^0^3^0^2^0^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
   output.write('\n')
-  output.write('900003^Glyph of Destruction III^254^20^1^0^6^65407^0^0^0^0^3^0^3^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
+  output.write('900003^Glyph of Destruction III^254^20^1^0^6^65407^0^0^0^0^3^0^3^0^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
   output.write('\n')
-  output.write('900004^Glyph of Destruction IV^254^20^1^0^6^65407^0^0^0^0^3^0^4^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
+  output.write('900004^Glyph of Destruction IV^254^20^1^0^6^65407^0^0^0^0^3^0^4^0^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
   output.write('\n')
-  output.write('900005^Glyph of Destruction V^254^20^1^0^6^65407^0^0^0^0^3^0^5^^0^1^ is infused for destruction.^Your Glyph of Destruction fades away.')
+  output.write('900005^Glyph of Destruction V^254^20^1^0^6^65407^0^0^0^0^3^0^5^0^0^1^^ is infused for destruction.^Your Glyph of Destruction fades away.')
   output.write('\n')

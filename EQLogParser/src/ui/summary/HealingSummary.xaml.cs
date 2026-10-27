@@ -16,29 +16,36 @@ namespace EQLogParser
   {
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     private readonly DispatcherTimer _selectionTimer;
-    private readonly HealingStatsBuilder _healingStatsBuilder;
-    private readonly IHealingSummaryHost _host;
+
+    /*
+     * "Calculating HPS..." and the emptied grid, shown only if the build is still running when a short delay expires -- see DeferredBusyState for
+     * why showing them at t=0 is a promise the dispatcher cannot keep.
+     */
+    private readonly DeferredBusyState _busyState = new();
     private bool _ready;
 
-    // XAML requires a public parameterless ctor. The main Healing Summary tab instantiates
-    // the control via XAML and gets the live singleton + MainActions forwarding. Other hosts
-    // (e.g. the Raid Damage window's Healing tab) construct directly via the injected overload
-    // so the two views can't stomp on each other's state or events.
-    public HealingSummary() : this(HealingStatsBuilder.Instance, new MainActionsHealingHost(), null) { }
+    private readonly HealingStatsBuilder _builder;
+    private readonly ISummaryHost _host;
 
-    internal HealingSummary(HealingStatsBuilder healingStatsManager, IHealingSummaryHost host, string columnPersistenceKey)
+    public HealingSummary() : this(HealingStatsBuilder.Instance, MainActionsSummaryHost.Instance, null)
     {
-      _healingStatsBuilder = healingStatsManager;
-      _host = host;
-      InitializeComponent();
+    }
 
-      // Override the XAML default Tag="HealingSummaryColumns" so multiple HealingSummary
-      // instances (main tab + embedded raid-damage view) persist column visibility under
-      // separate ConfigUtil keys and don't overwrite each other on save.
-      if (!string.IsNullOrEmpty(columnPersistenceKey))
+    internal HealingSummary(HealingStatsBuilder builder, ISummaryHost host, string columnsKey)
+    {
+      _builder = builder;
+      _host = host;
+      Embedded = !host.FollowsMainWindow;
+      InitializeComponent();
+      if (columnsKey != null)
       {
-        selectedColumns.Tag = columnPersistenceKey;
+        selectedColumns.Tag = columnsKey;
       }
+
+      SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
+
+      // One builder for the four identity words, shared with the other summaries and the fight list (IdentityVerdictMenu).
+      IdentityVerdictMenu.Populate(menuItemSetKind, ApplyVerdict);
 
       var list = EQDataStore.Instance.GetClassList();
       list.Insert(0, Resource.ANY_CLASS);
@@ -68,7 +75,7 @@ namespace EQLogParser
         else if (prog.Icon == EFontAwesomeIcon.Solid_HourglassEnd)
         {
           prog.Visibility = Visibility.Hidden;
-          EventsHealingSummaryOptionsChanged();
+          EventsHealingSummaryOptionsChanged("hourglass after time change");
           _selectionTimer.Stop();
         }
       };
@@ -103,14 +110,16 @@ namespace EQLogParser
 
           // default before making check
           menuItemShowDeathLog.IsEnabled = false;
-          menuItemSetPlayerClass.IsEnabled = false;
-          menuItemSetAsPlayer.IsEnabled = false;
+          // The Assign item and the Set cascade are enabled per selection (DamageSummary says the law: exactly one row, or they grey out).
 
           if (dataGrid.SelectedItem is PlayerStats playerStats && dataGrid.SelectedItems.Count == 1)
           {
-            menuItemSetPlayerClass.IsEnabled = PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName);
-            menuItemSetAsPlayer.IsEnabled = !PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName) &&
-            PlayerRegistry.IsPossiblePlayerName(playerStats.OrigName);
+            /*
+             * Third pane, same two questions through the same seam (docs/DesignNotes.md → "The one seam that answers").
+             * No IsOneOfUsOrMerc here: this menu has no "assign as pet of" item, so the pair question is not asked — and
+             * it is NOT replaced with the plain one either, which would have quietly treated mercs as players somewhere
+             * nobody requested.
+             */
             menuItemShowDeathLog.IsEnabled = !string.IsNullOrEmpty(playerStats.Special) && playerStats.Special.Contains("X");
             selectedName = playerStats.OrigName;
           }
@@ -123,27 +132,40 @@ namespace EQLogParser
         {
           menuItemShowBreakdown.IsEnabled = copyOptions.IsEnabled =
           menuItemShowHealingLog.IsEnabled = menuItemShowSpellCounts.IsEnabled = copyHealParseToEQClick.IsEnabled =
-            menuItemSetPlayerClass.IsEnabled = menuItemSetAsPlayer.IsEnabled = menuItemShowSpellCasts.IsEnabled =
-            menuItemShowHealingTimeline.IsEnabled = menuItemShowHotEffectiveness.IsEnabled = menuItemShowManaEfficiency.IsEnabled = false;
+            menuItemShowSpellCasts.IsEnabled = menuItemShowHealingTimeline.IsEnabled =
+            menuItemShowHotEffectiveness.IsEnabled = menuItemShowManaEfficiency.IsEnabled = false;
         }
 
-        menuItemSetAsPlayer.Header = $"Set {selectedName} as Verified Player";
         menuItemSetPlayerClass.Header = $"Assign Default Class for {selectedName}";
+
+        // Exactly one selected row, or these verbs sleep (IdentityVerdictMenu.Present); the class-assign item follows it.
+        var verdictName = SelectedVerdictName();
+        menuItemSetPlayerClass.IsEnabled = verdictName != null;
+        IdentityVerdictMenu.Present(menuItemSetKind, verdictName);
       });
     }
 
-    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEqClick(Labels.HealParse);
-    private void CopyTopHealsToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEqClick(Labels.TopHealParse);
+    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.HealParse);
+    private void CopyTopHealsToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.TopHealParse);
     private void DataGridSelectionChanged(object sender, GridSelectionChangedEventArgs e) => DataGridSelectionChanged();
 
-    private void SetAsPlayerClick(object sender, RoutedEventArgs e)
-    {
-      if (dataGrid.SelectedItem is PlayerStats stats)
-      {
-        var name = stats.OrigName;
-        PlayerRegistry.Instance.AddVerifiedPlayer(name, DateUtil.ToDotNetSeconds(DateTime.Now));
-      }
-    }
+    /*
+     * The ONE name the identity verbs act on: exactly one selected player row (group headers select nothing), otherwise null — which is what
+     * greys the menu. Refusing a multi-selection is the operator's rule, not a missing feature: a verdict re-routes sides, rows and +Pets
+     * folding for every name it covers, so a ctrl-click block would rewrite routing across rows nobody inspected — and there is no undo,
+     * identity-overrides.txt keeps only the latest word. No batch path is kept "for later" either: an unreachable one drifts into reachable.
+     */
+    private string SelectedVerdictName()
+      => dataGrid.SelectedItems.Count == 1 && dataGrid.SelectedItem is PlayerStats stats && stats is not GroupEntry && !string.IsNullOrEmpty(stats.OrigName)
+        ? stats.OrigName
+        : null;
+
+    /*
+     * The cascade's four picks (greyed unless exactly one row is selected). Written to identity-overrides.txt + the ledger row dropped, then
+     * re-derived (IdentityVerdictMenu.Write): a verdict is a new READING of the facts, so the grid repaints from the next pass rather than
+     * being patched here.
+     */
+    private void ApplyVerdict(IdentityKind kind) => IdentityVerdictMenu.Write(SelectedVerdictName(), kind);
 
     private void DataGridCopyContent(object sender, GridCopyPasteEventArgs e)
     {
@@ -176,17 +198,6 @@ namespace EQLogParser
       }
     }
 
-    private void DataGridHealingTimelineClick(object sender, RoutedEventArgs e)
-    {
-      if (dataGrid.SelectedItems.Count > 0)
-      {
-        if (SyncFusionUtil.OpenWindow(out var timeline, typeof(Timeline), "healingTimeline", "Healing Timeline"))
-        {
-          ((Timeline)timeline.Content).Init(CurrentStats, [.. dataGrid.SelectedItems.Cast<PlayerStats>()], CurrentGroups, 2);
-        }
-      }
-    }
-
     private void DataGridHotEffectivenessClick(object sender, RoutedEventArgs e)
     {
       if (dataGrid.SelectedItems?.Count > 0)
@@ -211,8 +222,29 @@ namespace EQLogParser
       }
     }
 
-    private void EventsClearedActiveData(bool cleared) => ClearData();
+    private void DataGridHealingTimelineClick(object sender, RoutedEventArgs e)
+    {
+      if (dataGrid.SelectedItems.Count > 0)
+      {
+        if (SyncFusionUtil.OpenWindow(out var timeline, typeof(Timeline), "healingTimeline", "Healing Timeline"))
+        {
+          ((Timeline)timeline.Content).Init(CurrentStats, [.. dataGrid.SelectedItems.Cast<PlayerStats>()], CurrentGroups, 2);
+        }
+      }
+    }
 
+    private void EventsClearedActiveData(bool cleared)
+    {
+      _busyState.Cancel();   // a cleared capture has no build left to announce
+      ClearData();
+    }
+
+    /*
+     * "No board" is NULL, never an empty list — one rule across all three summary panes (see DamageSummary.ClearData for the
+     * reasoning and the field report behind it). A placeholder collection reads as data to this pane's own guards while showing nothing.
+     */
+    // An empty collection, not null: null is the grid's word for "data has not arrived" and it answers that with a centered spinner.
+    // See SummaryTable.ShowNoResults; this pane's guards ask CurrentStats, so nothing reads the widget for an answer.
     private void ClearData()
     {
       CurrentStats = null;
@@ -222,13 +254,16 @@ namespace EQLogParser
 
     private void EventsGenerationStatus(StatsGenerationEvent e)
     {
-      Dispatcher.InvokeAsync(() =>
+      DispatchGenerationStatus(e, () =>
       {
+        // Any state of a build ends the promise made by the one before it; STARTED makes a new one, on its own delay.
+        _busyState.Cancel();
+
         switch (e.State)
         {
           case "STARTED":
-            title.Content = "Calculating HPS...";
-            dataGrid.ItemsSource = NoResultsList;
+            // Title only: a rebuild keeps the previous board on screen (see DamageSummary.EventsGenerationStatus).
+            _busyState.Arm(() => title.Content = "Calculating HPS...", "healing");
             break;
           case "COMPLETED":
             CurrentStats = e.CombinedStats;
@@ -266,6 +301,7 @@ namespace EQLogParser
           case "NONPC":
           case "NODATA":
             CurrentStats = null;
+            dataGrid.ItemsSource = NoResultsList;   // a finished answer with no rows: empty collection, not null (see SummaryTable.ShowNoResults)
             maxTimeChooser.MaxValue = 0;
             minTimeChooser.MaxValue = 0;
             title.Content = e.State == "NONPC" ? Labels.NoNpcs : Labels.NoData;
@@ -288,6 +324,7 @@ namespace EQLogParser
           string className = null;
           if (stats is PlayerStats playerStats)
           {
+            if (!HealingStatsBuilder.IsHealerListed(playerStats.OrigName)) return false;
             className = playerStats.ClassName;
           }
 
@@ -303,9 +340,11 @@ namespace EQLogParser
       }
     }
 
+    // Re-slicing needs a board, so the question is asked of the answer (`CurrentStats`) rather than of the grid — an empty
+    // placeholder used to satisfy `ItemsSource != null` and light the hourglass over nothing. See DamageSummary.TimeChanged.
     private void TimeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-      if (dataGrid.ItemsSource != null)
+      if (CurrentStats != null)
       {
         _selectionTimer.Stop();
         _selectionTimer.Start();
@@ -320,7 +359,7 @@ namespace EQLogParser
       if (name == "Healing")
       {
         var selected = GetSelectedStats();
-        _healingStatsBuilder.FireChartEvent("UPDATE", selected);
+        _builder.FireChartEvent("UPDATE", selected);
       }
     }
 
@@ -335,17 +374,24 @@ namespace EQLogParser
       });
     }
 
+    /*
+     * This pane's own door into the healing builder, bypassing MainWindow's single-flight gate like the other summary panes'
+     * (see StatsBuildTrace: the label is what makes a duplicated build attributable). Note what a rebuild WITHOUT options.Heals means:
+     * the whole record store, not the clicked selection — so when this line names a door, the healing board on screen stopped describing
+     * the selection. That trade is legacy's and unchanged here; the label only makes it visible.
+     */
     private void EventsHealingSummaryOptionsChanged(string option = null)
     {
       var statOptions = new GenerateStatsOptions
       {
+        Source = $"healing pane options [{option ?? "time window"}]",
         MinSeconds = (long)minTimeChooser.Value,
         MaxSeconds = ((long)maxTimeChooser.Value > 0) ? (long)maxTimeChooser.Value : -1
       };
 
       if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
       {
-        _ = Task.Run(() => _healingStatsBuilder.RebuildTotalStats(statOptions)).ContinueWith(t =>
+        _ = Task.Run(() => _builder.RebuildTotalStats(statOptions)).ContinueWith(t =>
           Log.Error($"Problem building healing stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       }
     }
@@ -354,25 +400,34 @@ namespace EQLogParser
     {
       if (VisualParent != null && !_ready)
       {
-        _healingStatsBuilder.EventsGenerationStatus += EventsGenerationStatus;
-        _host.EventsClearedActiveData += EventsClearedActiveData;
-        _host.EventsChartOpened += EventsChartOpened;
-        _host.EventsHealingSummaryOptionsChanged += EventsHealingSummaryOptionsChanged;
-        EventsHealingSummaryOptionsChanged();
+        _builder.EventsGenerationStatus += EventsGenerationStatus;
+        if (_host.FollowsMainWindow)
+        {
+          CombatEvents.ActiveDataCleared += EventsClearedActiveData;
+        }
+
+        if (_host.FollowsMainWindow)
+        {
+          MainActions.EventsChartOpened += EventsChartOpened;
+        }
+
+        MainActions.EventsHealingSummaryOptionsChanged += EventsHealingSummaryOptionsChanged;
+        EventsHealingSummaryOptionsChanged("pane shown");
         _ready = true;
       }
     }
 
     public void HideContent()
     {
-      _healingStatsBuilder.EventsGenerationStatus -= EventsGenerationStatus;
-      _host.EventsClearedActiveData -= EventsClearedActiveData;
-      _host.EventsChartOpened -= EventsChartOpened;
-      _host.EventsHealingSummaryOptionsChanged -= EventsHealingSummaryOptionsChanged;
+      _busyState.Cancel();   // a hidden pane must not wake to "Calculating HPS..." on nobody's screen
+      _builder.EventsGenerationStatus -= EventsGenerationStatus;
+      CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
+      MainActions.EventsChartOpened -= EventsChartOpened;
       ClearData();
 
       // healing always rebuilds and doesn't have a simple way to reset to all data
-      _ = Task.Run(() => _healingStatsBuilder.RebuildTotalStats(new GenerateStatsOptions())).ContinueWith(t =>
+      _ = Task.Run(() => _builder.RebuildTotalStats(
+        new GenerateStatsOptions { Source = "healing pane hidden" })).ContinueWith(t =>
         Log.Error("Problem building healing stats", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       _ready = false;
     }

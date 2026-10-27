@@ -22,6 +22,9 @@ namespace EQLogParser
     internal CombinedStats CurrentStats;
     internal List<List<ActionGroup>> CurrentGroups;
     internal readonly List<string> SelectedClasses = [];
+
+    // An embedded pane (the Raid Damage window's tabs) paints builds of its own capture, which the main engine's session id knows nothing about.
+    internal bool Embedded;
     private static readonly string[] Item = ["Rank", "Rank"];
 
     internal void InitSummaryTable(Label title, SfGridBase gridBase, ComboBox columnsCombo, ComboBox classesCombo)
@@ -34,7 +37,7 @@ namespace EQLogParser
       TheTitle.Content = Labels.NoNpcs;
 
       // default these columns to descending
-      var desc = new[] { "PercentOfRaid", "Total", "Extra", "Potential", "DPS", "SDPS", "TotalSeconds", "Hits", "Max",
+      var desc = new[] { "PercentOfRaid", "Total", "Extra", "Potential", "DPS", "SDPS", "TotalSeconds", "BusySeconds", "Hits", "Max",
         "Avg", "AvgCrit", "AvgLucky", "ExtraRate", "CritRate", "LuckRate", "MeleeHitRate", "MeleeAccRate", "RampageRate", "Special"};
 
       if (TheDataGrid is SfTreeGrid treeGrid)
@@ -57,6 +60,17 @@ namespace EQLogParser
 
       // workaround to avoid drag/drop failing when grid has no data
       TheDataGrid.ItemsSource = NoResultsList;
+    }
+
+    // Ownership is checked when the queued UI work runs, not when the worker hands it over.
+    // This guards every state, including tanking's healing updates, before any row or busy state is touched.
+    internal void DispatchGenerationStatus(StatsGenerationEvent generation, Action apply)
+    {
+      Dispatcher.InvokeAsync(() =>
+      {
+        if (!Embedded && generation.SessionId != (DeriveEngine.Active?.SessionId ?? 0)) return;
+        apply();
+      });
     }
 
     internal virtual bool IsPetsCombined() => false;
@@ -130,11 +144,15 @@ namespace EQLogParser
       parent.Items.Add(item);
     }
 
-    internal void Clear()
-    {
-      TheTitle.Content = Labels.NoNpcs;
-      TheDataGrid.ItemsSource = null;
-    }
+    /*
+     * "No rows to show" is THIS empty collection, never null: SfDataGrid answers a null ItemsSource with a spinner claiming work is
+     * under way. Panes hand it back from ClearData and from a finished build that found no NPCs / no data — a BUILD IN PROGRESS hands
+     * back nothing, it keeps its rows and changes only its title.
+     *
+     * The one null that stays is DamageSummary's group re-slice, where assigning null BEFORE the grouped list exists to make the tree grid
+     * see a change; that is a control workaround, not a state. And no pane asks its grid whether an answer exists — those guards read
+     * CurrentStats, which is what makes an empty placeholder safe to display (docs/DesignNotes.md → "A busy state may not compete with its own answer").
+     */
 
     internal void ClassSelectionChanged(object sender, EventArgs e)
     {

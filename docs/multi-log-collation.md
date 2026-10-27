@@ -1,6 +1,6 @@
 # Multi-log collation (Raid Damage window)
 
-> **Purpose:** Feature deep-dive for the Raid Damage multi-log merge — 3-layer alignment, dedup, ModifiersMask handling, and surrounding architecture. Read when touching `FightMerger`, `RaidDamageView`, `ParseContext`, or related parsers/merge logic.
+> **Purpose:** Feature deep-dive for the Raid Damage multi-log merge — 3-layer alignment, dedup, ModifiersMask handling, and surrounding architecture. Read when touching `FightMerger`, `RaidDamageView`, `RaidSourceLoader`, or related parsers/merge logic.
 
 Shipped in 1.1.0 (2026-05-13). Foundation + alignment + drift compensation + order-pair dedup + cross-TZ ModifiersMask collapse merged to master. Verified cross-TZ end-to-end with a 4-source / 4-fight Dalaya raid sample — Iskkath's Experiment, Kara'Kadar, Old Overgrowth, and Skoal the Malignant all land within ~1% of dev-stated boss HP. Healing tab still blocked on `RecordsStore` DI refactor.
 
@@ -34,37 +34,29 @@ DS filter (damage records only): kept from the holder's own source log; the pars
 
 ## UI
 
-[RaidDamageView.xaml](../src/ui/raiddamage/RaidDamageView.xaml) + [RaidDamageView.xaml.cs](../src/ui/raiddamage/RaidDamageView.xaml.cs) is a three-pane window: source list (with offset badge per row, Add/Remove/Detect toolbar) / merged fights list / tabbed DPS + Tanking summaries. The summary panes embed real `DamageSummary` and `TankingSummary` controls bound to the isolated `ParseContext`'s managers — full feature parity with the main tabs (column chooser, pet rollups, right-click menu, DPS Breakdown drill-in). [RaidOffsetDialog.xaml](../src/ui/raiddamage/RaidOffsetDialog.xaml) is the manual offset-override input.
+[RaidDamageView.xaml](../src/ui/raiddamage/RaidDamageView.xaml) + [RaidDamageView.xaml.cs](../src/ui/raiddamage/RaidDamageView.xaml.cs) is a three-pane window: source list (with offset badge per row, Add/Remove/Detect toolbar) / merged fights list / tabbed DPS + Tanking + Healing summaries. The summary panes are the real `DamageSummary`, `TankingSummary` and `HealingSummary` controls, each handed a builder of its own (`new DamageStatsBuilder()` ...) through its constructor overload — full feature parity with the main tabs (column chooser, pet rollups, right-click menu, DPS Breakdown drill-in). [RaidOffsetDialog.xaml](../src/ui/raiddamage/RaidOffsetDialog.xaml) is the manual offset-override input.
 
-`LogProcessor.ProcessSync` is the synchronous entry point — reuses `DoPreProcess` so chat-skipping, double-line splitting, and the parser chain match the live tailing flow.
+**Loading:** each source is parsed by `RaidSourceLoader.Load` on a worker thread (see [`docs/RaidDamageParity.md`](RaidDamageParity.md) for how the numbers compare with the pre-engine window). A source with several files is parsed again with all of them, in the order added — a parse is one pass over a stream of lines, so a second file cannot be appended after the fact; `RaidDamageSource.LoadVersion` makes only the newest parse's result count. Different players load side by side.
 
-**Zip support:** `AddSourceClick` accepts `.zip` in addition to plain `.txt`. `AddZipSource` buffers every entry into memory (so no file handle needs to survive the `await`-spanning parse), then routes each buffered entry through the same `AddLogEntry` create-or-append path a single `.txt` pick uses — so a zip mixing multiple players' logs (or multiple session clips from one player) fans out into the right number of sources/appends automatically, same as adding each file one at a time. `identifier` strings for zip members are `"{zipPath}::{entryName}"` (not real paths) — only used for in-session dedup/`FilePaths` display, never persisted.
+**Zip support:** `AddSourceClick` accepts `.zip` in addition to plain `.txt`. `AddZipSource` buffers every entry into memory (so no file handle needs to survive the `await`-spanning parse), then routes each entry through the same `AddLogEntry` create-or-append path a single `.txt` pick uses; entries are grouped by player, groups run concurrently, one player's entries in order. `identifier` strings for zip members are `"{zipPath}::{entryName}"` (not real paths) — only used for in-session dedup/`FilePaths` display, never persisted.
 
-## DI / ParseContext
+## Lanes and scoped builders
 
-Most parsing infrastructure went through a DI refactor to enable isolated parse contexts (used by this feature). The pattern:
+The engine keeps its identity memory process-wide and resolves "you" through `ConfigUtil.PlayerName`, which is right live and wrong for parsing somebody else's log. So each source runs on an isolated `ParseLane` (own local player, `PlayerRegistry`, `RecordsStore`, cast/ADPS trackers); the lane-aware `Instance` accessors resolve to it on any thread bound to it (`ParseLane.BindCurrentThread` / `ParseLane.Enter`).
 
-- **`ParseContext`** (`src/control/util/ParseContext.cs`) bundles one `EQDataStore` + `PlayerRegistry` + parsers + managers (`DamageLineParser`, `HealingLineParser`, `CastLineParser`, `MiscLineParser`, `PreLineParser`, `LineModifiersParser`, `FightManager`, `DamageStatsBuilder`, `TankingStatsBuilder`, `HealingStatsBuilder`).
-- **`Live(fightManager)`** wraps the app singletons. Used by the live tailing flow.
-- **`CreateIsolated()`** constructs fully independent instances. Used by `RaidDamageView` to parse exported logs in the background without touching live session state.
-- Each parser/manager has a parameterless ctor that delegates to live singletons (`this(EQDataStore.Instance, PlayerRegistry.Instance)`) plus a DI ctor for explicit injection. `Instance { get; }` accessor on each manager preserves the singleton entry point for callers that haven't been refactored.
-- **`PlayerRegistry.SeedFrom(other)`** copies state between instances — used by raid damage to seed the isolated `PlayerRegistry` from the live one (so verified-player/pet knowledge carries into the isolated parse).
-- **Not yet refactored**: `RecordsStore` (stores heals/deaths/loot/etc) is still a global singleton. This blocks adding a Healing tab — see memory note `project_healing_raid_tab` for the plan.
-
-### UI host shims
-
-`DamageSummary`, `TankingSummary`, and `HealingSummary` each have an `IDamageSummaryHost` / `ITankingSummaryHost` / `IHealingSummaryHost` shim that abstracts the globals each control reaches into (`FightManager.EventsClearedActiveData`, `MainActions.EventsChartOpened`, `MainActions.Events*SummaryOptionsChanged`, copy/selection actions). Default `MainActionsHost` impls forward to the live statics. Embedded raid-damage variants (`RaidDamageHost`, `RaidDamageTankingHost`, `RaidDamageHealingHost`) take a `FightManager` ctor argument and route the clear-active-data subscription onto the isolated `FightManager` so loading a new main log doesn't blow away the raid-damage view, and no-op the chart/copy/selection paths that only make sense for the "current parse".
-
-Each summary control also takes an optional `columnPersistenceKey` so the embedded raid-damage instance persists column visibility under a separate `ConfigUtil` key (e.g. `RaidDamageSummaryColumns`) without overwriting the main tab's preferences.
+- **`RaidSourceLoader`** (`EQLogParser.Core/src/control/pipeline/`) → `RaidSource { Player, Lane, Fights, Heals, Lines, FirstTime, LastTime, Registry }`.
+- **Display lane:** the window keeps one more isolated lane whose registry is `PlayerRegistry.MergeFrom`'d from the live session and every contributing source; the three builders' `DisplayLane` is bound for their entry points so the Class column and pet rollups work. Pet/roster rows are overwritten by the later source; a class history is replaced only by a longer one.
+- **Summaries' host:** `ISummaryHost` (`MainActionsSummaryHost` for the main tabs, `EmbeddedSummaryHost` for Raid Damage) routes the selection broadcast and Copy-to-EQ; an embedded pane does not follow the main window's log-closed / chart / selection signals and `SummaryTable.Embedded` skips the main engine's session-id guard. Column choices persist under `RaidDamageSummaryColumns` / `RaidDamageTankingSummaryColumns` / `RaidDamageHealingSummaryColumns`.
+- **Healing** doesn't ride on the merged fights: `RaidHealMerger.Merge` (offset-aligned, deduped) over each source's heals feeds `GenerateStatsOptions.Heals`; a scoped healing builder remembers that list for re-slices.
 
 ## Data flow
 
-`LogReader` → `BlockingCollection<LogReaderItem>` → `LogProcessor` (uses parsers from its `ParseContext`) → `DamageRecord`/`HealRecord` objects → grouped into `ActionGroup` (one per second) → stored in `Fight.DamageBlocks` / `Fight.TankingBlocks`. Heal records skip the Fight graph and go to `RecordsStore.Instance` directly.
+`RaidSourceLoader`: file lines → `LogProcessor` (static parsers, on the source's lane) → `CombatCapture` → fact tables → `RegistrySeed` / `ClassificationRules` / `FightProjection` → `FightSummarySource` (legacy-shape `Fight`s with `DamageBlocks` / `TankingBlocks`) + `HealSummarySource` (heals). `FightMerger.MergeFromSources` merges the sources' fights; the builders read the merged `Fight`s.
 
 ## Tests
 
-Multi-log feature tests live in `EQLogParser.Test/src/control/`: `FightMergerTest` (offset, drift, order-pair dedup, DS filter, asymmetric counts, ModifiersMask wildcard collapse — 36 tests), `FightOffsetDetectorTest` (15-min bucket detection, anchor selection), `FightDriftDetectorTest` (regression accuracy, anchor flip on negative slope, slope clamp), `ParseContextTest`. `DalayaDamageLineParserTest` covers `_playerRegistry.PlayerName` self-reference resolution.
+Multi-log feature tests live in `EQLogParser.Test/src/control/`: `FightMergerTest` (offset, drift, order-pair dedup, DS filter, asymmetric counts, ModifiersMask wildcard collapse), `FightOffsetDetectorTest`, `FightDriftDetectorTest`, `RaidSourceLoaderTest` (lane isolation, per-source "you"), `PlayerRegistryMergeTest`; `src/integration/` holds the Baseline parity tests (see `docs/RaidDamageParity.md`). `EQLogParser.Wpf.Test/src/ui/RaidDamageViewTest.cs` hosts the real view with real raid logs and reads the three panes back. `DalayaDamageLineParserTest` covers `"you/your"` resolution.
 
-## What's NOT done
+## Done
 
-- Healing tab in Raid Damage window — blocked on `RecordsStore` DI refactor. See memory note `project_healing_raid_tab` for the scope. Foundation for the embedded `HealingSummary` is in place (DI ctor, host shim, column key) — only the heal-record sourcing is missing.
+- Healing tab in Raid Damage (2026-06-13; rebuilt on the engine with R3).

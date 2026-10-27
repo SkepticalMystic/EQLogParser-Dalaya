@@ -22,14 +22,16 @@ namespace EQLogParser.Wpf.Test
       internal readonly ConcurrentQueue<string> Lines = new();
       private Task? _pump;
 
-      // Dalaya: the reader hands over single items (upstream 2.4.4 hands over batches).
-      public void LinkTo(BlockingCollection<LogReaderItem> collection)
+      public void LinkTo(BlockingCollection<LogReaderItem[]> collection)
       {
         _pump = Task.Run(() =>
         {
-          foreach (var item in collection.GetConsumingEnumerable())
+          foreach (var batch in collection.GetConsumingEnumerable())
           {
-            Lines.Enqueue(item.Line);
+            foreach (var item in batch)
+            {
+              Lines.Enqueue(item.Line);
+            }
           }
         });
       }
@@ -48,7 +50,7 @@ namespace EQLogParser.Wpf.Test
       var rolled = Path.Combine(directory, "rolled.txt");
       await File.WriteAllTextAsync(file, "");
       var processor = new CapturingProcessor();
-      var reader = new LogReader(processor, file, minBack: 0);
+      var reader = new LogReader(processor, file, origin: "test-copy", minBack: 0);
       var running = Task.Run(reader.StartAsync);
       try
       {
@@ -83,7 +85,7 @@ namespace EQLogParser.Wpf.Test
       var rolled = Path.Combine(directory, "rolled.txt");
       await File.WriteAllTextAsync(file, "");
       var processor = new CapturingProcessor();
-      var reader = new LogReader(processor, file, minBack: 0);
+      var reader = new LogReader(processor, file, origin: "test-tail", minBack: 0);
       var running = Task.Run(reader.StartAsync);
       try
       {

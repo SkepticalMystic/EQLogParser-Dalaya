@@ -220,7 +220,7 @@ namespace EQLogParser
         catch (ArgumentException e)
         {
           // certain fonts cause WPF 4 to throw an exception when the FamilyNames property is accessed; ignore them
-          Log.Debug(e);
+          Log.Debug("Cell popup could not be opened", e);
         }
       }
 
@@ -233,16 +233,17 @@ namespace EQLogParser
       return common.OrderBy(name => name).ToList().AsReadOnly();
     }
 
-    internal static double ParseFontSize(string fontSize)
+    internal static double ParseFontSize(string fontSize) => TryParseFontSize(fontSize, out var size) ? size : 12;
+
+    internal static bool TryParseFontSize(string fontSize, out double size)
     {
-      if (!string.IsNullOrEmpty(fontSize) && fontSize.Split("pt") is { Length: 2 } split && double.TryParse(split[0], NumberStyles.Any,
-            CultureInfo.InvariantCulture, out var newFontSize))
+      size = double.NaN;
+      if (!string.IsNullOrEmpty(fontSize) && fontSize.Split("pt") is { Length: 2 } split)
       {
-        return newFontSize;
+        size = TextUtils.ParseDouble(split[0].AsSpan().Trim());
       }
 
-      // original default
-      return 12;
+      return !double.IsNaN(size);
     }
 
     internal static double GetDpi()
@@ -268,6 +269,36 @@ namespace EQLogParser
           m.Click -= func;
         }
       }
+    }
+
+        /*
+         * The app's watermark idiom, which eleven filter boxes used to hand-roll three ways. The cue word IS the Text while the box is empty and
+         * unfocused, in italics; focus clears it, blur restores it when empty. It stays the actual Text rather than a rendered hint because readers
+         * compare against it (EventViewer's `_currentFilterText`, the trigger tree's "is this a real query" guard) — and the style variants lie the
+         * moment anything else touches FontStyle. SetWatermark owns both focus events; RestoreWatermark is what an Esc or reset path calls and reads
+         * back as "showing the placeholder". A real value is never cleared: only the cue word itself clears.
+         */
+    internal static void SetWatermark(TextBox box, string placeholder)
+    {
+      if (string.IsNullOrEmpty(box.Text)) RestoreWatermark(box, placeholder);
+
+      box.GotFocus += (_, _) => ClearWatermark(box, placeholder);
+      box.LostFocus += (_, _) => { if (string.IsNullOrEmpty(box.Text)) RestoreWatermark(box, placeholder); };
+    }
+
+    internal static void ClearWatermark(TextBox box, string placeholder)
+    {
+      if (box.Text == placeholder)
+      {
+        box.Text = string.Empty;
+        box.FontStyle = FontStyles.Normal;
+      }
+    }
+
+    internal static void RestoreWatermark(TextBox box, string placeholder)
+    {
+      box.Text = placeholder;
+      box.FontStyle = FontStyles.Italic;
     }
 
     internal static void SetComboBoxTitle(ComboBox columns, string value, bool hasSelectAll = false)
@@ -484,22 +515,49 @@ namespace EQLogParser
       popup.HorizontalOffset = 0;
       popup.VerticalOffset = 0;
 
+      /*
+       * Size it, THEN open it. This used to set the popup's and the box's Width/Height from inside the Opened handler - i.e. AFTER
+       * `IsDropDownOpen = true` had already asked WPF to lay the list out - so the first thing the drop-down ever measured against was whatever
+       * size the Popup happened to have, not the cell it is standing in. Ordering only: the numbers are the same ones the operator tuned in
+       * DamageSummary's Group cell, and this pane joins that helper rather than growing its own.
+       *
+       * A zero is skipped rather than written. Some popups size themselves from markup (`Width="{Binding PlacementTarget.Width …}"`) and a cell
+       * that has not been laid out yet reports 0 - writing that would produce an invisible popup whose pencil click does nothing at all, which
+       * is the failure this helper must never have.
+       */
+      if (cell.ActualWidth > 0)
+      {
+        popup.Width = cell.ActualWidth;
+        comboBox.Width = cell.ActualWidth;
+      }
+      if (cell.ActualHeight > 0) popup.Height = cell.ActualHeight;
+      // Who else uses this: DamageSummary's Group cell. The identity pane used to, and stopped — not because of anything here,
+      // but because its editor is a ComboBox INSIDE A POPUP THIS PANE OPENS, which cannot work: the combo's list is a second window
+      // outside that popup's bounds, so a press on an option counts as "outside" and dismisses the popup mid-gesture (the working
+      // gesture was press-in-the-cell-then-drag, i.e. mouse capture). The pane now edits in the cell and has one popup total — the
+      // ComboBox's own — so do not route a cell editor back through here. Nothing about this helper's sizing was ever the problem.
+
       void OnPopupOpen(object s, EventArgs args)
       {
+        popup.Opened -= OnPopupOpen;   // one-shot: the release hook is already wired
         comboBox.IsDropDownOpen = true;
-        popup.Closed += OnPopupClose;
-        popup.Opened -= OnPopupOpen;
-        popup.Width = cell.ActualWidth;
-        popup.Height = cell.ActualHeight;
-        comboBox.Width = cell.ActualWidth;
       }
 
       void OnPopupClose(object s, EventArgs args)
       {
         popup.Closed -= OnPopupClose;
+        popup.Opened -= OnPopupOpen;
         onClosed();
       }
 
+      /*
+       * `Closed` is wired BEFORE the popup opens: the release hook has to exist before the thing it releases can happen, the same law as closing
+       * a perf span in a `finally`. It used to be attached from inside `Opened`, so a popup that opened without raising `Opened` (or threw while
+       * sizing) left the caller's `onClosed` unrun forever - and for Identity Table that callback releases `EditorHold`, the guard that
+       * keeps a census from yanking an open cell out from under the pointer. A hold that never releases defers every later census and applies
+       * none: after ONE pencil click the pane stops answering anyone.
+       */
+      popup.Closed += OnPopupClose;
       popup.Opened += OnPopupOpen;
       popup.IsOpen = true;
     }

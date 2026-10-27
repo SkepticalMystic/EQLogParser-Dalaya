@@ -1,0 +1,46 @@
+[Sun Apr 26 18:40:01 2026] Targeted (Player): Verifyguy
+[Sun Apr 26 18:40:02 2026] Targeted (NPC): Grisel Noshikun
+[Sun Apr 26 18:40:03 2026] Raidos joined the raid.
+[Sun Apr 26 18:40:04 2026] Chiefoc is now the leader of your raid.
+[Sun Apr 26 18:40:05 2026] [130 Juggernaut (Berserker)] Whoguy (Group: None)
+[Sun Apr 26 18:40:06 2026] Chatterbox tells the group, 'hello there'
+[Sun Apr 26 18:40:07 2026] Raiderone tells the raid, 'pulling in three'
+[Sun Apr 26 18:40:08 2026] Mobboss says, 'die vermin'
+[Sun Apr 26 18:40:09 2026] Frobum is called to it owner.
+[Sun Apr 26 18:40:09 2026] Verifyguy begins casting Charm XVII.
+[Sun Apr 26 18:40:10 2026] a toughened horror has been charmed.
+[Sun Apr 26 18:40:11 2026] Your Charm XVII spell has worn off of a toughened horror.
+[Sun Apr 26 18:40:12 2026] Your Frost Shackles I spell has worn off of a toughened horror.
+[Sun Apr 26 18:40:12 2026] Spireina begins casting Spire of the Juggernaut XII.
+[Sun Apr 26 18:40:13 2026] Epica activates Spire of the Minstrels I.
+[Sun Apr 26 18:40:14 2026] Sirmr`s pet kicks an aetherial hydra for 4360 points of damage.
+[Sun Apr 26 18:40:15 2026] A bixie commander hits Verifyguy for 300 points of damage.
+[Sun Apr 26 18:40:16 2026] Glug, glug, glug...  Guzzleway takes a drink from their Water Flask.
+[Sun Apr 26 18:40:17 2026] Chomp, chomp, chomp...  Nibblenosh takes a bite from their Fresh Fish.
+[Sun Apr 26 18:40:18 2026] glug, glug, glug...  Slurpmania takes a DRINK from an Ironbone Mead.
+[Sun Apr 26 18:41:00 2026] Targeted (NPC): Hirelina
+[Sun Apr 26 18:41:01 2026] Hirelina has joined the group.
+[Sun Apr 26 18:41:02 2026] Hirelina tells the group, 'keeping everyone up'
+[Sun Apr 26 18:41:30 2026] Zorchmaw hits an aetherial hydra for 1200 points of damage.
+[Sun Apr 26 18:41:40 2026] Zorchmaw hits an aetherial hydra for 1200 points of damage.
+[Sun Apr 26 18:42:20 2026] Zorchmaw hits an aetherial hydra for 1200 points of damage.
+[Sun Apr 26 18:42:35 2026] Zorchmaw hits an aetherial hydra for 1200 points of damage.
+[Sun Apr 26 18:43:20 2026] Zorchmaw hits an aetherial hydra for 1200 points of damage.
+[Sun Apr 26 18:44:00 2026] Witherfang hits Spireina for 900 points of damage.
+[Sun Apr 26 18:44:20 2026] Witherfang hits Epica for 900 points of damage.
+[Sun Apr 26 18:45:05 2026] Witherfang hits Sirmr for 900 points of damage.
+[Sun Apr 26 18:45:26 2026] Verifyguy begins casting Charm XVII.
+[Sun Apr 26 18:45:30 2026] a grimtooth matriarch has been charmed.
+[Sun Apr 26 18:46:10 2026] A grimtooth matriarch was slain by Sirmr!
+[Sun Apr 26 18:47:00 2026] You hit an aetherial hydra for 500 points of damage.
+[Sun Apr 26 18:48:10 2026] Chantoya begins casting Boastful Bellow XLVII.
+[Sun Apr 26 18:48:40 2026] Ferociousley begins casting Focused Paragon of Spirit XXXIV.
+[Sun Apr 26 18:49:10 2026] Ferociousley begins casting Hobble of Spirits VI.
+[Sun Apr 26 18:49:45 2026] Snapclaw begins casting Hobble of Spirits Snare VI.
+[Sun Apr 26 18:50:10 2026] Krietz begins casting Tireless Sprint VIII.
+[Sun Apr 26 18:50:40 2026] Brakka begins casting Battle Leap Warcry II.
+[Sun Apr 26 18:51:10 2026] Relaraa begins casting Focused Celestial Regeneration XXVII.
+[Sun Apr 26 18:51:40 2026] Faenwyn begins casting Spirit of the Wood XXVII.
+[Sun Apr 26 18:52:10 2026] Bramblechord begins casting Nature's Boon XXXII.
+[Sun Apr 26 18:52:40 2026] Isilwynn begins casting Eldritch Rune XI.
+[Sun Apr 26 18:53:10 2026] Willowmere begins casting Gather Mana IV.

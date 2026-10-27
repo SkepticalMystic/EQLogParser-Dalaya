@@ -7,7 +7,15 @@ namespace EQLogParser
 {
   internal static class ConfigUtil
   {
-    public static string PlayerName;
+    // Dalaya: a Raid Damage source parses on its own lane with its own local player, so "you/your" resolves to that source rather than
+    // to whoever has the main window open. Threads bound to no lane (the UI, the live reader) read the field as before.
+    private static string _playerName;
+    public static string PlayerName
+    {
+      get => ParseLane.Current.LocalPlayer ?? _playerName;
+      set => _playerName = value;
+    }
+
     public static string ServerName;
     public static string LogsDir;
     public static string ConfigDir;
@@ -17,8 +25,30 @@ namespace EQLogParser
 
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     private static readonly ConcurrentDictionary<string, string> ApplicationSettings = new();
-    private const string PetMappingFile = "petmapping.txt";
-    private const string PlayersFile = "players.txt";
+    // Internal, not private: LegacyPlayerImport reads players.txt and has to name the file rather than keep a second spelling
+    // of it (two constants for one file is how a migration ends up pointed at nothing).
+    // Internal, not private: LegacyPlayerImport migrates this file into the ledger's ownership lane and has to name it rather
+    // than keep a second spelling of it (same reason as PlayersFile below).
+    internal const string PetMappingFile = "petmapping.txt";
+    // players.imported.txt is where this file goes on the day it stops being read. NOT renamed by the importer that
+    // copies it into identity-priors.txt, because the registry still writes it: archiving here would leave an operator
+    // holding a stale archive AND a live file of the same names inside one session. The move arrives with the commit that
+    // deletes the writing code (docs/DesignNotes.md → "The one-time roster import").
+    internal const string PlayersFile = "players.txt";
+
+    // R10: "set as player / merc / pet / npc" from the derived fight list, per server (IdentityOverrideStore).
+    // Same shape as petmapping.txt - name=Kind - and the same folder, because it is the same kind of claim:
+    // something the operator knows that the log does not say.
+    /* The operator's own verdicts on names, written by the Identity pane. Named for what it holds; the name it
+     * carried while the derived engine was called "the combat mirror" never reached an installed build, so there is
+     * nothing to read under it - this file arrives with the branch. */
+    private const string IdentityOverridesFileName = "identity-overrides.txt";
+    /*
+     * INTERNAL because its existence is a FACT SOMEBODY ASKS ABOUT, not an implementation detail: the one-time imports of
+     * players.txt/petmapping.txt gate on "has this folder's ledger been created yet", which is the durable answer to "did we migrate
+     * here?" - rows are data and data can be taken back, the file is not. See LegacyPlayerImport's marker law.
+     */
+    internal const string IdentityPriorFile = "identity-priors.txt";
     private static string _archiveDir;
     private static string _settingsFile;
     private static string _triggersDbFile;
@@ -143,43 +173,94 @@ namespace EQLogParser
       }
     }
 
-    internal static Dictionary<string, string> ReadPetMapping()
+    internal static Dictionary<string, string> ReadPetMapping() => ReadPetMapping(ServerName);
+
+    /*
+     * The petmapping.txt pairs of ONE named server folder. The folder is a parameter for the same reason players.txt's is:
+     * LegacyPlayerImport runs at the instant the app has switched servers, and "which file did we read" has to be answerable
+     * regardless of what ConfigUtil.ServerName happens to hold by the time the reader returns.
+     */
+    internal static Dictionary<string, string> ReadPetMapping(string serverName)
     {
       var petMapping = new Dictionary<string, string>();
-      var fileName = ConfigDir + @"\" + ServerName + @"\" + PetMappingFile;
-      LoadProperties(petMapping, ReadList(fileName));
+      LoadProperties(petMapping, ReadList(ServerFilePath(PetMappingFile, serverName)));
       return petMapping;
     }
 
-    internal static List<string> ReadPlayers()
+    internal static List<string> ReadPlayers() => ReadPlayers(ServerName);
+
+    /*
+     * The players.txt lines of ONE named server folder. A folder name is a parameter here rather than read from
+     * ServerName because LegacyPlayerImport runs at the moment the app has just switched servers, and "which file did we
+     * just read?" must not depend on a global that another path may still be holding.
+     */
+    internal static List<string> ReadPlayers(string serverName) =>
+      string.IsNullOrEmpty(serverName) ? [] : ReadList(ServerFilePath(PlayersFile, serverName));
+
+    /*
+     * Absent and empty are different answers: a file that is not there makes no statement about the names it would have
+     * held, while an empty one says "nobody". ReadList returns empty for both, so the importer asks this first.
+     */
+    internal static bool ServerFileExists(string file, string serverName) =>
+      !string.IsNullOrEmpty(serverName) && !string.IsNullOrEmpty(ConfigDir) && File.Exists(ServerFilePath(file, serverName));
+
+    /*
+     * One per-server file under the config dir. Path.Combine, not the `@"\"` concatenation these used to use:
+     * ReadList normalized separators on the way in while the writers did not, so on a host where a backslash is
+     * an ordinary filename character the two halves did not name the same path - players.txt and petmapping.txt
+     * were written somewhere unreadable and read back as empty, which reads like memory loss rather than a bug.
+     * Same reasoning already recorded on ReadIdentityOverrides below. Windows output is unchanged.
+     */
+    private static string ServerFilePath(string file, string serverName) => Path.Combine(ConfigDir ?? "", serverName ?? "", file);
+
+    // Takes the server name for the same reason Save does: the caller owns which server's verdicts it wants,
+    // and ConfigUtil.ServerName may already point at the next log by the time this runs.
+    internal static Dictionary<string, string> ReadIdentityOverrides(string serverName)
     {
-      var fileName = ConfigDir + @"\" + ServerName + @"\" + PlayersFile;
-      return ReadList(fileName);
+      var overrides = new Dictionary<string, string>();
+      if (string.IsNullOrEmpty(serverName) || string.IsNullOrEmpty(ConfigDir)) return overrides;
+
+      // Path.Combine rather than the `@"\"` concatenation its neighbours use: this has to round-trip on a host
+      // where a backslash is a filename character, and the engine's rule tests run there.
+      LoadProperties(overrides, ReadList(Path.Combine(ConfigDir, serverName, IdentityOverridesFileName)));
+      return overrides;
+    }
+
+    /*
+     * The cross-log sighting ledger (identity-priors.txt): what a PREVIOUS capture's rules concluded about a name,
+     * with the rule code that concluded it and how many captures agreed. Per server like every other identity file -
+     * "this name is an NPC" is a claim about One's Everfrost, not about eqmc - and read with the same tolerance: a
+     * malformed line is skipped, never guessed at, so a hand-edited file cannot invent a verdict.
+     */
+    internal static Dictionary<string, string> ReadIdentityPriors(string serverName)
+    {
+      var priors = new Dictionary<string, string>();
+      if (string.IsNullOrEmpty(serverName) || string.IsNullOrEmpty(ConfigDir)) return priors;
+
+      LoadProperties(priors, ReadList(Path.Combine(ConfigDir, serverName, IdentityPriorFile)));
+      return priors;
+    }
+
+    internal static void SaveIdentityPriors(List<KeyValuePair<string, string>> list, string serverName)
+    {
+      if (string.IsNullOrEmpty(serverName) || string.IsNullOrEmpty(ConfigDir)) return;
+
+      var priorDir = Path.Combine(ConfigDir, serverName);
+      Directory.CreateDirectory(priorDir);
+      SaveProperties(Path.Combine(priorDir, IdentityPriorFile), list);
     }
 
     // pass server name to avoid issue where it was changed before save completes
-    internal static void SavePlayers(List<string> list, string serverName)
+    internal static void SaveIdentityOverrides(List<KeyValuePair<string, string>> list, string serverName)
     {
-      if (string.IsNullOrEmpty(serverName))
-        return;
+      if (string.IsNullOrEmpty(serverName) || string.IsNullOrEmpty(ConfigDir)) return;
 
-      var playerDir = ConfigDir + @"\" + serverName;
-      Directory.CreateDirectory(playerDir);
-      SaveList(playerDir + @"\" + PlayersFile, list);
+      var overrideDir = Path.Combine(ConfigDir, serverName);
+      Directory.CreateDirectory(overrideDir);
+      SaveProperties(Path.Combine(overrideDir, IdentityOverridesFileName), list);
     }
 
-    // pass server name to avoid issue where it was changed before save completes
-    internal static void SavePetMapping(List<KeyValuePair<string, string>> list, string serverName)
-    {
-      if (string.IsNullOrEmpty(serverName))
-        return;
-
-      var petDir = ConfigDir + @"\" + serverName;
-      Directory.CreateDirectory(petDir);
-      SaveProperties(petDir + @"\" + PetMappingFile, list);
-    }
-
-    internal static void Save()
+    internal static bool Save()
     {
       if (_settingsUpdated)
       {
@@ -200,15 +281,22 @@ namespace EQLogParser
         ApplicationSettings.TryRemove("OverlayRankColor9", out _); // not used anymore);
         ApplicationSettings.TryRemove("OverlayRankColor10", out _); // not used anymore);
         ApplicationSettings.TryRemove("OverlayShowCritRate", out _); // not used anymore);
+        ApplicationSettings.TryRemove("OverlayShowDamagePercent", out _); // meter columns now save as OverlayShow<What>Column (MeterColumns); the old choice is abandoned on purpose
         ApplicationSettings.TryRemove("EnableHardwareAcceleration", out _); // not used anymore);
         ApplicationSettings.TryRemove("TriggersVoiceRate", out _); // not used anymore);
         ApplicationSettings.TryRemove("TriggersSelectedVoice", out _); // not used anymore);
         ApplicationSettings.TryRemove("ShowDamageSummaryAtStartup", out _); // not used anymore);
         ApplicationSettings.TryRemove("ShowHealingSummaryAtStartup", out _); // not used anymore);
         ApplicationSettings.TryRemove("ShowTankingSummaryAtStartup", out _); // not used anymore);
-        SaveProperties(_settingsFile, ApplicationSettings);
+        if (!SaveProperties(_settingsFile, ApplicationSettings))
+        {
+          return false;
+        }
+
         _settingsUpdated = false;
       }
+
+      return true;
     }
 
     internal static List<string> ReadList(string fileName)
@@ -257,7 +345,7 @@ namespace EQLogParser
           continue;
         }
 
-        var parts = line.Split('=');
+        var parts = line.Split('=', 2);
         if (parts is { Length: 2 } && parts[0].Length > 0 && parts[1].Length > 0)
         {
           properties[parts[0]] = parts[1];
@@ -265,7 +353,7 @@ namespace EQLogParser
       }
     }
 
-    private static void SaveProperties(string fileName, IEnumerable<KeyValuePair<string, string>> enumeration)
+    private static bool SaveProperties(string fileName, IEnumerable<KeyValuePair<string, string>> enumeration)
     {
       var lines = new List<string>();
       foreach (var keypair in enumeration)
@@ -273,7 +361,13 @@ namespace EQLogParser
         lines.Add(keypair.Key + "=" + keypair.Value);
       }
 
-      ExceptionUtil.SafeWriteAllLines(fileName, lines, Log.Error);
+      var saved = true;
+      ExceptionUtil.SafeWriteAllLines(fileName, lines, ex =>
+      {
+        saved = false;
+        Log.Error(ex);
+      });
+      return saved;
     }
   }
 }

@@ -1,3 +1,34 @@
+# 2.4.7 | 10/24/26
+1. New **Damage Meter** settings. Show or hide the DPS or Tanking tabs. Added SDPS and RDPS (rolling DPS) columns which can be shown/hidden.
+2. Added **Busy** column to summary tables to represent active player time.
+3. Fixes for the rolling DPS Line Chart.
+
+# 2.4.6 | 10/18/26
+1. Support parsing of very large numbers like Xanzerok hitting for 4.9 billion.
+2. Renamed **Save** menu to **Export** and added an option for Excel.
+3. Made more refinements to the new identification system.
+4. Damage Meter UI cleanup.
+5. Latest spells from beta.
+6. Fixes to saving/updating config windows.
+
+# 2.4.4 | 10/16/26
+1. **Significantly** faster opening of large log files.
+2. Added filtering and paging to **Identity** table.
+3. Further refinements to the new identification system.
+4. Better handling for charm pets.
+5. Fix for Damage Meter not closing when in **Reset on Kill** mode.
+6. Fix for **Chat Archive** not rolling over properly at midnight.
+7. Possible fix for Overlays not opening on monitor to left of the main display.
+8. Latest spells and library updates.
+
+# 2.4.3 | 10/11/26
+1. **Major Parsing Updates**
+2. New identification system for determining players/npcs/pets.
+3. Performance improvements to building the **Fight List**
+4. Added checkbox to **Repeated Reset Time** that allows **{counter}** to reset similar to the GINA implementation.
+5. Update spells from beta.
+6. **Fight List** selection fixes.
+
 # 2.4.1 | 09/25/26
 1. Added dropdown to **Timelines** for customizing saved layouts.
 2. **FCT Overlay** now has more **Arc** options in split mode.

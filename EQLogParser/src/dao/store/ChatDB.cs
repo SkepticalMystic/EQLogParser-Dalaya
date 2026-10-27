@@ -243,25 +243,10 @@ namespace EQLogParser
             {
               PlayerRegistry.Instance.AddVerifiedPlayer(chatType.Sender, chatType.BeginTime);
             }
-            else if (chatType.Channel is ChatChannels.Say)
+            else if (chatType.Channel is ChatChannels.Say && ChatLineParser.TryPetLeaderOwner(chatType, out var player))
             {
-              var span = chatType.Text.AsSpan()[chatType.TextStart..];
-              if (span.StartsWith("My leader is "))
-              {
-                span = span["My leader is ".Length..];
-                if (span.IndexOf(".") is var found and > 2)
-                {
-                  var player = span[..found].ToString();
-                  PlayerRegistry.Instance.AddVerifiedPlayer(player, chatType.BeginTime);
-                  PlayerRegistry.Instance.AddPetToPlayer(chatType.Sender, player); // also adds verified pet
-                }
-                else
-                {
-                  var player = span.ToString();
-                  PlayerRegistry.Instance.AddVerifiedPlayer(player, chatType.BeginTime);
-                  PlayerRegistry.Instance.AddPetToPlayer(chatType.Sender, player); // also adds verified pet
-                }
-              }
+              PlayerRegistry.Instance.AddVerifiedPlayer(player, chatType.BeginTime);
+              PlayerRegistry.Instance.AddPetToPlayer(chatType.Sender, player); // also adds verified pet
             }
           }
 
@@ -367,9 +352,14 @@ namespace EQLogParser
           }
         }
       }
+      /*
+       * An async void Elapsed handler on a timer thread: nothing catches what escapes, and the archive is retried from scratch on the next tick
+       * (2 s away while chat is flowing). A locked zip, a full disk or one bad line therefore used to be either fatal or — with Log.Error(ex)
+       * uncapped here — one stack trace every two seconds for the rest of the night. One line per kind of fault, then the count.
+       */
       catch (Exception ex)
       {
-        Log.Error(ex);
+        ThreadBoundary.Note("chat archive", ex);
       }
     }
 

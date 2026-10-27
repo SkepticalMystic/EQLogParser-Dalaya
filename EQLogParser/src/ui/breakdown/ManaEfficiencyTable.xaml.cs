@@ -27,6 +27,7 @@ namespace EQLogParser
     public ManaEfficiencyTable()
     {
       InitializeComponent();
+      SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
       BuildColumns();
     }
 

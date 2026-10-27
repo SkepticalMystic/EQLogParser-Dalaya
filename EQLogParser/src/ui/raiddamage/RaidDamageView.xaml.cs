@@ -1,3 +1,4 @@
+using log4net;
 using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
@@ -6,25 +7,49 @@ using System.ComponentModel;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 
 namespace EQLogParser
 {
+  /*
+   * Raid Damage: several players' logs of the same fights, merged. Each source is parsed by the derive engine on a lane of its own
+   * (RaidSourceLoader), the sources' fights are merged with FightMerger (offsets from FightOffsetDetector), and the merged fights and
+   * merged heals feed the same three summary panes the main window has - each pane given a builder of its own, so nothing here touches
+   * the main window's parse. See docs/RaidDamageParity.md for how the numbers compare with the pre-engine window.
+   */
   public partial class RaidDamageView : UserControl, IDocumentContent
   {
+    private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
+
     private readonly ObservableCollection<RaidDamageSource> _sources = [];
     private readonly ObservableCollection<MergedFightRow> _fights = [];
 
-    // Dedicated isolated context used to run BuildTotalStats for rendering merged-fight DPS.
-    // Kept separate from per-source parse contexts so stats computation state doesn't get tangled.
-    private readonly ParseContext _statsContext = ParseContext.CreateIsolated();
+    // The builders the three embedded panes read, and the lane they bind while building: a registry holding what every source (and the
+    // live session) knows about classes and pets, so the Class column and the pet roll-ups work the way they do on the main tabs.
+    private readonly DamageStatsBuilder _damageBuilder = new();
+    private readonly TankingStatsBuilder _tankingBuilder = new();
+    private readonly HealingStatsBuilder _healingBuilder = new();
+    private readonly ParseLane _displayLane = new()
+    {
+      Isolated = true,
+      Registry = PlayerRegistry.CreateIsolated(),
+      Records = RecordsStore.CreateIsolated(),
+      CastTracker = new SpellCastTracker(),
+      Adps = new AdpsTracker()
+    };
 
-    // Embedded summary controls bound to the isolated managers. Each owns its own event
-    // subscriptions (via ContentLoaded) and renders the full tree grid, context menu, pet
-    // rollups, column chooser, etc. — identical to the main DPS / Tanking tabs.
+    // One build at a time; a selection change that arrives while one runs supersedes everything queued behind it.
+    private readonly SemaphoreSlim _buildGate = new(1, 1);
+    private int _buildGeneration;
+
+    // The last build that threw (the log has it too); tests read it, since a build runs off the UI thread.
+    internal Exception LastBuildError { get; private set; }
+
     private readonly DamageSummary _damageSummary;
     private readonly TankingSummary _tankingSummary;
     private readonly HealingSummary _healingSummary;
@@ -35,45 +60,36 @@ namespace EQLogParser
       sourcesGrid.ItemsSource = _sources;
       fightsGrid.ItemsSource = _fights;
 
-      _damageSummary = new DamageSummary(
-        _statsContext.DamageStatsBuilder,
-        new RaidDamageHost(_statsContext.FightManager),
-        "RaidDamageSummaryColumns");
+      _damageBuilder.DisplayLane = _displayLane;
+      _tankingBuilder.DisplayLane = _displayLane;
+      _healingBuilder.DisplayLane = _displayLane;
+
+      _damageSummary = new DamageSummary(_damageBuilder, EmbeddedSummaryHost.Instance, "RaidDamageSummaryColumns");
       summaryHost.Content = _damageSummary;
 
-      _tankingSummary = new TankingSummary(
-        _statsContext.TankingStatsBuilder,
-        _statsContext.HealingStatsBuilder,
-        new RaidDamageTankingHost(_statsContext.FightManager),
-        "RaidDamageTankingSummaryColumns");
+      _tankingSummary = new TankingSummary(_tankingBuilder, _healingBuilder, EmbeddedSummaryHost.Instance, "RaidDamageTankingSummaryColumns");
       tankingHost.Content = _tankingSummary;
 
-      // Cross-healer comparison view — the reason multi-log healing matters. Heal records
-      // are isolated per source via the injected HealingStatsBuilder (see ParseContext +
-      // memory project_healing_raid_tab), so the merged view attributes each healer's output
-      // to themselves the way no single healer's log can.
-      _healingSummary = new HealingSummary(
-        _statsContext.HealingStatsBuilder,
-        new RaidDamageHealingHost(_statsContext.FightManager),
-        "RaidDamageHealingSummaryColumns");
+      // The cross-healer comparison is the reason multi-log healing matters: the merged view attributes each healer's output to
+      // themselves in a way no single healer's log can.
+      _healingSummary = new HealingSummary(_healingBuilder, EmbeddedSummaryHost.Instance, "RaidDamageHealingSummaryColumns");
       healingHost.Content = _healingSummary;
 
       UpdateFooterStatus();
       RebuildMergedFights();
     }
 
-    // The DockingManager calls this when the tab is closed. Forwarding to each embedded
-    // summary tears down its event subscriptions (EventsGenerationStatus,
-    // EventsClearedActiveData via the isolated DataManager, host-routed MainActions events).
+    // The DockingManager calls this when the tab is closed; forwarding tears down each embedded pane's subscriptions.
     public void HideContent()
     {
+      Interlocked.Increment(ref _buildGeneration);
       _damageSummary?.HideContent();
       _tankingSummary?.HideContent();
       _healingSummary?.HideContent();
     }
 
-    // Tab selection itself doesn't trigger a rebuild — both managers are populated in
-    // parallel on every fight-selection change so switching tabs is instant.
+    // Tab selection itself doesn't trigger a rebuild - all three builders are populated together on every fight-selection change, so
+    // switching tabs is instant.
     private void RaidViewTabChanged(object sender, SelectionChangedEventArgs e) { }
 
     private async void AddSourceClick(object sender, RoutedEventArgs e)
@@ -96,23 +112,44 @@ namespace EQLogParser
         return;
       }
 
-      // Preserve ReadWrite|Delete sharing -- the live EQ client may still be writing this file
-      // if the user exported/copied it out from an active session folder.
-      await AddLogEntry(filePath, filePath,
-        () => new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete),
+      await AddLogFileAsync(filePath);
+    }
+
+    // Preserve ReadWrite|Delete sharing -- the live EQ client may still be writing this file if the user copied it out from an active
+    // session folder.
+    internal Task AddLogFileAsync(string filePath)
+    {
+      long length = 0;
+      try
+      {
+        length = new FileInfo(filePath).Length;
+      }
+      catch (IOException)
+      {
+        // the open reports the real problem
+      }
+
+      return AddLogEntry(filePath, filePath,
+        () => new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), length,
         warnOnDuplicate: true);
     }
 
-    // A zip may bundle logs from several players (or several session clips from one player)
-    // into a single Discord upload -- e.g. after guild-side tooling now zips the night's logs
-    // before posting. Each entry is routed through the same create-or-append path a plain
-    // .txt pick would take.
+    // For tests: the merged fights grid and the three embedded panes.
+    internal IReadOnlyList<MergedFightRow> MergedFights => _fights;
+    internal IReadOnlyList<RaidDamageSource> Sources => _sources;
+    internal void SelectAllMergedFights() => fightsGrid.SelectAll();
+    internal void SelectTab(int index) => raidTabs.SelectedIndex = index;
+    internal void RefreshSummaries() => UpdatePerPlayerSummary();
+    internal DamageSummary DamagePane => _damageSummary;
+    internal TankingSummary TankingPane => _tankingSummary;
+    internal HealingSummary HealingPane => _healingSummary;
+
+    // A zip may bundle logs from several players (or several session clips from one player) into a single upload. Each entry takes the
+    // same create-or-append path a plain .txt pick would.
     private async Task AddZipSource(string zipPath)
     {
-      // Buffer each entry into memory up front, while the archive is open, rather than keeping
-      // a ZipArchive/file handle alive across the awaited parse below (which hands off to a
-      // background Task.Run per entry). Raid logs are plain text -- even a full night per
-      // player is a few MB, so buffering the whole zip is cheap.
+      // Buffer each entry up front, while the archive is open, rather than keeping a ZipArchive/file handle alive across the awaited
+      // parse. Raid logs are plain text -- even a full night per player is a few MB, so buffering the whole zip is cheap.
       var buffered = new List<(string EntryName, byte[] Bytes)>();
       try
       {
@@ -131,18 +168,22 @@ namespace EQLogParser
         return;
       }
 
-      foreach (var (entryName, bytes) in buffered)
+      // Different players' logs parse side by side (each on its own lane); one player's clips go in order, since each appends to the
+      // same source. Continuations all run back on the UI thread.
+      var perPlayer = buffered.GroupBy(b => FightMerger.TryParsePlayerNameFromLogFile(b.EntryName) ?? string.Empty);
+      await Task.WhenAll(perPlayer.Select(async group =>
       {
-        var identifier = $"{zipPath}::{entryName}";
-        await AddLogEntry(identifier, entryName, () => new MemoryStream(bytes, writable: false));
-      }
+        foreach (var (entryName, bytes) in group)
+        {
+          await AddLogEntry($"{zipPath}::{entryName}", entryName, () => new MemoryStream(bytes, writable: false), bytes.Length);
+        }
+      }));
     }
 
-    // Shared create-or-append path for one log's worth of content -- used for both a plain
-    // file pick and each entry inside a zip. `identifier` is what dedup/FilePaths tracks
-    // against (a real path for a plain file, "zip::entry" for a zip member); `displayName` is
-    // what the player-name regex and status/error text see.
-    private async Task AddLogEntry(string identifier, string displayName, Func<Stream> openStream, bool warnOnDuplicate = false)
+    // Shared create-or-append path for one log's worth of content -- used for both a plain file pick and each entry inside a zip.
+    // `identifier` is what dedup/FilePaths tracks against (a real path for a plain file, "zip::entry" for a zip member); `displayName`
+    // is what the player-name regex and status/error text see.
+    private async Task AddLogEntry(string identifier, string displayName, Func<Stream> openStream, long length, bool warnOnDuplicate = false)
     {
       var sourcePlayer = FightMerger.TryParsePlayerNameFromLogFile(displayName);
       if (string.IsNullOrEmpty(sourcePlayer))
@@ -153,9 +194,9 @@ namespace EQLogParser
         return;
       }
 
-      // Block the exact same identifier under any source -- that's always a double-load. Only
-      // the single-file pick warns; re-adding a zip whose entries were already loaded (or a
-      // zip with a duplicate internal name) skips quietly rather than popping one dialog per entry.
+      // Block the exact same identifier under any source -- that's always a double-load. Only the single-file pick warns; re-adding a
+      // zip whose entries were already loaded (or a zip with a duplicate internal name) skips quietly rather than popping one dialog
+      // per entry.
       if (_sources.Any(s => s.FilePaths.Any(p => string.Equals(p, identifier, StringComparison.OrdinalIgnoreCase))))
       {
         if (warnOnDuplicate)
@@ -165,53 +206,52 @@ namespace EQLogParser
         return;
       }
 
-      // If another file for this same player is already loaded, append to that existing source
-      // so its isolated Context sees the union of fights. Users splitting one player's raid
-      // night across multiple per-fight clips (or a zip mixing players) need this.
-      var existing = _sources.FirstOrDefault(s => string.Equals(s.SourcePlayer, sourcePlayer, StringComparison.Ordinal));
-      if (existing != null)
+      // Another file for this same player is already loaded: append to that source so it reads as one observer. Users splitting one
+      // player's raid night across per-fight clips (or a zip mixing players) need this. The source is parsed again with all of its
+      // files, in the order they were added - a parse is one pass over a stream of lines, so a second file cannot be bolted on after.
+      var source = _sources.FirstOrDefault(s => string.Equals(s.SourcePlayer, sourcePlayer, StringComparison.Ordinal));
+      var appending = source != null;
+      if (!appending)
       {
-        await AppendEntryToSource(existing, identifier, displayName, openStream);
-        return;
+        source = new RaidDamageSource { FilePath = identifier, SourcePlayer = sourcePlayer, IsSelected = true };
+        _sources.Add(source);
       }
 
-      var source = new RaidDamageSource
-      {
-        FilePath = identifier,
-        SourcePlayer = sourcePlayer,
-        IsSelected = true,
-        Context = ParseContext.CreateIsolated()
-      };
       source.FilePaths.Add(identifier);
-      source.StatusText = "(parsing...)";
-
-      // Tell this isolated PlayerRegistry the source's name so the parser resolves "you/your"
-      // to the right player. Without this, every source resolves "your" to the live user
-      // (ConfigUtil.PlayerName), which mis-attributes self-cast damage and breaks dedup —
-      // identical hits land under different attackers across sources and don't merge.
-      source.Context.PlayerRegistry.PlayerName = sourcePlayer;
-
-      source.Context.FightManager.EventsNewFight += fight => source.AddFight(fight);
-
-      _sources.Add(source);
+      source.Openers.Add((openStream, length));
+      var version = ++source.LoadVersion;
+      source.StatusText = appending ? $"(parsing {Path.GetFileName(displayName)}...)" : "(parsing...)";
       UpdateFooterStatus();
 
       try
       {
-        await Task.Run(() => ParseStream(source, openStream));
+        var openers = source.Openers.ToList();
+        var loaded = await Task.Run(() => RaidSourceLoader.Load(sourcePlayer, openers.Select(o => o.Open), openers.Sum(o => o.Length)));
+
+        // A later add for this player (or a removal) overtook this load; its result is the one that counts.
+        if (version != source.LoadVersion || source.Removed)
+        {
+          return;
+        }
+
+        source.SetData(loaded);
         source.StatusText = FormatSourceStatus(source);
       }
       catch (Exception ex)
       {
-        source.StatusText = "(parse failed)";
+        Log.Error($"Raid Damage: parsing {displayName} failed", ex);
+        if (version != source.LoadVersion || source.Removed)
+        {
+          return;
+        }
+
+        source.StatusText = appending ? "(append failed)" : "(parse failed)";
         new MessageWindow($"Failed to parse {Path.GetFileName(displayName)}:\n{ex.Message}", "Raid Damage").ShowDialog();
+        return;
       }
 
-      // Auto-detect offsets once we have ≥2 sources. Runs on every add so a newly-loaded log
-      // gets aligned against the existing anchor without the user having to think about it.
-      // Sources the user has manually overridden could in theory be preserved, but since
-      // re-detection picks the largest source as anchor, an explicit Detect click after an
-      // override is always available.
+      // Auto-detect offsets once there are two or more sources with fights, on every add, so a newly loaded log gets aligned against
+      // the existing anchor without the user having to think about it. An explicit Detect click is always available after an override.
       if (_sources.Count(s => s.Fights.Count > 0) >= 2)
       {
         ApplyDetectedOffsets();
@@ -229,9 +269,7 @@ namespace EQLogParser
         return;
       }
 
-      var detected = FightOffsetDetector.DetectAll(
-        ready.Select(s => (s.SourcePlayer, (IList<Fight>)s.Fights)));
-
+      var detected = FightOffsetDetector.DetectAll(ready.Select(s => (s.SourcePlayer, (IList<Fight>)s.Fights)));
       foreach (var s in ready)
       {
         if (detected.TryGetValue(s.SourcePlayer, out var offset))
@@ -273,75 +311,15 @@ namespace EQLogParser
       {
         return;
       }
+
       source.TimeOffsetSeconds = 0;
       RebuildMergedFights();
     }
 
-    // Context menu items live inside the row's cell template, so DataContext walks up to the
-    // RaidDamageSource for the row the user right-clicked.
-    private static RaidDamageSource ResolveSourceFromMenu(object sender)
-    {
-      if (sender is FrameworkElement fe && fe.DataContext is RaidDamageSource rds)
-      {
-        return rds;
-      }
-      return null;
-    }
-
-    // `identifier` (stored on the source for logging only) is inert to LogProcessor itself --
-    // it's never read back, just carried for parity with the file-path case.
-    private static void ParseStream(RaidDamageSource source, Func<Stream> openStream)
-    {
-      var processor = new LogProcessor(source.FilePath, source.Context);
-      using var stream = openStream();
-      using var reader = new StreamReader(stream);
-      string line;
-      while ((line = reader.ReadLine()) != null)
-      {
-        if (line.Length < 28)
-        {
-          continue;
-        }
-        var dt = DateUtil.ParseStandardDate(line);
-        if (dt == DateTime.MinValue)
-        {
-          continue;
-        }
-        processor.ProcessSync(line, DateUtil.ToDotNetSeconds(dt));
-      }
-    }
-
-    // Parse an additional log into an existing source's Context so the merger sees one logical
-    // observer regardless of how many separate clips (or zip entries) that player provided.
-    // Caller is responsible for ensuring identifier is not already on any source.
-    private async Task AppendEntryToSource(RaidDamageSource source, string identifier, string displayName, Func<Stream> openStream)
-    {
-      source.FilePaths.Add(identifier);
-      source.StatusText = $"(parsing {Path.GetFileName(displayName)}...)";
-      UpdateFooterStatus();
-
-      try
-      {
-        await Task.Run(() => ParseStream(source, openStream));
-        source.StatusText = FormatSourceStatus(source);
-      }
-      catch (Exception ex)
-      {
-        source.StatusText = "(append failed)";
-        new MessageWindow($"Failed to parse {Path.GetFileName(displayName)}:\n{ex.Message}", "Raid Damage").ShowDialog();
-        return;
-      }
-
-      // Newly-merged fights can shift offset detection — re-run the alignment pass if there
-      // are ≥2 sources, same as the first-load path.
-      if (_sources.Count(s => s.Fights.Count > 0) >= 2)
-      {
-        ApplyDetectedOffsets();
-      }
-
-      RebuildMergedFights();
-      UpdateFooterStatus();
-    }
+    // Context menu items live inside the row's cell template, so DataContext walks up to the RaidDamageSource for the row the user
+    // right-clicked.
+    private static RaidDamageSource ResolveSourceFromMenu(object sender) =>
+      sender is FrameworkElement { DataContext: RaidDamageSource rds } ? rds : null;
 
     private static string FormatSourceStatus(RaidDamageSource source)
     {
@@ -361,6 +339,7 @@ namespace EQLogParser
 
       foreach (var source in selected)
       {
+        source.Removed = true;
         _sources.Remove(source);
       }
 
@@ -387,8 +366,8 @@ namespace EQLogParser
       UpdatePerPlayerSummary();
     }
 
-    // Runs the merger and repopulates the middle fights grid. Also refreshes the right pane
-    // (with no fights selected, the summary treats "all fights" as the scope).
+    // Runs the merger and repopulates the middle fights grid. Also refreshes the right pane (with no fights selected the panes show
+    // their "No NPCs" state).
     private void RebuildMergedFights()
     {
       _fights.Clear();
@@ -413,9 +392,8 @@ namespace EQLogParser
         .ToList();
       var merged = FightMerger.MergeFromSources(fightSources);
 
-      // Match the Fight List's default (Tanking unchecked): only fights with at least one
-      // player-damage hit. Otherwise pure-tanking encounters (NPCs hit you, you didn't hit
-      // back) inflate the count and don't contribute to a DPS merge anyway.
+      // Match the Fight List's default (Tanking unchecked): only fights with at least one player-damage hit. Otherwise pure-tanking
+      // encounters (NPCs hit you, you didn't hit back) inflate the count and don't contribute to a DPS merge anyway.
       foreach (var f in merged.Where(f => f.DamageHits > 0).OrderByDescending(f => f.BeginTime))
       {
         _fights.Add(new MergedFightRow(f));
@@ -425,100 +403,100 @@ namespace EQLogParser
       UpdatePerPlayerSummary();
     }
 
-    // Called whenever fight selection changes, or after a merger rebuild. If no fights are
-    // selected, the pane stays blank (matching DPS Summary's "No NPCs Selected" default).
+    // Called whenever fight selection changes, or after a merger rebuild. With nothing selected each pane is driven to its "No NPCs"
+    // state by an empty build.
     private void UpdatePerPlayerSummary()
     {
-      var selectedFights = fightsGrid.SelectedItems?.Cast<MergedFightRow>().Select(r => r.Fight).ToList();
+      var selectedFights = fightsGrid.SelectedItems?.Cast<MergedFightRow>().Select(r => r.Fight).ToList() ?? [];
+      var contributing = _sources.Where(s => s.IsSelected && s.Fights.Count > 0)
+        .Select(s => (s.Data, s.TimeOffsetSeconds)).ToList();
+      var generation = Interlocked.Increment(ref _buildGeneration);
 
-      if (selectedFights is null or { Count: 0 })
+      if (selectedFights.Count == 0)
       {
-        // BuildTotalStats with no Npcs drives each embedded summary to the "No NPCs" state
-        // via the NONPC event path. No need to touch the controls directly.
-        Task.Run(() => _statsContext.DamageStatsBuilder.BuildTotalStats(new GenerateStatsOptions()));
-        Task.Run(() => _statsContext.TankingStatsBuilder.BuildTotalStats(new GenerateStatsOptions()));
-        Task.Run(() =>
-        {
-          // Drop any heals aggregated for a prior selection so they can't leak into a later
-          // read; the empty options drive the summary to its "No NPCs" state regardless.
-          _statsContext.RecordsStore.Clear();
-          _statsContext.HealingStatsBuilder.BuildTotalStats(new GenerateStatsOptions());
-        });
         mergeStatus.Text = "";
+        // An empty selection still carries an (empty) range set: the healing builder reads it before it decides there is nothing to do.
+        GenerateStatsOptions Empty() => new() { Source = "raid damage (no selection)", AllRanges = new TimeRange(), Heals = [] };
+        _ = RunBuildsAsync(generation, () => (Empty(), Empty(), Empty()));
         return;
       }
 
-      // Assign unique Ids so DamageStatsManager can rank/group fights. Merged Fight objects
-      // start with Id=0 which causes hashing/equality collisions in the stats computation.
+      // Assign unique Ids so the builders can rank/group fights. Merged Fight objects start with Id=0, which collides in the stats
+      // computation.
       var id = 1;
-      foreach (var f in selectedFights) { f.Id = id++; }
+      foreach (var f in selectedFights)
+      {
+        f.Id = id++;
+      }
 
-      var options = new GenerateStatsOptions();
-      options.Npcs.AddRange(selectedFights);
-      options.AllRanges = new TimeRange();
+      var ranges = new TimeRange();
       foreach (var f in selectedFights)
       {
         if (!double.IsNaN(f.BeginDamageTime) && !double.IsNaN(f.LastDamageTime))
         {
-          options.AllRanges.Add(new TimeSegment(f.BeginDamageTime, f.LastDamageTime));
+          ranges.Add(new TimeSegment(f.BeginDamageTime, f.LastDamageTime));
         }
       }
 
-      // Re-seed from the live PlayerManager. _statsContext is constructed at app startup
-      // (docking manager creates the view eagerly), so its PlayerManager snapshot misses any
-      // pet→owner mappings that accumulated during the current live session. Without this,
-      // DamageStatsManager.UpdatePetMapping fails to find owners and pets show as their own
-      // top-level rows instead of rolling into "OwnerName +Pets" aggregates.
-      _statsContext.PlayerRegistry.SeedFrom(PlayerRegistry.Instance);
-
-      // Then fold in each contributing source's classification state. Each per-source parse
-      // context inferred player classes (and verified players/pets) from its own log during
-      // ParseFile, whereas the live Instance only knows what the user observed in their own
-      // session — often empty when external raid logs are loaded without a live parse. Seeding
-      // the sources after Instance lets each source's own observations win, so the embedded
-      // summary's Class column populates the same way the main DPS/Tanking tabs do.
-      var contributingSources = _sources.Where(s => s.IsSelected && s.Fights.Count > 0).ToList();
-      foreach (var source in contributingSources)
+      // Class and pet knowledge for the Class column and the pet roll-ups: the live session first, then each source. Pet and roster rows are
+      // overwritten by the later source; a class history is replaced only by a longer one (PlayerRegistry.MergeFrom).
+      var display = _displayLane.Registry;
+      display.MergeFrom(PlayerRegistry.Instance);
+      foreach (var (data, _) in contributing)
       {
-        _statsContext.PlayerRegistry.SeedFrom(source.Context.PlayerRegistry);
+        display.MergeFrom(data.Registry);
       }
 
-      // Run on background thread — BuildTotalStats does meaningful work and fires events
-      // that route through each embedded summary's subscription. DPS and Tanking read the
-      // merged Fight objects passed in options (fight.DamageBlocks / TankingBlocks).
-      Task.Run(() => _statsContext.DamageStatsBuilder.BuildTotalStats(options));
-      Task.Run(() => _statsContext.TankingStatsBuilder.BuildTotalStats(options));
-
-      // Healing is different: heal records don't live on the Fight (only combat damage does)
-      // — they're time-indexed in each source's isolated RecordsStore. So union every source's
-      // heal log into _statsContext's RecordsStore first (offset-aligned, cross-source deduped),
-      // then HealingStatsBuilder slices it by the same time ranges. See
-      // AggregateHealsIntoStatsContext and memory project_healing_raid_tab.
-      Task.Run(() =>
-      {
-        AggregateHealsIntoStatsContext(contributingSources);
-        _statsContext.HealingStatsBuilder.BuildTotalStats(options);
-      });
-
       mergeStatus.Text = $"{selectedFights.Count} fight{(selectedFights.Count == 1 ? "" : "s")} selected";
+
+      // Each builder mutates the options it is given, so each gets its own. Heal records do not ride on the merged fights: they are
+      // unioned across the sources (offset-aligned, deduped by RaidHealMerger) and handed to the healing builder directly.
+      _ = RunBuildsAsync(generation, () =>
+      {
+        GenerateStatsOptions Make(string source)
+        {
+          var o = new GenerateStatsOptions { Source = source, AllRanges = ranges };
+          o.Npcs.AddRange(selectedFights);
+          return o;
+        }
+
+        var healing = Make("raid damage (healing)");
+        healing.Heals = [.. RaidHealMerger.Merge(contributing.Select(c => ((IEnumerable<(double, HealRecord)>)c.Data.Heals, c.TimeOffsetSeconds)))
+          .OrderBy(h => h.Time)];
+        return (Make("raid damage (damage)"), Make("raid damage (tanking)"), healing);
+      });
     }
 
-    // Union every contributing source's heal log into _statsContext's RecordsStore so the
-    // embedded HealingSummary can read them via HealingStatsBuilder. Heal records don't ride
-    // on the merged Fight objects (only combat damage does), so the merge assembles them here
-    // — offset-aligned and cross-source deduped by RaidHealMerger — then re-adds them to the
-    // store, which re-sorts by time on insert.
-    private void AggregateHealsIntoStatsContext(List<RaidDamageSource> contributingSources)
+    private async Task RunBuildsAsync(int generation, Func<(GenerateStatsOptions Damage, GenerateStatsOptions Tanking, GenerateStatsOptions Healing)> options)
     {
-      _statsContext.RecordsStore.Clear();
-
-      var merged = RaidHealMerger.Merge(
-        contributingSources.Select(s =>
-          ((IEnumerable<(double, HealRecord)>)s.Context.RecordsStore.GetAllHeals(), s.TimeOffsetSeconds)));
-
-      foreach (var (time, record) in merged)
+      try
       {
-        _statsContext.RecordsStore.Add(record, time);
+        await _buildGate.WaitAsync();
+        try
+        {
+          if (generation != Volatile.Read(ref _buildGeneration))
+          {
+            return;
+          }
+
+          await Task.Run(() =>
+          {
+            var (damage, tanking, healing) = options();
+            Task.WaitAll(
+              Task.Run(() => _damageBuilder.BuildTotalStats(damage)),
+              Task.Run(() => _tankingBuilder.BuildTotalStats(tanking)),
+              Task.Run(() => _healingBuilder.BuildTotalStats(healing)));
+          });
+        }
+        finally
+        {
+          _buildGate.Release();
+        }
+      }
+      catch (Exception ex)
+      {
+        Log.Error("Raid Damage: building the summaries failed", ex);
+        LastBuildError = ex;
       }
     }
 
@@ -541,9 +519,9 @@ namespace EQLogParser
     }
   }
 
-  internal class MergedFightRow
+  internal class MergedFightRow(Fight fight)
   {
-    public Fight Fight { get; }
+    public Fight Fight { get; } = fight;
     public string BeginTimeString => Fight.BeginTimeString;
     public string Name => Fight.Name;
     public long Damage => Fight.DamageTotal;
@@ -571,26 +549,27 @@ namespace EQLogParser
         return $"{s}s";
       }
     }
-
-    public MergedFightRow(Fight fight)
-    {
-      Fight = fight;
-    }
   }
 
   internal class RaidDamageSource : INotifyPropertyChanged
   {
-    // The first log file added for this player. Additional files appended via AddSource land
-    // in FilePaths but keep this as the primary path for display/back-compat.
+    // The first log file added for this player. Additional files appended via Add land in FilePaths but keep this as the primary path.
     public string FilePath { get; set; }
     public string SourcePlayer { get; set; }
-    public ParseContext Context { get; set; }
-    public List<Fight> Fights { get; } = [];
 
-    // All log files contributing to this source (>=1). Lets one player provide multiple
-    // partial logs (e.g. per-fight clips) that get parsed into the same isolated Context so
-    // the merger sees them as one logical observer.
+    // What the engine made of this player's files; null until the first parse finishes.
+    public RaidSource Data { get; private set; }
+    public List<Fight> Fights => Data?.Fights ?? [];
+
+    // All log files contributing to this source (>=1), as re-openable streams in the order they were added. One player may provide
+    // several partial logs (e.g. per-fight clips) that are parsed together so the merger sees them as one observer.
     public List<string> FilePaths { get; } = [];
+    public List<(Func<Stream> Open, long Length)> Openers { get; } = [];
+
+    // Bumped by every add for this player: only the newest parse's result is applied. Removed marks a source taken off the list while
+    // a parse of it was still running.
+    public int LoadVersion { get; set; }
+    public bool Removed { get; set; }
 
     private bool _isSelected;
     public bool IsSelected
@@ -606,8 +585,8 @@ namespace EQLogParser
       set { _statusText = value; OnPropertyChanged(); }
     }
 
-    // Subtracted from this source's timestamps to align with the merged frame. Set by
-    // FightOffsetDetector after parsing or manually by the user via "Set offset..." menu.
+    // Subtracted from this source's timestamps to align with the merged frame. Set by FightOffsetDetector after parsing or manually by
+    // the user via the "Set time offset..." menu.
     private double _timeOffsetSeconds;
     public double TimeOffsetSeconds
     {
@@ -621,8 +600,8 @@ namespace EQLogParser
       }
     }
 
-    // Compact display for the source row. Empty for zero offset (the common case — anchor
-    // source and any aligned-clock sources). Examples: "+1h", "-30m", "+1h 30m".
+    // Compact display for the source row. Empty for zero offset (the common case -- the anchor source and any aligned-clock sources).
+    // Examples: "+1h", "-30m", "+1h 30m".
     public string OffsetDisplay
     {
       get
@@ -644,16 +623,18 @@ namespace EQLogParser
     public int FightCount => Fights.Count;
     public long TotalDamage => Fights.Sum(f => f.DamageTotal);
 
-    internal void AddFight(Fight fight)
+    internal void SetData(RaidSource data)
     {
-      Fights.Add(fight);
+      Data = data;
+      OnPropertyChanged(nameof(FightCount));
+      OnPropertyChanged(nameof(TotalDamage));
     }
 
     public event PropertyChangedEventHandler PropertyChanged;
+
     private void OnPropertyChanged([CallerMemberName] string name = null)
     {
       PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
   }
-
 }

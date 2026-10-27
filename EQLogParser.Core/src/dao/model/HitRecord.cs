@@ -1,5 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
-
 namespace EQLogParser;
 
 /*
@@ -15,17 +13,32 @@ namespace EQLogParser;
  * keep calling StringCache.GetOrAdd themselves, and callers that display the text verbatim
  * (spell names) keep their exact spelling. Ids are matched ordinally, so two spellings that differ by
  * case stay two different values here just as they did when they were references.
+ *
+ * What is left in the base is what both kinds of event can actually carry: an amount that landed, a modifier
+ * mask, and the two labels. The event label (Type) is not an id but a byte from HitLabel's closed table — see
+ * EQLogParser.Core/src/dao/model/HitLabel.cs for why seventeen words do not need a string or a pointer, and what
+ * a record that carries no label reads back as. OverTotal used to sit here, and it cost four bytes in every damage record the
+ * parser ever made because only heals have an over-amount — a heal line reads "for 9409 (11000)" and damage
+ * has no counterpart. A hit record is the most numerous object in the process, millions to a night, so a
+ * field one kind of line can write belongs to that kind; docs/DesignNotes.md → What a loaded raid costs in
+ * memory.
  */
 public class HitRecord : IAction
 {
-  public uint Total { get; set; }
-  public uint OverTotal { get; set; }
+  // Shared by damage, healing and hit-log rows: no subclass may hide the full amount.
+  // Supported per-record magnitudes are 48 bits; see docs/DesignNotes.md → "Amount widths measured across 44 million hits".
+  public long Total { get; set; }
   public short ModifiersMask { get; set; }
 
+  /*
+   * The event's word, stored as one byte of the HitLabel table and read back as the same string it always was.
+   * Assigning a word the table does not know leaves the record unlabeled (Type reads null, which is what an unset
+   * record field has always read), and is counted in HitLabels.Unmapped rather than renamed into another label.
+   */
   public string Type
   {
-    get => StringCache.GetName(_typeId);
-    set => _typeId = StringCache.GetId(value);
+    get => HitLabels.Text(_label);
+    set => _label = HitLabels.Parse(value);
   }
 
   public string SubType
@@ -34,20 +47,28 @@ public class HitRecord : IAction
     set => _subTypeId = StringCache.GetId(value);
   }
 
-  internal int TypeId => _typeId;
+  internal HitLabel Label => _label;
   internal int SubTypeId => _subTypeId;
 
-  private int _typeId;
+  private HitLabel _label;
   private int _subTypeId;
 }
 
 /*
- * One heal. Equal by value, so the manager can keep a single instance for every repeat of it —
- * heals are the most repetitive thing a raid writes (three quarters of one night's heal lines
- * restate a heal already seen), and each repeat costs an object if nothing recognises it.
+ * One heal. Equal by value: heal lines restate one another constantly (three quarters of a night's
+ * restate a heal already seen), so the golden comparisons and the fact tap ask about equality rather
+ * than identity. There is no sharing store any more - the fact rows and the FCT command are copies of
+ * the record's values by design, which is what lets every line keep its own instance (the repeat cache
+ * measured as pure retention: docs/DesignNotes.md → "DPS and active-reader retention review at 35420fcf").
  */
 internal class HealRecord : HitRecord
 {
+  /*
+   * What the line asked for, as opposed to what landed (Total), so OverTotal - Total is the overheal the tabs
+   * print. Damage has no such number: HealingLineParser is the only writer of this field in the codebase.
+   */
+  public long OverTotal { get; set; }
+
   public string Healer
   {
     get => StringCache.GetName(_healerId);
@@ -62,20 +83,21 @@ internal class HealRecord : HitRecord
 
   public override bool Equals(object obj)
   {
-    return obj is HealRecord other && _healerId == other._healerId && _healedId == other._healedId && TypeId == other.TypeId
+    return obj is HealRecord other && _healerId == other._healerId && _healedId == other._healedId && Label == other.Label
       && SubTypeId == other.SubTypeId && Total == other.Total && OverTotal == other.OverTotal && ModifiersMask == other.ModifiersMask;
   }
 
-  public override int GetHashCode() => HashCode.Combine(_healerId, _healedId, TypeId, SubTypeId, Total, OverTotal, ModifiersMask);
+  public override int GetHashCode() => HashCode.Combine(_healerId, _healedId, Label, SubTypeId, Total, OverTotal, ModifiersMask);
 
   private int _healerId;
   private int _healedId;
 }
 
-[SuppressMessage("ReSharper", "NonReadonlyMemberInGetHashCode")]
 /*
- * One damage event. Equal by value so the manager hands the same instance to every repeat of it;
- * see FightManager.GetCachedDamageRecord.
+ * One damage event, equal by value (golden comparisons and test assertions ask about equality, not
+ * identity). Damage records are never retained: they are built, handed to consumers and dropped -
+ * the fact table is their permanent home (docs/DesignNotes.md → Where a large capture's bytes
+ * actually are).
  */
 internal class DamageRecord : HitRecord
 {
@@ -97,45 +119,52 @@ internal class DamageRecord : HitRecord
     set => _defenderId = StringCache.GetId(value);
   }
 
-  public string DefenderOwner
-  {
-    get => StringCache.GetName(_defenderOwnerId);
-    set => _defenderOwnerId = StringCache.GetId(value);
-  }
-
+  // The sentence substituted an effect for an unnamed caster; never inferred from a name/database match.
   public bool AttackerIsSpell { get; set; }
 
   public override bool Equals(object obj)
   {
     if (obj is not DamageRecord other) return false;
-    if (_attackerId != other._attackerId || _attackerOwnerId != other._attackerOwnerId || _defenderId != other._defenderId ||
-      _defenderOwnerId != other._defenderOwnerId || AttackerIsSpell != other.AttackerIsSpell || Total != other.Total ||
-      OverTotal != other.OverTotal || TypeId != other.TypeId || ModifiersMask != other.ModifiersMask)
+    if (_attackerId != other._attackerId || _attackerOwnerId != other._attackerOwnerId || _defenderId != other._defenderId
+        || AttackerIsSpell != other.AttackerIsSpell || Total != other.Total || Label != other.Label
+        || ModifiersMask != other.ModifiersMask)
     {
       return false;
     }
-    // Dalaya: for DD records, treat "Unknown" SubType as a wildcard so a named record from one log
-    // source deduplicates against an unattributed record from another source. Without this,
-    // multi-log merges double-count any DD that only one source can attribute to a spell.
+
+    // Dalaya: for DD records, treat "Unknown" SubType as a wildcard so a named record from one log source deduplicates
+    // against an unattributed record from another source. Without this, multi-log merges double-count any DD that only one
+    // source can attribute to a spell.
     if (Type == Labels.Dd && (SubType == Labels.Unk || other.SubType == Labels.Unk))
     {
       return true;
     }
+
     return SubTypeId == other.SubTypeId;
   }
 
   public override int GetHashCode()
   {
-    var hash1 = HashCode.Combine(_attackerId, _attackerOwnerId, _defenderId, _defenderOwnerId);
-    var hash2 = HashCode.Combine(AttackerIsSpell, Total, OverTotal, TypeId);
-    // Dalaya: for DD records, normalize SubType out of the hash so named and Unknown DD records from
-    // different sources land in the same bucket; Equals then decides whether they are truly equal.
+    var hash1 = HashCode.Combine(_attackerId, _attackerOwnerId, _defenderId);
+    var hash2 = HashCode.Combine(AttackerIsSpell, Total, Label);
+    // Dalaya: normalize SubType out of the hash for DD so named and Unknown DD records from different sources land in the
+    // same bucket; Equals then decides whether they are truly equal.
     var subTypeForHash = Type == Labels.Dd ? 0 : SubTypeId;
     return HashCode.Combine(hash1, hash2, subTypeForHash, ModifiersMask);
   }
 
+  /*
+   * Two fields used to sit here: OverTotal, which damage never writes (it is on HealRecord now), and the
+   * defender's owner. Nothing read that owner — the pet naming that wants an owner names the *attacker*
+   * (RecordGroupCollections, DamageStatsBuilder, HitLogViewer) — so it was written, capitalised and compared,
+   * never displayed. Losing them takes a damage record from 56 bytes to 48 (the allocator steps down once the
+   * payload crosses under 32). OverTotal cannot merge anything that was distinct, being always 0 here; the owner
+   * can, in one case — it was derived from the defender's name *and* from whether PlayerRegistry had verified
+   * that player yet, so the same pet could carry a null owner early in a session and a real one later, which was
+   * two cache entries and is now one. That only ever retains less, and the field it turns on is unread. The
+   * parser still resolves the defender's owner for its side effect, PlayerRegistry.AddPetToPlayer.
+   */
   private int _attackerId;
   private int _attackerOwnerId;
   private int _defenderId;
-  private int _defenderOwnerId;
 }
