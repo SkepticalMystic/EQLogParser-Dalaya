@@ -34,10 +34,10 @@ namespace EQLogParser
       // Keys contributed by EARLIER sources. A heal is dropped only if a prior source already
       // emitted the same key — never against keys from its own source, so a log's own distinct
       // (but identically-keyed) heals all survive.
-      var seen = new HashSet<(long, string, string, uint, string, string)>();
+      var seen = new HashSet<(long, string, string, long, string, string)>();
       foreach (var (heals, offset) in sources)
       {
-        var thisSource = new HashSet<(long, string, string, uint, string, string)>();
+        var thisSource = new HashSet<(long, string, string, long, string, string)>();
         foreach (var (time, record) in heals)
         {
           var adjusted = time - offset;

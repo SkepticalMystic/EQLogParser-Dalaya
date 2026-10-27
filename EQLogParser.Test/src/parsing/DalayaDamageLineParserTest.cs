@@ -17,7 +17,8 @@ namespace EQLogParserTest
     public void Setup()
     {
       ConfigUtil.PlayerName = "Selfie";
-      DamageLineParser.Instance.ResetParseState();
+      DamageLineParser.ResetProcessState();
+      SpellCastTracker.Instance.Clear();
     }
 
     // =============== Melee hits (attacker verb defender) ===============
@@ -25,43 +26,43 @@ namespace EQLogParserTest
     [TestMethod]
     public void Melee_YouCrushNpc()
     {
-      var r = DamageLineParser.Instance.ParseLine("You crush Ogna, Artisan of War for 20581 points of damage. (Lucky Critical)");
+      var r = DamageLineParser.ParseLine("You crush Ogna, Artisan of War for 20581 points of damage. (Lucky Critical)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Selfie", r.Attacker);
       Assert.AreEqual("Ogna, Artisan of War", r.Defender);
-      Assert.AreEqual(20581u, r.Total);
+      Assert.AreEqual(20581L, r.Total);
       Assert.AreEqual(Labels.Melee, r.Type);
     }
 
     [TestMethod]
     public void Melee_ThirdPartyCrushesNpc()
     {
-      var r = DamageLineParser.Instance.ParseLine("Useless crushes an abyssal terror for 9022 points of damage.");
+      var r = DamageLineParser.ParseLine("Useless crushes an abyssal terror for 9022 points of damage.");
       Assert.IsNotNull(r);
       Assert.AreEqual("Useless", r.Attacker);
       Assert.AreEqual("An abyssal terror", r.Defender);  // NPC names have first-letter uppercased
-      Assert.AreEqual(9022u, r.Total);
+      Assert.AreEqual(9022L, r.Total);
       Assert.AreEqual(Labels.Melee, r.Type);
     }
 
     [TestMethod]
     public void Melee_NpcClawsPlayer()
     {
-      var r = DamageLineParser.Instance.ParseLine("Susarrak the Crusader claws Villette for 27699 points of damage. (Strikethrough Wild Rampage)");
+      var r = DamageLineParser.ParseLine("Susarrak the Crusader claws Villette for 27699 points of damage. (Strikethrough Wild Rampage)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Susarrak the Crusader", r.Attacker);
       Assert.AreEqual("Villette", r.Defender);
-      Assert.AreEqual(27699u, r.Total);
+      Assert.AreEqual(27699L, r.Total);
     }
 
     [TestMethod]
     public void Melee_StrikethroughCriticalModifier()
     {
-      var r = DamageLineParser.Instance.ParseLine("Astralx crushes Sontalak for 126225 points of damage. (Strikethrough Critical)");
+      var r = DamageLineParser.ParseLine("Astralx crushes Sontalak for 126225 points of damage. (Strikethrough Critical)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Astralx", r.Attacker);
       Assert.AreEqual("Sontalak", r.Defender);
-      Assert.AreEqual(126225u, r.Total);
+      Assert.AreEqual(126225L, r.Total);
       // Modifier mask is non-zero when modifiers parsed.
       Assert.IsTrue(r.ModifiersMask != 0);
     }
@@ -71,22 +72,22 @@ namespace EQLogParserTest
     [TestMethod]
     public void Spell_YouHitWithSpell()
     {
-      var r = DamageLineParser.Instance.ParseLine("You hit a treant for 1633489 points of magic damage by Chromospheric Vortex Rk. II. (Lucky Critical)");
+      var r = DamageLineParser.ParseLine("You hit a treant for 1633489 points of magic damage by Chromospheric Vortex Rk. II. (Lucky Critical)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Selfie", r.Attacker);
       Assert.AreEqual("A treant", r.Defender);
-      Assert.AreEqual(1633489u, r.Total);
+      Assert.AreEqual(1633489L, r.Total);
       Assert.AreEqual("Chromospheric Vortex Rk. II", r.SubType);
     }
 
     [TestMethod]
     public void Spell_ThirdPartyHitWithSpell()
     {
-      var r = DamageLineParser.Instance.ParseLine("Sonozen hit Jortreva the Crusader for 38948 points of fire damage by Burst of Flames. (Lucky Critical Twincast)");
+      var r = DamageLineParser.ParseLine("Sonozen hit Jortreva the Crusader for 38948 points of fire damage by Burst of Flames. (Lucky Critical Twincast)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Sonozen", r.Attacker);
       Assert.AreEqual("Jortreva the Crusader", r.Defender);
-      Assert.AreEqual(38948u, r.Total);
+      Assert.AreEqual(38948L, r.Total);
       Assert.AreEqual("Burst of Flames", r.SubType);
     }
 
@@ -97,23 +98,23 @@ namespace EQLogParserTest
     {
       // Dalaya writes "from ATTACKER by SPELL" (reverse of live EQ).
       // The parser always swaps when EMU toggle is off: Attacker ends up in the record's Attacker field.
-      var r = DamageLineParser.Instance.ParseLine("Dovhesi has taken 173674 damage from Grendish the Crusader by Curse of the Shrine.");
+      var r = DamageLineParser.ParseLine("Dovhesi has taken 173674 damage from Grendish the Crusader by Curse of the Shrine.");
       Assert.IsNotNull(r);
       Assert.AreEqual("Dovhesi", r.Defender);
       Assert.AreEqual("Grendish the Crusader", r.Attacker);
       Assert.AreEqual("Curse of the Shrine", r.SubType);
-      Assert.AreEqual(173674u, r.Total);
+      Assert.AreEqual(173674L, r.Total);
     }
 
     [TestMethod]
     public void DalayaReversed_NpcTakenFromPlayerBySpellWithCrit()
     {
-      var r = DamageLineParser.Instance.ParseLine("Grendish the Crusader has taken 1003231 damage from Atvar by Pyre of Klraggek Rk. III. (Lucky Critical)");
+      var r = DamageLineParser.ParseLine("Grendish the Crusader has taken 1003231 damage from Atvar by Pyre of Klraggek Rk. III. (Lucky Critical)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Grendish the Crusader", r.Defender);
       Assert.AreEqual("Atvar", r.Attacker);
       Assert.AreEqual("Pyre of Klraggek Rk. III", r.SubType);
-      Assert.AreEqual(1003231u, r.Total);
+      Assert.AreEqual(1003231L, r.Total);
     }
 
     // =============== Dalaya-specific: self-damage "from your SpellName" ===============
@@ -123,59 +124,36 @@ namespace EQLogParserTest
     {
       // "X has taken N damage from your SpellName." — this is self-cast damage in Dalaya.
       // Defender = X (NPC), Attacker should resolve to the player ("Selfie" via ConfigUtil.PlayerName).
-      var r = DamageLineParser.Instance.ParseLine("A gnoll has taken 108790 damage from your Mind Coil Rk. II.");
+      var r = DamageLineParser.ParseLine("A gnoll has taken 108790 damage from your Mind Coil Rk. II.");
       Assert.IsNotNull(r);
       Assert.AreEqual("A gnoll", r.Defender);
       Assert.AreEqual("Selfie", r.Attacker);
-      Assert.AreEqual(108790u, r.Total);
+      Assert.AreEqual(108790L, r.Total);
     }
 
     [TestMethod]
-    public void DalayaSelfDamage_ResolvesToInjectedPlayerName()
+    public void DalayaSelfDamage_ResolvesToTheSourcePlayerName()
     {
-      // Multi-log Raid Damage view: each source's parser is given the source player's name
-      // via PlayerRegistry.PlayerName. "from your X" must resolve to the source's name, not
-      // the live ConfigUtil.PlayerName, otherwise self-cast damage from non-active sources
-      // gets attributed to the live user and dedup against third-person observers fails.
-      var pm = new PlayerRegistry(autoSave: false);
-      pm.PlayerName = "Ezran";
-      var dlp = new EQLogParser.DamageLineParser(new EQDataStore(), pm);
+      // Multi-log Raid Damage: each source log is parsed on its own, with ConfigUtil.PlayerName set to that source's player.
+      // "from your X" must resolve to the source's name, otherwise self-cast damage from non-active sources gets attributed to
+      // whoever happened to be running the app and dedup against third-person observers fails.
+      ConfigUtil.PlayerName = "Ezran";
 
-      var r = dlp.ParseLine("A gnoll has taken 108790 damage from your Mind Coil Rk. II.");
+      var r = DamageLineParser.ParseLine("A gnoll has taken 108790 damage from your Mind Coil Rk. II.");
       Assert.IsNotNull(r);
       Assert.AreEqual("A gnoll", r.Defender);
-      Assert.AreEqual("Ezran", r.Attacker, "Self-cast attacker must come from injected PlayerRegistry.PlayerName");
-      Assert.AreEqual(108790u, r.Total);
+      Assert.AreEqual("Ezran", r.Attacker, "Self-cast attacker must come from ConfigUtil.PlayerName");
+      Assert.AreEqual(108790L, r.Total);
     }
 
     [TestMethod]
-    public void DalayaSelfDamage_FallsBackToConfigUtilWhenNoOverride()
+    public void DalayaSelfDamage_SequentialSourcesDoNotCrossContaminate()
     {
-      // When the override isn't set, PlayerRegistry.PlayerName falls back to ConfigUtil.PlayerName.
-      // Pin this so the live tailing flow keeps working — no caller is required to set the
-      // override explicitly.
-      var pm = new PlayerRegistry(autoSave: false);
-      // No PlayerName override.
-      var dlp = new EQLogParser.DamageLineParser(new EQDataStore(), pm);
-
-      var r = dlp.ParseLine("A gnoll has taken 108790 damage from your Mind Coil Rk. II.");
-      Assert.IsNotNull(r);
-      Assert.AreEqual("Selfie", r.Attacker, "Default fallback to ConfigUtil.PlayerName (set in TestInitialize)");
-    }
-
-    [TestMethod]
-    public void TwoIsolatedParsers_DoNotCrossContaminatePlayerName()
-    {
-      // Two isolated parse contexts with different PlayerName overrides must produce attacker
-      // values matching their respective sources. Static state would leak between sources and
-      // break the multi-source merge — guard against that regression.
-      var pmA = new PlayerRegistry(autoSave: false) { PlayerName = "PlayerA" };
-      var pmB = new PlayerRegistry(autoSave: false) { PlayerName = "PlayerB" };
-      var dlpA = new EQLogParser.DamageLineParser(new EQDataStore(), pmA);
-      var dlpB = new EQLogParser.DamageLineParser(new EQDataStore(), pmB);
-
-      var rA = dlpA.ParseLine("A gnoll has taken 100 damage from your Test Spell.");
-      var rB = dlpB.ParseLine("A gnoll has taken 100 damage from your Test Spell.");
+      // Sources are parsed one after another with different player names; the second must not inherit the first's name.
+      ConfigUtil.PlayerName = "PlayerA";
+      var rA = DamageLineParser.ParseLine("A gnoll has taken 100 damage from your Test Spell.");
+      ConfigUtil.PlayerName = "PlayerB";
+      var rB = DamageLineParser.ParseLine("A gnoll has taken 100 damage from your Test Spell.");
 
       Assert.AreEqual("PlayerA", rA.Attacker);
       Assert.AreEqual("PlayerB", rB.Attacker);
@@ -186,7 +164,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Miss_YouTryButMiss()
     {
-      var r = DamageLineParser.Instance.ParseLine("You try to crush a Kar`Zok soldier, but miss! (Riposte Strikethrough)");
+      var r = DamageLineParser.ParseLine("You try to crush a Kar`Zok soldier, but miss! (Riposte Strikethrough)");
       Assert.IsNotNull(r);
       Assert.AreEqual("Selfie", r.Attacker);
       Assert.AreEqual("A Kar`Zok soldier", r.Defender);
@@ -196,7 +174,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Miss_NpcTriesToPunchYouButYouDodge()
     {
-      var r = DamageLineParser.Instance.ParseLine("Test One Hundred Three tries to punch YOU, but YOU dodge!");
+      var r = DamageLineParser.ParseLine("Test One Hundred Three tries to punch YOU, but YOU dodge!");
       Assert.IsNotNull(r);
       Assert.AreEqual("Test One Hundred Three", r.Attacker);
       Assert.AreEqual("Selfie", r.Defender);
@@ -206,7 +184,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Miss_NpcParries()
     {
-      var r = DamageLineParser.Instance.ParseLine("Romance tries to bash Vulak`Aerr, but Vulak`Aerr parries!");
+      var r = DamageLineParser.ParseLine("Romance tries to bash Vulak`Aerr, but Vulak`Aerr parries!");
       Assert.IsNotNull(r);
       Assert.AreEqual("Romance", r.Attacker);
       Assert.AreEqual("Vulak`Aerr", r.Defender);
@@ -216,7 +194,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Miss_NpcRiposte()
     {
-      var r = DamageLineParser.Instance.ParseLine("A bloodthirsty gnawer tries to bite Vandil, but Vandil ripostes!");
+      var r = DamageLineParser.ParseLine("A bloodthirsty gnawer tries to bite Vandil, but Vandil ripostes!");
       Assert.IsNotNull(r);
       Assert.AreEqual("A bloodthirsty gnawer", r.Attacker);
       Assert.AreEqual("Vandil", r.Defender);
@@ -224,19 +202,9 @@ namespace EQLogParserTest
     }
 
     [TestMethod]
-    public void Miss_RiposteWithStrikethroughIsNotAMiss()
-    {
-      // A riposte SUFFIXED with (Strikethrough) means the attacker's hit struck through the riposte.
-      // The parser intentionally does NOT classify this as a miss — the damage landed and will appear
-      // on a separate line. Pinning this behavior so the refactor doesn't silently change it.
-      var r = DamageLineParser.Instance.ParseLine("Zelnithak tries to hit Fllint, but Fllint ripostes! (Strikethrough)");
-      Assert.IsNull(r);
-    }
-
-    [TestMethod]
     public void Miss_Invulnerable()
     {
-      var r = DamageLineParser.Instance.ParseLine("Tolzol tries to crush Dendritic Golem, but Dendritic Golem is INVULNERABLE!");
+      var r = DamageLineParser.ParseLine("Tolzol tries to crush Dendritic Golem, but Dendritic Golem is INVULNERABLE!");
       Assert.IsNotNull(r);
       Assert.AreEqual("Tolzol", r.Attacker);
       Assert.AreEqual("Dendritic Golem", r.Defender);
@@ -246,7 +214,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Miss_NpcBlocks()
     {
-      var r = DamageLineParser.Instance.ParseLine("You try to crush a desert madman, but a desert madman blocks!");
+      var r = DamageLineParser.ParseLine("You try to crush a desert madman, but a desert madman blocks!");
       Assert.IsNotNull(r);
       Assert.AreEqual("Selfie", r.Attacker);
       Assert.AreEqual("A desert madman", r.Defender);
@@ -261,13 +229,13 @@ namespace EQLogParserTest
     [TestMethod]
     public void HasTakenSwapBehavior_RecordsSwappedFields()
     {
-      var r = DamageLineParser.Instance.ParseLine("You have taken 4852 damage from Nectar of Misery by Commander Gartik.");
+      var r = DamageLineParser.ParseLine("You have taken 4852 damage from Nectar of Misery by Commander Gartik.");
       Assert.IsNotNull(r);
       Assert.AreEqual("Selfie", r.Defender);
       // With swap applied, "Nectar of Misery" (between from and by) ends up in Attacker.
       Assert.AreEqual("Nectar of Misery", r.Attacker);
       Assert.AreEqual("Commander Gartik", r.SubType);
-      Assert.AreEqual(4852u, r.Total);
+      Assert.AreEqual(4852L, r.Total);
     }
 
     // =============== Dalaya double-space pet attribution ===============
@@ -287,11 +255,11 @@ namespace EQLogParserTest
       var probePet = "TestProbePet_Unique";
       Assert.IsFalse(PlayerRegistry.Instance.IsVerifiedPet(probePet));
 
-      var r = DamageLineParser.Instance.ParseLine($"A gnoll has taken 108790 damage from {probePet}  by Gale of Blades.");
+      var r = DamageLineParser.ParseLine($"A gnoll has taken 108790 damage from {probePet}  by Gale of Blades.");
       Assert.IsNotNull(r);
       Assert.AreEqual(probePet, r.Attacker);
       Assert.AreEqual("Gale of Blades", r.SubType);
-      Assert.AreEqual(108790u, r.Total);
+      Assert.AreEqual(108790L, r.Total);
 
       // Verified pet — yes.
       Assert.IsTrue(PlayerRegistry.Instance.IsVerifiedPet(probePet));
@@ -309,11 +277,11 @@ namespace EQLogParserTest
       // pet name. This routes through the old-eqemu DD branch; without TrimEnd on the assembled
       // attacker, the record stores "Bonaparte " while melee/DoT records store "Bonaparte",
       // producing two separate DPS Summary rows for the same pet.
-      var r = DamageLineParser.Instance.ParseLine("Bonaparte  hit a high dreadguard for 267 points of non-melee damage.");
+      var r = DamageLineParser.ParseLine("Bonaparte  hit a high dreadguard for 267 points of non-melee damage.");
       Assert.IsNotNull(r);
       Assert.AreEqual("Bonaparte", r.Attacker);
       Assert.AreEqual("A high dreadguard", r.Defender);
-      Assert.AreEqual(267u, r.Total);
+      Assert.AreEqual(267L, r.Total);
       Assert.AreEqual(Labels.Dd, r.Type);
     }
 
@@ -325,11 +293,11 @@ namespace EQLogParserTest
       // the attacker name verbatim. Even zero-damage records flow into FightManager's time
       // segments via AddPlayerTime, which populates _playerTimeRanges — so a "Bonaparte "
       // attacker produces a phantom DPS Summary row with only a Sec value and no damage.
-      var r = DamageLineParser.Instance.ParseLine("Bonaparte  tries to hit Mistress Saitha, but Mistress Saitha is INVULNERABLE!");
+      var r = DamageLineParser.ParseLine("Bonaparte  tries to hit Mistress Saitha, but Mistress Saitha is INVULNERABLE!");
       Assert.IsNotNull(r);
       Assert.AreEqual("Bonaparte", r.Attacker);
       Assert.AreEqual("Mistress Saitha", r.Defender);
-      Assert.AreEqual(0u, r.Total);
+      Assert.AreEqual(0L, r.Total);
       Assert.AreEqual(Labels.Invulnerable, r.Type);
     }
 
@@ -338,7 +306,7 @@ namespace EQLogParserTest
     {
       // Regular player names never have a trailing space. The parser registers them as
       // verified players, not as pets of the current user.
-      var r = DamageLineParser.Instance.ParseLine("A gnoll has taken 50000 damage from Raiddmate by Ice Comet.");
+      var r = DamageLineParser.ParseLine("A gnoll has taken 50000 damage from Raiddmate by Ice Comet.");
       Assert.IsNotNull(r);
       Assert.AreEqual("Raiddmate", r.Attacker);
       Assert.AreEqual("Ice Comet", r.SubType);
@@ -350,7 +318,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Crit_StrikethroughCriticalSetsModifierMask()
     {
-      var r = DamageLineParser.Instance.ParseLine("Astralx crushes Sontalak for 126225 points of damage. (Strikethrough Critical)");
+      var r = DamageLineParser.ParseLine("Astralx crushes Sontalak for 126225 points of damage. (Strikethrough Critical)");
       Assert.IsNotNull(r);
       Assert.IsTrue(LineModifiersParser.IsCrit(r.ModifiersMask), "Expected Crit flag set by modifier parser");
     }
@@ -358,7 +326,7 @@ namespace EQLogParserTest
     [TestMethod]
     public void Crit_LuckyCriticalSetsModifierMask()
     {
-      var r = DamageLineParser.Instance.ParseLine("You crush Ogna, Artisan of War for 20581 points of damage. (Lucky Critical)");
+      var r = DamageLineParser.ParseLine("You crush Ogna, Artisan of War for 20581 points of damage. (Lucky Critical)");
       Assert.IsNotNull(r);
       Assert.IsTrue(LineModifiersParser.IsCrit(r.ModifiersMask));
     }
@@ -373,7 +341,7 @@ namespace EQLogParserTest
       // within 1 second, emitting a DS DamageRecord via EventsDamageProcessed.
       var captured = new List<DamageProcessedEvent>();
       void Handler(DamageProcessedEvent e) { captured.Add(e); }
-      DamageLineParser.Instance.EventsDamageProcessed += Handler;
+      DamageLineParser.EventsDamageProcessed += Handler;
       try
       {
         ProcessLine("Mistress Saitha was hit by non-melee for 45 points of damage.", 1000.0);
@@ -384,11 +352,11 @@ namespace EQLogParserTest
         // DS record: Attacker = DS holder (the melee target = Tank), Defender = NPC.
         Assert.AreEqual("Tank", ds.Record.Attacker);
         Assert.AreEqual("Mistress Saitha", ds.Record.Defender);
-        Assert.AreEqual(45u, ds.Record.Total);
+        Assert.AreEqual(45L, ds.Record.Total);
       }
       finally
       {
-        DamageLineParser.Instance.EventsDamageProcessed -= Handler;
+        DamageLineParser.EventsDamageProcessed -= Handler;
       }
     }
 
@@ -399,7 +367,7 @@ namespace EQLogParserTest
       // discarded and no DS event fires. This guards against misattributing DS to unrelated hits.
       var captured = new List<DamageProcessedEvent>();
       void Handler(DamageProcessedEvent e) { captured.Add(e); }
-      DamageLineParser.Instance.EventsDamageProcessed += Handler;
+      DamageLineParser.EventsDamageProcessed += Handler;
       try
       {
         ProcessLine("Mistress Saitha was hit by non-melee for 45 points of damage.", 1000.0);
@@ -410,13 +378,13 @@ namespace EQLogParserTest
       }
       finally
       {
-        DamageLineParser.Instance.EventsDamageProcessed -= Handler;
+        DamageLineParser.EventsDamageProcessed -= Handler;
       }
     }
 
     private static void ProcessLine(string action, double beginTime)
     {
-      DamageLineParser.Instance.Process(new LineData { Action = action, BeginTime = beginTime, Split = action.Split(' ') });
+      DamageLineParser.Process(new LineData { Action = action, BeginTime = beginTime });
     }
 
     // =============== Crit announcement -> next-line modifier transfer ===============
@@ -427,53 +395,53 @@ namespace EQLogParserTest
     [TestMethod]
     public void CritAnnouncement_ScoresCriticalHit_MarksNextMelee()
     {
-      var ann = DamageLineParser.Instance.ParseLine("Damocles scores a critical hit! (64)");
+      var ann = DamageLineParser.ParseLine("Damocles scores a critical hit! (64)");
       Assert.IsNull(ann);
 
-      var hit = DamageLineParser.Instance.ParseLine("Damocles punches Kara`Kadar for 64 points of damage.");
+      var hit = DamageLineParser.ParseLine("Damocles punches Kara`Kadar for 64 points of damage.");
       Assert.IsNotNull(hit);
       Assert.AreEqual("Damocles", hit.Attacker);
       Assert.AreEqual("Kara`Kadar", hit.Defender);
-      Assert.AreEqual(64u, hit.Total);
+      Assert.AreEqual(64L, hit.Total);
       Assert.IsTrue(LineModifiersParser.IsCrit(hit.ModifiersMask));
     }
 
     [TestMethod]
     public void CritAnnouncement_DeliversCriticalBlast_MarksNextDd()
     {
-      var ann = DamageLineParser.Instance.ParseLine("Owez delivers a critical blast! (2804)");
+      var ann = DamageLineParser.ParseLine("Owez delivers a critical blast! (2804)");
       Assert.IsNull(ann);
 
-      var hit = DamageLineParser.Instance.ParseLine("Owez hit Kara`Kadar for 2804 points of non-melee damage.");
+      var hit = DamageLineParser.ParseLine("Owez hit Kara`Kadar for 2804 points of non-melee damage.");
       Assert.IsNotNull(hit);
       Assert.AreEqual("Owez", hit.Attacker);
-      Assert.AreEqual(2804u, hit.Total);
+      Assert.AreEqual(2804L, hit.Total);
       Assert.IsTrue(LineModifiersParser.IsCrit(hit.ModifiersMask));
     }
 
     [TestMethod]
     public void CritAnnouncement_CripplingBlow_MarksNextMelee()
     {
-      var ann = DamageLineParser.Instance.ParseLine("Arilyn lands a Crippling Blow!(244)");
+      var ann = DamageLineParser.ParseLine("Arilyn lands a Crippling Blow!(244)");
       Assert.IsNull(ann);
 
-      var hit = DamageLineParser.Instance.ParseLine("Arilyn slashes Kara`Kadar for 244 points of damage.");
+      var hit = DamageLineParser.ParseLine("Arilyn slashes Kara`Kadar for 244 points of damage.");
       Assert.IsNotNull(hit);
       Assert.AreEqual("Arilyn", hit.Attacker);
-      Assert.AreEqual(244u, hit.Total);
+      Assert.AreEqual(244L, hit.Total);
       Assert.IsTrue(LineModifiersParser.IsCrit(hit.ModifiersMask));
     }
 
     [TestMethod]
     public void CritAnnouncement_FinishingBlow_MarksNextMelee()
     {
-      var ann = DamageLineParser.Instance.ParseLine("Vorgash scores a Finishing Blow!!");
+      var ann = DamageLineParser.ParseLine("Vorgash scores a Finishing Blow!!");
       Assert.IsNull(ann);
 
-      var hit = DamageLineParser.Instance.ParseLine("Vorgash crushes a target for 9999 points of damage.");
+      var hit = DamageLineParser.ParseLine("Vorgash crushes a target for 9999 points of damage.");
       Assert.IsNotNull(hit);
       Assert.AreEqual("Vorgash", hit.Attacker);
-      Assert.AreEqual(9999u, hit.Total);
+      Assert.AreEqual(9999L, hit.Total);
       Assert.IsTrue(LineModifiersParser.IsCrit(hit.ModifiersMask));
     }
 
@@ -481,10 +449,10 @@ namespace EQLogParserTest
     public void CritAnnouncement_DifferentAttacker_DoesNotMark()
     {
       // The next damage line is from a different attacker; the stashed crit must not transfer.
-      var ann = DamageLineParser.Instance.ParseLine("Damocles scores a critical hit! (64)");
+      var ann = DamageLineParser.ParseLine("Damocles scores a critical hit! (64)");
       Assert.IsNull(ann);
 
-      var hit = DamageLineParser.Instance.ParseLine("Mayple slashes Kara`Kadar for 64 points of damage.");
+      var hit = DamageLineParser.ParseLine("Mayple slashes Kara`Kadar for 64 points of damage.");
       Assert.IsNotNull(hit);
       Assert.AreEqual("Mayple", hit.Attacker);
       Assert.IsFalse(LineModifiersParser.IsCrit(hit.ModifiersMask));
@@ -494,10 +462,10 @@ namespace EQLogParserTest
     public void CritAnnouncement_BlastValueMismatch_DoesNotMark()
     {
       // Crit blast modifier requires the parenthesized value to match the next DD line's damage.
-      var ann = DamageLineParser.Instance.ParseLine("Owez delivers a critical blast! (2804)");
+      var ann = DamageLineParser.ParseLine("Owez delivers a critical blast! (2804)");
       Assert.IsNull(ann);
 
-      var hit = DamageLineParser.Instance.ParseLine("Owez hit Kara`Kadar for 1000 points of non-melee damage.");
+      var hit = DamageLineParser.ParseLine("Owez hit Kara`Kadar for 1000 points of non-melee damage.");
       Assert.IsNotNull(hit);
       Assert.IsFalse(LineModifiersParser.IsCrit(hit.ModifiersMask));
     }
@@ -507,9 +475,9 @@ namespace EQLogParserTest
     [TestMethod]
     public void Unparseable_ReturnsNull()
     {
-      Assert.IsNull(DamageLineParser.Instance.ParseLine(""));
-      Assert.IsNull(DamageLineParser.Instance.ParseLine(null));
-      Assert.IsNull(DamageLineParser.Instance.ParseLine("This is not a damage line."));
+      Assert.IsNull(DamageLineParser.ParseLine(""));
+      Assert.IsNull(DamageLineParser.ParseLine(null));
+      Assert.IsNull(DamageLineParser.ParseLine("This is not a damage line."));
     }
 
     // =============== DD attribution via SpellCastTracker ===============
@@ -531,7 +499,7 @@ namespace EQLogParserTest
       var hit = ProcessLineWithResult("Selfie hit Kara`Kadar for 2804 points of non-melee damage.", 1003.0);
       Assert.IsNotNull(hit);
       Assert.AreEqual("Selfie", hit.Attacker);
-      Assert.AreEqual(2804u, hit.Total);
+      Assert.AreEqual(2804L, hit.Total);
       Assert.AreEqual(Labels.Dd, hit.Type);
       Assert.AreEqual("Burst of Flames", hit.SubType, "SubType must be the spell name when a cast was queued");
     }
@@ -566,33 +534,18 @@ namespace EQLogParserTest
       Assert.AreEqual(Labels.Unk, hit.SubType, "Non-self DD must always be Unknown regardless of tracker");
     }
 
-    [TestMethod]
-    public void DdAttribution_IsolatedParserHasItsOwnTracker()
-    {
-      // Push to singleton tracker — should NOT affect an isolated parser with its own tracker.
-      // Set PlayerName = "Owez" on the isolated parser so the attacker==PlayerName check passes
-      // and we genuinely exercise tracker isolation (empty tracker → no attribution → Unk).
-      SpellCastTracker.Instance.Push("Owez", "Burst of Flames", 2500, 1000.0);
-      var tracker = new SpellCastTracker(); // empty tracker
-      var pr = new PlayerRegistry(autoSave: false) { PlayerName = "Owez" };
-      var dlp = new DamageLineParser(new EQDataStore(), pr, tracker);
-      var hit = dlp.ParseLine("Owez hit Kara`Kadar for 2804 points of non-melee damage.");
-      Assert.IsNotNull(hit);
-      Assert.AreEqual(Labels.Unk, hit.SubType, "Isolated parser must not see singleton tracker pushes");
-    }
-
     private static DamageRecord ProcessLineWithResult(string action, double beginTime)
     {
       DamageRecord captured = null;
       void Handler(DamageProcessedEvent e) { captured = e.Record; }
-      DamageLineParser.Instance.EventsDamageProcessed += Handler;
+      DamageLineParser.EventsDamageProcessed += Handler;
       try
       {
-        DamageLineParser.Instance.Process(new LineData { Action = action, BeginTime = beginTime, Split = action.Split(' ') });
+        DamageLineParser.Process(new LineData { Action = action, BeginTime = beginTime });
       }
       finally
       {
-        DamageLineParser.Instance.EventsDamageProcessed -= Handler;
+        DamageLineParser.EventsDamageProcessed -= Handler;
       }
       return captured;
     }

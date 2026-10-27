@@ -1,22 +1,13 @@
 using System.Buffers;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
+using System.Text;
 
 namespace EQLogParser
 {
   internal static class LineModifiersParser
   {
-    private static readonly Dictionary<string, byte> AllModifiers = new()
-    {
-      { "Assassinate", 1 }, { "Crippling Blow", 1 }, { "Critical", 1 }, { "Deadly Strike", 1 }, { "Double Bow Shot", 1 }, { "Finishing Blow", 1 },
-      { "Flurry", 1 }, { "Headshot", 1 }, { "Lucky", 1 }, { "Rampage", 1 }, { "Riposte", 1 }, { "Slay Undead", 1 }, { "Strikethrough", 1 },
-      { "Twincast", 1 }, { "Wild Rampage", 1 },
-    };
-
-    private static readonly Dictionary<string, byte> CritModifiers = new()
-    {
-      { "Crippling Blow", 1 }, { "Critical", 1 }, { "Deadly Strike", 1 }, { "Finishing Blow", 1}
-    };
+    private static bool IsCritKeyword(string key) =>
+      key is "Crippling Blow" or "Critical" or "Deadly Strike" or "Finishing Blow";
 
     public const short None = -1;
     public const short Crit = 2;
@@ -34,6 +25,10 @@ namespace EQLogParser
 
     private static readonly ConcurrentDictionary<string, short> MaskCache = new();
 
+    // The same dictionary, probed by span. A hit line already carries its suffix text; this is what keeps that text from being rebuilt into a key just to
+    // look up an answer this parser has almost certainly seen before.
+    private static readonly ConcurrentDictionary<string, short>.AlternateLookup<ReadOnlySpan<char>> MaskSpanCache = MaskCache.GetAlternateLookup<ReadOnlySpan<char>>();
+
     internal static bool IsAssassinate(int mask) => mask > -1 && (mask & Assassinate) != 0;
     internal static bool IsCrit(int mask) => mask > -1 && (mask & Crit) != 0;
     internal static bool IsDoubleBowShot(int mask) => mask > -1 && (mask & Doublebow) != 0;
@@ -46,6 +41,41 @@ namespace EQLogParser
     internal static bool IsRampage(int mask) => mask > -1 && (mask & Rampage) != 0;
     internal static bool IsRiposte(int mask) => mask > -1 && (mask & Riposte) != 0 && (mask & Strikethrough) == 0;
     internal static bool IsStrikethrough(int mask) => mask > -1 && (mask & Strikethrough) != 0;
+
+    /*
+     * Every bit the mask carries, spelled out - for a row-level export (docs/DesignNotes -> issue #191) and any debug
+     * line that has to say what a single hit was without re-reading the parser.
+     *
+     * This is the RAW mask, so Riposte is its bit and not IsRiposte(): this file's rule that a riposte with
+     * strikethrough is a striker's bonus decides SUBSETS of damage, and a row dump is not a subset - it says what the
+     * line carried. A row can therefore read "Riposte, Strikethrough"; that is the line talking, not a contradiction.
+     */
+    internal static string Words(short mask)
+    {
+      if (mask < 0) return string.Empty;
+
+      var builder = new StringBuilder();
+      void Add(string word)
+      {
+        if (builder.Length > 0) builder.Append(", ");
+        builder.Append(word);
+      }
+
+      if ((mask & Twincast) != 0) Add("Twincast");
+      if ((mask & Crit) != 0) Add("Critical");
+      if ((mask & Lucky) != 0) Add("Lucky");
+      if ((mask & Rampage) != 0) Add("Rampage");
+      if ((mask & Strikethrough) != 0) Add("Strikethrough");
+      if ((mask & Riposte) != 0) Add("Riposte");
+      if ((mask & Assassinate) != 0) Add("Assassinate");
+      if ((mask & Headshot) != 0) Add("Headshot");
+      if ((mask & Slay) != 0) Add("Slay Undead");
+      if ((mask & Doublebow) != 0) Add("Double Bow");
+      if ((mask & Flurry) != 0) Add("Flurry");
+      if ((mask & Finishing) != 0) Add("Finishing Blow");
+
+      return builder.ToString();
+    }
 
     /*
      * The events the floating-text overlay marks with a glyph: the four mask-flagged ones in priority order (a line
@@ -63,14 +93,21 @@ namespace EQLogParser
       source is not null && source.StartsWith("Life Burn", StringComparison.Ordinal) ? FctSpecial.LifeBurn :
       FctSpecial.None;
 
-    internal static void UpdateStats(HitRecord record, Attempt playerStats, Attempt theHit = null)
+    /*
+     * Spend a damage event's modifier mask on the tallies that read it. It takes scalars rather than a record
+     * because that is all of a hit these numbers depend on — which bits are set, and how much was done — and a
+     * record-shaped parameter is what kept the two record types wearing the same fields (see HitRecord).
+     * Callers holding a miss must not call this: whoever counts a riposte line as a miss decides its attacker
+     * gets nothing.
+     */
+    internal static void UpdateStats(short modifiersMask, long total, Attempt playerStats, Attempt theHit = null)
     {
-      if (record.ModifiersMask > -1 && record.Type != Labels.Miss)
+      if (modifiersMask > -1)
       {
-        if ((record.ModifiersMask & Assassinate) != 0)
+        if ((modifiersMask & Assassinate) != 0)
         {
           playerStats.AssHits++;
-          playerStats.TotalAss += record.Total;
+          playerStats.TotalAss += total;
 
           if (theHit is not null)
           {
@@ -78,7 +115,7 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Doublebow) != 0)
+        if ((modifiersMask & Doublebow) != 0)
         {
           playerStats.DoubleBowHits++;
 
@@ -88,7 +125,7 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Flurry) != 0)
+        if ((modifiersMask & Flurry) != 0)
         {
           playerStats.FlurryHits++;
 
@@ -98,10 +135,10 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Headshot) != 0)
+        if ((modifiersMask & Headshot) != 0)
         {
           playerStats.HeadHits++;
-          playerStats.TotalHead += record.Total;
+          playerStats.TotalHead += total;
 
           if (theHit is not null)
           {
@@ -109,10 +146,10 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Finishing) != 0)
+        if ((modifiersMask & Finishing) != 0)
         {
           playerStats.FinishingHits++;
-          playerStats.TotalFinishing += record.Total;
+          playerStats.TotalFinishing += total;
 
           if (theHit is not null)
           {
@@ -120,7 +157,7 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Twincast) != 0)
+        if ((modifiersMask & Twincast) != 0)
         {
           playerStats.TwincastHits++;
 
@@ -131,10 +168,10 @@ namespace EQLogParser
         }
         else
         {
-          playerStats.TotalNonTwincast += record.Total;
+          playerStats.TotalNonTwincast += total;
         }
 
-        if ((record.ModifiersMask & Rampage) != 0)
+        if ((modifiersMask & Rampage) != 0)
         {
           playerStats.RampageHits++;
 
@@ -145,10 +182,10 @@ namespace EQLogParser
         }
 
         // A Strikethrough Riposte is the attacker attacking through a riposte from the defender
-        if (IsRiposte(record.ModifiersMask))
+        if (IsRiposte(modifiersMask))
         {
           playerStats.RiposteHits++;
-          playerStats.TotalRiposte += record.Total;
+          playerStats.TotalRiposte += total;
 
           if (theHit is not null)
           {
@@ -156,7 +193,7 @@ namespace EQLogParser
           }
         }
 
-        if (IsStrikethrough(record.ModifiersMask))
+        if (IsStrikethrough(modifiersMask))
         {
           playerStats.StrikethroughHits++;
 
@@ -166,10 +203,10 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Slay) != 0)
+        if ((modifiersMask & Slay) != 0)
         {
           playerStats.SlayHits++;
-          playerStats.TotalSlay += record.Total;
+          playerStats.TotalSlay += total;
 
           if (theHit is not null)
           {
@@ -177,7 +214,7 @@ namespace EQLogParser
           }
         }
 
-        if ((record.ModifiersMask & Crit) != 0)
+        if ((modifiersMask & Crit) != 0)
         {
           playerStats.CritHits++;
 
@@ -186,56 +223,57 @@ namespace EQLogParser
             theHit.CritHits++;
           }
 
-          if ((record.ModifiersMask & Lucky) == 0)
+          if ((modifiersMask & Lucky) == 0)
           {
-            playerStats.TotalCrit += record.Total;
+            playerStats.TotalCrit += total;
 
             if (theHit is not null)
             {
-              theHit.TotalCrit += record.Total;
+              theHit.TotalCrit += total;
             }
 
-            if ((record.ModifiersMask & Twincast) == 0)
+            if ((modifiersMask & Twincast) == 0)
             {
               playerStats.NonTwincastCritHits++;
-              playerStats.TotalNonTwincastCrit += record.Total;
+              playerStats.TotalNonTwincastCrit += total;
 
               if (theHit is not null)
               {
                 theHit.NonTwincastCritHits++;
-                theHit.TotalNonTwincastCrit += record.Total;
+                theHit.TotalNonTwincastCrit += total;
               }
             }
           }
         }
 
-        if ((record.ModifiersMask & Lucky) != 0)
+        if ((modifiersMask & Lucky) != 0)
         {
           playerStats.LuckyHits++;
-          playerStats.TotalLucky += record.Total;
+          playerStats.TotalLucky += total;
 
           if (theHit is not null)
           {
             theHit.LuckyHits++;
-            theHit.TotalLucky += record.Total;
+            theHit.TotalLucky += total;
           }
 
-          if ((record.ModifiersMask & Twincast) == 0)
+          if ((modifiersMask & Twincast) == 0)
           {
             playerStats.NonTwincastLuckyHits++;
-            playerStats.TotalNonTwincastLucky += record.Total;
+            playerStats.TotalNonTwincastLucky += total;
 
             if (theHit is not null)
             {
               theHit.NonTwincastLuckyHits++;
-              theHit.TotalNonTwincastLucky += record.Total;
+              theHit.TotalNonTwincastLucky += total;
             }
           }
         }
       }
     }
 
-    internal static short ParseDamage(PlayerRegistry playerRegistry, string player, string modifiers, double currentTime, bool isPlayer)
+    /// <param name="modifiers">The suffix WITHOUT its parentheses - a span of the line is fine, nothing here keeps it.</param>
+    internal static short ParseDamage(string player, ReadOnlySpan<char> modifiers, double currentTime, bool isPlayer)
     {
       var result = Parse(modifiers);
 
@@ -247,53 +285,56 @@ namespace EQLogParser
         string className = null;
         if (IsAssassinate(result))
         {
-          playerRegistry.AddVerifiedPlayer(player, currentTime);
+          PlayerRegistry.Instance.AddVerifiedPlayer(player, currentTime);
           hasClassAbility = true;
           className = CombatRecordLookup.RogueClass;
         }
         else if (IsHeadshot(result) || IsDoubleBowShot(result))
         {
-          playerRegistry.AddVerifiedPlayer(player, currentTime);
+          PlayerRegistry.Instance.AddVerifiedPlayer(player, currentTime);
           hasClassAbility = true;
           className = CombatRecordLookup.RangerClass;
         }
         else if (IsSlayUndead(result))
         {
-          playerRegistry.AddVerifiedPlayer(player, currentTime);
+          PlayerRegistry.Instance.AddVerifiedPlayer(player, currentTime);
           hasClassAbility = true;
           className = CombatRecordLookup.PaladinClass;
         }
 
         if (hasClassAbility && !string.IsNullOrEmpty(className))
         {
-          playerRegistry.SetActivePlayerClass(player, className, 1, currentTime);
+          PlayerRegistry.Instance.SetActivePlayerClass(player, className, 1, currentTime);
         }
       }
 
       return result;
     }
 
-    internal static short ParseHeal(PlayerRegistry playerRegistry, string player, string modifiers, double currentTime)
+    internal static short ParseHeal(string player, ReadOnlySpan<char> modifiers, double currentTime)
     {
       var result = Parse(modifiers);
 
       if (IsTwincast(result))
       {
-        playerRegistry.AddVerifiedPlayer(player, currentTime);
+        PlayerRegistry.Instance.AddVerifiedPlayer(player, currentTime);
       }
 
       return result;
     }
 
-    private static short Parse(string modifiers)
+    private static short Parse(ReadOnlySpan<char> modifiers)
     {
       short result = -1;
-      if (!string.IsNullOrEmpty(modifiers))
+      if (!modifiers.IsEmpty)
       {
-        if (!MaskCache.TryGetValue(modifiers, out result))
+        // Keyed on the text as the line spelled it, which is what a span probe can offer. A doubled space inside the parentheses therefore costs an extra
+        // entry rather than a different answer: BuildVector walks WORDS and skips empty ones, so no mask can depend on that spacing.
+        if (!MaskSpanCache.TryGetValue(modifiers, out result))
         {
-          result = BuildVector(modifiers);
-          MaskCache[modifiers] = result;
+          var key = modifiers.ToString();
+          result = BuildVector(key);
+          MaskCache[key] = result;
         }
       }
 
@@ -328,10 +369,19 @@ namespace EQLogParser
             span.Slice(start, wordLen).CopyTo(buffer.AsSpan(spanPos));
             spanPos += wordLen;
 
-            if (AllModifiers.ContainsKey(buffer.AsSpan(0, spanPos).ToString()))
+            var key = buffer.AsSpan(0, spanPos).ToString();
+            var known = key switch
             {
-              var key = buffer.AsSpan(0, spanPos).ToString();
-              if (CritModifiers.ContainsKey(key))
+              "Lucky" or "Assassinate" or "Double Bow Shot" or "Finishing Blow" or
+              "Flurry" or "Headshot" or "Twincast" or "Rampage" or "Wild Rampage" or
+              "Riposte" or "Strikethrough" or "Slay Undead" or "Locked" or
+              "Critical" or "Deadly Strike" or "Crippling Blow" => true,
+              _ => false
+            };
+
+            if (known)
+            {
+              if (IsCritKeyword(key))
               {
                 result |= Crit;
               }
@@ -373,6 +423,10 @@ namespace EQLogParser
                   result |= Slay;
                   break;
                 case "Locked":
+                case "Critical":
+                case "Deadly Strike":
+                case "Crippling Blow":
+                  // Already handled by IsCritKeyword or has no additional bit
                   break;
               }
 

@@ -100,7 +100,19 @@ namespace EQLogParser
      * through here - which is what makes "runs are always more than Offset apart" safe to rely on. Building a list by touching TimeSegments directly skips
      * that, and would leave silences nobody counted.
      */
-    public void Add(TimeSegment segment)
+    public void Add(TimeSegment segment) => AddAndMeasure(segment);
+
+    // Inclusive membership over the sorted, disjoint spans maintained by Add.
+    public bool Contains(double time)
+    {
+      if (TimeSegments.Count == 0) return false;
+
+      var index = FirstSpanReaching(time);
+      return index < TimeSegments.Count && time >= TimeSegments[index].BeginTime;
+    }
+
+    // The same union operation, reporting only the changed coverage so incremental readers need not sum old spans.
+    internal double AddAndMeasure(TimeSegment segment)
     {
       if (segment is not null && segment.BeginTime <= segment.EndTime)
       {
@@ -109,6 +121,7 @@ namespace EQLogParser
         if (index < TimeSegments.Count && segment.EndTime + Offset >= TimeSegments[index].BeginTime)
         {
           var target = TimeSegments[index];
+          var previousTotal = target.Total;
           target.BeginTime = Math.Min(target.BeginTime, segment.BeginTime);
           target.EndTime = Math.Max(target.EndTime, segment.EndTime);
 
@@ -117,6 +130,7 @@ namespace EQLogParser
 
           while (last + 1 < TimeSegments.Count && TimeSegments[last + 1].BeginTime <= target.EndTime + Offset)
           {
+            previousTotal += TimeSegments[last + 1].Total;
             target.EndTime = Math.Max(target.EndTime, TimeSegments[last + 1].EndTime);
             last++;
           }
@@ -126,13 +140,15 @@ namespace EQLogParser
             TimeSegments.RemoveRange(index + 1, last - index);
           }
 
-          return;
+          return target.Total - previousTotal;
         }
 
         /* Open ground: everything to the left ends before this span starts, and this span ends before the span at `index`.
            Insert(count) is an append, so "past the end of the list" needs no branch of its own. */
         TimeSegments.Insert(index, segment);
+        return segment.Total;
       }
+      return 0;
     }
 
     internal static bool TimeCheck(string line, double start, double end = -1)
@@ -185,14 +201,9 @@ namespace EQLogParser
             }
             else
             {
-              foreach (var segment in range.TimeSegments)
-              {
-                if (logTime >= segment.BeginTime && logTime <= segment.EndTime)
-                {
-                  pass = true;
-                  break;
-                }
-              }
+              // The halved question, not the scan: same inclusive bounds, and TimeRange keeps the list sorted and disjoint by
+              // construction (see Contains). This door walks a log's lines, so per line it was paying for every span.
+              pass = range.Contains(logTime);
             }
           }
         }

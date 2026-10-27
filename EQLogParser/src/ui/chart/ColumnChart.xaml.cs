@@ -17,16 +17,16 @@ namespace EQLogParser
   {
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
 
-    /*
-     * This chart is built out of hand-made WPF elements - a Rectangle, labels and a tooltip per column - every time the page changes, and a
-     * timer fires it while the window is open, so it is a UI-thread cost no chart.update span ever saw. One span for the whole redraw: if it
-     * ever tops the heartbeat it gets phases the way LineChart did, rather than being guessed at now.
-     */
-    private static readonly int ColumnPageId = PerfCounters.Register("chart.column");
-
     private readonly List<ColumnData> _columns = [];
     private readonly List<string> _selectedClasses = [];
     private readonly DispatcherTimer _refresh;
+
+    /*
+     * "Loading..." and an emptied chart, shown only if the build is still running when a short delay expires -- see DeferredBusyState. The chart
+     * is the slowest of these surfaces to redraw (a select-all walks four million records), so it is also the one where a stale chart staying up
+     * for the first 150 ms reads as normal rather than as broken.
+     */
+    private readonly DeferredBusyState _busyState = new();
     private bool _ready;
 
     // ✅ Derived types override these:
@@ -49,7 +49,11 @@ namespace EQLogParser
     }
 
     private void RefreshTimerTick(object sender, EventArgs e) => DisplayPage();
-    private void EventsClearedActiveData(bool cleared) => Reset();
+    private void EventsClearedActiveData(bool cleared)
+    {
+      _busyState.Cancel();   // a cleared capture has no build left to announce
+      Reset();
+    }
     private async void CreateImageClick(object sender, RoutedEventArgs e) => await UiElementUtil.CreateImage(Dispatcher, mainGrid, titleLabel);
     private void ClassPreviewMouseDown(object sender, EventArgs e) => SharedControls.ClassPreviewMouseDown(classesList, sender);
 
@@ -80,6 +84,9 @@ namespace EQLogParser
     {
       Dispatcher.InvokeAsync(async () =>
       {
+        // Any state of a build ends the promise made by the one before it; STARTED makes a new one, on its own delay.
+        _busyState.Cancel();
+
         switch (e.State)
         {
           case "COMPLETED":
@@ -94,8 +101,11 @@ namespace EQLogParser
             }
             break;
           case "STARTED":
-            titleLabel.Content = "Loading...";
-            Reset();
+            _busyState.Arm(() =>
+            {
+              titleLabel.Content = "Loading...";
+              Reset();
+            }, "chart");
             break;
           case "NONPC":
           case "NODATA":
@@ -126,7 +136,16 @@ namespace EQLogParser
         {
           var isFirst = false;
           var name = stats.OrigName;
-          if (!PlayerRegistry.Instance.IsVerifiedPlayer(name)) continue;
+
+          /*
+           * The chart bars a class group per player, so this is the plain question — "is this one of ours" — through the
+           * seam (docs/DesignNotes.md → "The one seam that answers"). Two things worth noting about the site itself: it
+           * runs inside Task.Run, which is why the seam's live hop takes EntityTimeline.SyncRoot and hands back a plain
+           * IdentityKind rather than a live collection (docs/DesignNotes.md → "The seam's live hop locks; its internal
+           * reads do not"); and no merc pair is asked here, so a mercenary stays out of the class bars exactly as it did
+           * when the roster answered alone.
+           */
+          if (!IdentityLookup.IsOneOfUs(name)) continue;
 
           if (string.IsNullOrEmpty(theClass) || stats.ClassName != theClass)
           {
@@ -159,7 +178,9 @@ namespace EQLogParser
       });
     }
 
-    private void DisplayPage() => PerfCounters.Run(ColumnPageId, ShowColumns);
+    /* Hand-made WPF elements - a Rectangle, labels and a tooltip per column - rebuilt every time the page changes, on a timer while the
+       window is open. It is a UI-thread cost by construction, which is why the page is only rebuilt when something moved. */
+    private void DisplayPage() => ShowColumns();
 
     private void ShowColumns()
     {
@@ -354,7 +375,7 @@ namespace EQLogParser
       {
         SizeChanged += ContentSizeChanged;
         ThemeConfig.EventsThemeChanged += EventsThemeChanged;
-        FightManager.Instance.EventsClearedActiveData += EventsClearedActiveData;
+        CombatEvents.ActiveDataCleared += EventsClearedActiveData;
         StatsManager.EventsGenerationStatus += EventsGenerationStatus;
 
         // use existing or generate data
@@ -364,7 +385,9 @@ namespace EQLogParser
         }
         else
         {
-          Task.Run(() => StatsManager.RebuildTotalStats(new GenerateStatsOptions()));
+          // This pane's own door into the damage builder; it names itself for StatsBuildTrace because every board can be
+          // asked for by more than one place, and only the fight list's door goes through the single-flight gate.
+          Task.Run(() => StatsManager.RebuildTotalStats(new GenerateStatsOptions { Source = "chart opened, no prior build" }));
         }
 
         _ready = true;
@@ -373,9 +396,10 @@ namespace EQLogParser
 
     public void HideContent()
     {
+      _busyState.Cancel();   // a hidden chart must not wake to "Loading..." on nobody's screen
       SizeChanged -= ContentSizeChanged;
       ThemeConfig.EventsThemeChanged -= EventsThemeChanged;
-      FightManager.Instance.EventsClearedActiveData -= EventsClearedActiveData;
+      CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
       StatsManager.EventsGenerationStatus -= EventsGenerationStatus;
       _ready = false;
     }

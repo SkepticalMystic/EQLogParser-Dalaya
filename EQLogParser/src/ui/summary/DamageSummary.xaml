@@ -136,7 +136,7 @@
             </MenuItem>
           </MenuItem>
           <Separator />
-          <MenuItem x:Name="menuItemSetAsPet" IsEnabled="False" Header="Assign Unknown as Pet of" >
+          <MenuItem x:Name="menuItemSetAsPet" Header="Assign Unknown as Pet of" >
             <MenuItem.Icon>
               <fa:ImageAwesome Style="{StaticResource EQIconStyle}" Icon="Solid_Paw" />
             </MenuItem.Icon>
@@ -144,16 +144,23 @@
               <StackPanel x:Name="menuItemPetOptions" Margin="0" />
             </ScrollViewer>
           </MenuItem>
-          <MenuItem x:Name="menuItemSetAsPlayer" IsEnabled="False" Header="Set as Verified Player" Click="SetAsPlayerClick">
+          <MenuItem x:Name="menuItemSetPlayerClass" Header="Assign Default Class for Unknown">
             <MenuItem.Icon>
               <fa:ImageAwesome Style="{StaticResource EQIconStyle}" Icon="Solid_User" />
             </MenuItem.Icon>
           </MenuItem>
-          <MenuItem x:Name="menuItemSetPlayerClass" IsEnabled="False" Header="Assign Default Class for Unknown">
-            <MenuItem.Icon>
-              <fa:ImageAwesome Style="{StaticResource EQIconStyle}" Icon="Solid_User" />
-            </MenuItem.Icon>
-          </MenuItem>
+          <!--
+            "Set <name> as ▸" — Pet / Player / Mercenary / NPC, filled in code by IdentityVerdictMenu so this pane, the healing and
+            tanking summaries and the fight list show one vocabulary with one write path. It replaces "Set as Verified Player", which
+            wrote a players.txt row for a judgement the identity store answers (and which greys out on anybody the capture already
+            placed, i.e. on almost everybody). The Assign items above it stay for the case where you know the owner: they map the pet
+            AND set the kind; this one is the kind alone, for a name whose owner nobody can tell from here.
+
+            All three need EXACTLY ONE selected row (docs/DesignNotes.md → "Say what a name is, from wherever you noticed it"): with nothing
+            selected there is no subject, and a ctrl-click block would rewrite kinds — so sides, rows and +Pets folding — across names nobody
+            inspected. There is no undo for that, which is why the menu refuses instead of asking.
+          -->
+          <MenuItem x:Name="menuItemSetKind" Header="Set as"/>
           <Separator />
           <MenuItem x:Name="menuItemShowAdpsTimeline" IsEnabled="False" Header="ADPS Timeline" Click="DataGridAdpsTimelineClick">
             <MenuItem.Icon>
@@ -238,7 +245,8 @@
         <syncfusion:TreeGridNumericColumn MappingName="Total" NumberDecimalDigits="0" NumberGroupSizes="3" TextAlignment="Right" HeaderText="Damage" />
         <syncfusion:TreeGridNumericColumn MappingName="Dps" NumberDecimalDigits="0" NumberGroupSizes="3" ShowHeaderToolTip="True" HeaderToolTipTemplate="{StaticResource HeaderDPSTemplateToolTip}" TextAlignment="Right" HeaderText="DPS" />
         <syncfusion:TreeGridNumericColumn MappingName="Sdps" NumberDecimalDigits="0" NumberGroupSizes="3" ShowHeaderToolTip="True" HeaderToolTipTemplate="{StaticResource HeaderSDPSTemplateToolTip}" TextAlignment="Right" HeaderText="SDPS" />
-        <syncfusion:TreeGridNumericColumn MappingName="TotalSeconds" NumberDecimalDigits="0" NumberGroupSizes="3" TextAlignment="Right" HeaderText="Sec" />
+        <syncfusion:TreeGridNumericColumn MappingName="TotalSeconds" NumberDecimalDigits="0" NumberGroupSizes="3" ShowHeaderToolTip="True" HeaderToolTipTemplate="{StaticResource HeaderSecondsTemplateToolTip}" TextAlignment="Right" HeaderText="Sec" />
+        <syncfusion:TreeGridNumericColumn MappingName="BusySeconds" NumberDecimalDigits="0" NumberGroupSizes="3" ShowHeaderToolTip="True" HeaderToolTipTemplate="{StaticResource HeaderBusyTemplateToolTip}" TextAlignment="Right" HeaderText="Busy" />
         <syncfusion:TreeGridNumericColumn MappingName="Hits" NumberDecimalDigits="0" NumberGroupSizes="3" TextAlignment="Right" HeaderText="# Hits" />
         <syncfusion:TreeGridNumericColumn MappingName="Max" NumberDecimalDigits="0" NumberGroupSizes="3" TextAlignment="Right" HeaderText="Max Hit" />
         <syncfusion:TreeGridNumericColumn MappingName="BestSec" NumberDecimalDigits="0" NumberGroupSizes="3" ShowHeaderToolTip="True" HeaderToolTipTemplate="{StaticResource HeaderBestSecondTemplateToolTip}" TextAlignment="Right" HeaderText="Best Sec" />

@@ -16,7 +16,7 @@ namespace EQLogParser
     public long TotalHealing { get; init; }
     public double AverageObserved { get; init; }
     public double? NonCritAverage { get; init; }     // null when zero non-crit ticks
-    public uint MaxHeal { get; init; }
+    public long MaxHeal { get; init; }
     public int CritCount { get; init; }
     public double CritRate { get; init; }            // 0.0 .. 1.0
     public int? ExpectedPerTick { get; init; }       // spell-data base, no modifiers
@@ -58,7 +58,7 @@ namespace EQLogParser
       {
         var count = 0;
         long sum = 0;
-        uint max = 0;
+        long max = 0;
         var crits = 0;
         long nonCritSum = 0;
         var nonCritCount = 0;

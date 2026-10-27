@@ -35,6 +35,7 @@ namespace EQLogParser
     public HotEffectivenessTable()
     {
       InitializeComponent();
+      SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
       BuildColumns();
     }
 

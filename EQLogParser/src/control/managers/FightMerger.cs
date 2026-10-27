@@ -341,12 +341,12 @@ namespace EQLogParser
     // Used by ReconcileUnknownDdSubTypes to match Unknown-SubType records against their
     // named counterparts from sources that could observe the cast line.
     private readonly record struct DdPhysicalKey(
-      string Attacker, string AttackerOwner, string Defender, string DefenderOwner,
-      bool AttackerIsSpell, uint Total, uint OverTotal)
+      string Attacker, string AttackerOwner, string Defender,
+      bool AttackerIsSpell, long Total)
     {
       internal static DdPhysicalKey From(DamageRecord r) =>
-        new(r.Attacker, r.AttackerOwner, r.Defender, r.DefenderOwner,
-            r.AttackerIsSpell, r.Total, r.OverTotal);
+        new(r.Attacker, r.AttackerOwner, r.Defender,
+            r.AttackerIsSpell, r.Total);
     }
 
     // Identity for "the same physical hit" — everything that should match across sources
@@ -355,12 +355,12 @@ namespace EQLogParser
     // source under network jitter / log-line ordering. Same-hit records with divergent
     // masks get collapsed by CollapseModifierMaskVariants below.
     private readonly record struct LooseDamageKey(
-      string Attacker, string AttackerOwner, string Defender, string DefenderOwner,
-      bool AttackerIsSpell, uint Total, uint OverTotal, string Type, string SubType);
+      string Attacker, string AttackerOwner, string Defender,
+      bool AttackerIsSpell, long Total, string Type, string SubType);
 
     private static LooseDamageKey GetLooseKey(DamageRecord r) =>
-      new(r.Attacker, r.AttackerOwner, r.Defender, r.DefenderOwner,
-          r.AttackerIsSpell, r.Total, r.OverTotal, r.Type, r.SubType);
+      new(r.Attacker, r.AttackerOwner, r.Defender,
+          r.AttackerIsSpell, r.Total, r.Type, r.SubType);
 
     // Collapse buckets that share a loose key but disagree only on ModifiersMask. The
     // default ModifiersMask of -1 means "no modifier announcement was parsed" — it's a
@@ -439,10 +439,8 @@ namespace EQLogParser
       Attacker = src.Attacker,
       AttackerOwner = src.AttackerOwner,
       Defender = src.Defender,
-      DefenderOwner = src.DefenderOwner,
       AttackerIsSpell = src.AttackerIsSpell,
       Total = src.Total,
-      OverTotal = src.OverTotal,
       Type = src.Type,
       SubType = src.SubType,
       ModifiersMask = mask
@@ -582,9 +580,7 @@ namespace EQLogParser
       var diffs = new List<string>();
       var first = variants[0];
       if (variants.Any(v => v.AttackerOwner != first.AttackerOwner)) diffs.Add("AttackerOwner");
-      if (variants.Any(v => v.DefenderOwner != first.DefenderOwner)) diffs.Add("DefenderOwner");
       if (variants.Any(v => v.AttackerIsSpell != first.AttackerIsSpell)) diffs.Add("AttackerIsSpell");
-      if (variants.Any(v => v.OverTotal != first.OverTotal)) diffs.Add("OverTotal");
       if (variants.Any(v => v.Type != first.Type)) diffs.Add("Type");
       if (variants.Any(v => v.SubType != first.SubType)) diffs.Add("SubType");
       if (variants.Any(v => v.ModifiersMask != first.ModifiersMask)) diffs.Add("ModifiersMask");
@@ -593,8 +589,8 @@ namespace EQLogParser
 
     private static string DescribeRecord(DamageRecord r)
     {
-      return $"Owner={r.AttackerOwner ?? "null"} DefOwner={r.DefenderOwner ?? "null"} IsSpell={r.AttackerIsSpell} " +
-             $"Type={r.Type ?? "null"} SubType={r.SubType ?? "null"} Mods=0x{r.ModifiersMask:X} OT={r.OverTotal}";
+      return $"Owner={r.AttackerOwner ?? "null"} IsSpell={r.AttackerIsSpell} " +
+             $"Type={r.Type ?? "null"} SubType={r.SubType ?? "null"} Mods=0x{r.ModifiersMask:X}";
     }
 
     private static void PopulateAggregates(Fight fight)

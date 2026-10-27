@@ -4,7 +4,7 @@ using Microsoft.Win32;
 using Syncfusion.Windows.Tools.Controls;
 using System;
 using System.Collections.Generic;
-using System.Dynamic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -27,38 +27,30 @@ namespace EQLogParser
   {
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     private DateTime _startLoadTime;
-    private DamageOverlayWindow _damageOverlay;
+    private readonly WindowInstanceSlot<DamageOverlayWindow> _damageOverlays = new(window => window.Close());
     private SpellBrowserWindow _spellBrowser;
     private FctOverlayWindow _fctOverlay;
-    private DispatcherTimer _computeStatsTimer;
     private readonly DispatcherTimer _saveTimer;
 
-    /*
-     * The main window's periodic work, named for the heartbeat (PerfCounters, UiBeatMonitor). All three run on the UI thread and all
-     * three are quiet suspects for a freeze somewhere else: settings.ini gets written from here every half minute (a file write is one
-     * antivirus scan away from a second), stats are recomputed when a fight changes, and an open chart takes a data-point update at
-     * whatever rate the parser produces them. A stall line that names one of these is a different conversation from one that names
-     * nothing.
-     */
-    private static readonly int SaveId = PerfCounters.Register("ui.configSave");
-    private static readonly int ComputeStatsId = PerfCounters.Register("ui.computeStats");
-    private static readonly int ChartUpdateId = PerfCounters.Register("chart.update");
-
-    /* How many times a redraw request arrived while one was already waiting to run; see QueueChartUpdate. */
-    private static readonly int ChartBacklogId = PerfCounters.Register("chart.backlog");
-    private int _chartUpdatesWaiting;
+        /*
+         * One summary-board build at a time (SummaryBuildGate). The key holds only what this window can name: the rows, the capture's content stamp and
+         * the tanking filter; the six DamageValidator settings are read fresh by each build at the pane's own door. An identity-event bump was wired in
+         * here until measurement showed it rebuilt all three boards to identical totals (docs/DesignNotes.md → "Name every door").
+         */
+    private readonly SummaryBuildGate _summaryGate = new(static work => Task.Run(work));
+    private long _summaryGestureGeneration;
 
     /*
      * Opening a log file, and the file dialog inside it. A measured session caught 1.6 s of blocked UI thread right after a load finished,
      * and switching logs is something a player does mid-raid; the dialog gets its own name because the question "does a modal Win32 dialog
      * starve the beat?" has to be answered from evidence before anyone decides whether such a stall counts as one.
      */
-    private static readonly int OpenLogId = PerfCounters.Register("ui.openlogfile");
-    private static readonly int PickFileId = PerfCounters.Register("ui.pickfile");
 
-    private PetMapping _currentEditMapping;
-    private dynamic _currentEditPlayerClass;
     private LogReader _eqLogReader;
+    private DeriveEngine _engine;
+
+    /// <summary>DeriveEngine.SessionId of the capture now open (0 = none), so a worker build can ask whether it still owns the boards.</summary>
+    private int _engineSessionId;
     private readonly List<bool> _logWindows = [];
     private readonly List<string> _recentFiles = [];
     private readonly string _activeWindow;
@@ -78,10 +70,19 @@ namespace EQLogParser
 
     public MainWindow()
     {
+      // The XAML tree: this window and every docked window declared inside it - the biggest thing startup builds.
       InitializeComponent();
 
       // set main / themes
       MainActions.SetMainWindow(this);
+
+      /*
+       * An operator's pet->owner claim asks Core for the pass that routes it (PetAssignment: the pair becomes an ownership
+       * interval through RegistrySeed, and the fold happens where the boards are built, not in a click handler). The lambda
+       * asks `DeriveEngine.Active` at the moment of the click rather than closing over an engine: no session wired means no
+       * pass owed — the pair is simply saved for the next capture — and a dead session can never be reached through it.
+       */
+      PetAssignment.Reroute = () => DeriveEngine.Active?.RederiveAsync();
 
       // update titles
       versionText.Text = $"v{App.Version}";
@@ -168,13 +169,28 @@ namespace EQLogParser
         sidebarColumn.Width = new GridLength(0);
       }
 
+      /*
+       * Selecting rows in the fight list rebuilds the DAMAGE summary from the engine's own facts. One board
+       * on purpose (see FightTable.DerivedSelectionChanged).
+       */
+      if (npcWindow?.Content is FightTable fightTable)
+      {
+        fightTable.DerivedSelectionChanged += DerivedSelectionChanged;
+        _fightPane = fightTable;
+      }
+
       // upgrade
       if (ConfigUtil.IfSet("TriggersWatchForGINA"))
       {
         ConfigUtil.SetSetting("TriggersWatchForQuickShare", true);
       }
 
-      // upgrade
+      /*
+       * One-way upgrade from the era when crit display was a yes/no flag: a settings file still carrying OverlayShowCritRate gets the newest
+       * mode (both DoT and nuke), OVERWRITING whatever OverlayEnableCritRate already holds — an old flag wins over a newer value, which is what
+       * it meant to do back then. This runs at startup, before anything saves, so it is not deafened by ConfigUtil.Save() dropping that key as
+       * retired; the effect is at most one more migration for anyone who has not started the app since.
+       */
       if (ConfigUtil.IfSet("OverlayShowCritRate"))
       {
         ConfigUtil.SetSetting("OverlayEnableCritRate", "3");
@@ -214,10 +230,13 @@ namespace EQLogParser
       _activeWindow = ConfigUtil.GetSetting("ActiveWindow");
       MainActions.AddDocumentWindows(dockSite);
 
-      // populate windows that need data
-      MainActions.InitPetOwners(this, petMappingWindow);
-      MainActions.InitVerifiedPlayers(verifiedPlayersWindow, petMappingWindow);
-      MainActions.InitVerifiedPets(this, verifiedPetsWindow, petMappingWindow);
+      /*
+       * One thing is left to populate at startup: the class list. It used to sit inside `InitVerifiedPlayers`, which also wired
+       * the three retired panes' live-event pumps (a registry sighting posted onto the UI thread to insert one name into a sorted
+       * ObservableCollection, per sighting). Those windows are gone — the identity pane reads the same facts out of the derive —
+       * but `MainActions.ClassList` outlives them: it is what every class dropdown offers, here and in the Identity Table.
+       */
+      MainActions.InitClassList();
 
       // add notify icon
       // this attaches to state change events so do toward the end
@@ -232,8 +251,10 @@ namespace EQLogParser
       var previousFile = ConfigUtil.GetSetting("LastOpenedFile");
       if (enableAutoMonitorIcon.Visibility == Visibility.Visible && File.Exists(previousFile))
       {
-        // OpenLogFile with update status
-        OpenLogFile(previousFile, 0);
+        // This runs INSIDE the window constructor, and it bootstraps a whole session (clear, engine start, identity
+        // stores, reader) there. `lastMins: 0` means follow from end of file: an old last-opened file yields zero lines
+        // here, which is correct for a monitor but still announces "Finished Loading Log File" to the log.
+        OpenLogFile(previousFile, 0, "startup auto-monitor");
       }
 
       // workaround to set initial theme properly
@@ -259,15 +280,27 @@ namespace EQLogParser
           }
         }
 
+                /*
+                 * The fight list is a core window, so it docks at startup whatever the saved state says — arriving with no fight list reads as the feature
+                 * breaking. The vestigial experimental pane stays hidden; it exists only so old dockSite.xml entries still resolve.
+                 */
+        DockingManager.SetState(npcWindow, DockState.Dock);
+        DockingManager.SetState(mirrorFightWindow, DockState.Hidden);
+
+        /*
+         * Same law for Pet Owners, which is a name-only stub from 2026-10-09 (the markup explains why the shell stays): a saved
+         * layout that had it auto-hidden on the right would otherwise slide an empty tab out beside the Identity Table forever,
+         * and no menu item exists to close it. Hiding at load is what makes the absorb-the-stale-name trick safe.
+         */
+        DockingManager.SetState(petMappingWindow, DockState.Hidden);
+        MigrateIdentityPaneIntoRightStrip();
+
         DamageStatsBuilder.Instance.EventsUpdateDataPoint += data => QueueChartUpdate(damageChartIcon, data);
         HealingStatsBuilder.Instance.EventsUpdateDataPoint += data => QueueChartUpdate(healingChartIcon, data);
         TankingStatsBuilder.Instance.EventsUpdateDataPoint += data => QueueChartUpdate(tankingChartIcon, data);
         MainActions.EventsDamageSelectionChanged += DamageSummarySelectionChanged;
         MainActions.EventsHealingSelectionChanged += HealingSummarySelectionChanged;
         MainActions.EventsTankingSelectionChanged += TankingSummarySelectionChanged;
-        MainActions.EventsFightSelectionChanged += (_) => ComputeStats();
-        ThemeConfig.EventsThemeChanged += _ => DataGridUtil.RefreshTableColumns(petMappingGrid);
-        _computeStatsTimer = UiUtil.CreateTimer(ComputeStatsTick, 500, false);
 
         // give some time for dock state to load
         await Task.Delay(250);
@@ -327,15 +360,24 @@ namespace EQLogParser
       }
     }
 
+    /*
+     * The app's fight-range provider: the spell/taunt/death/export paths read fights from here - legacy-shaped
+     * rows materialized off the capture's facts (see DeriveEngine.MaterializeFights). No live capture answers
+     * EMPTY: the export of a log that is not running has no fights, and there is no second engine to have an
+     * opinion - a fallback here would hide a dead session behind plausible numbers.
+     */
     internal List<Fight> GetFights(bool selected = false)
-    {
-      if (npcWindow?.Content is FightTable table)
-      {
-        return selected ? table.GetSelectedFights() : table.GetFights();
-      }
+      => npcWindow?.Content is FightTable fightTable && fightTable.SessionActive
+        ? fightTable.GetFights(selected)
+        : [];
 
-      return [];
-    }
+    // The scoped variant for consumers that only need fights overlapping a span (the death viewer's 20-second
+    // window around a kill): the engine materializes only the rows whose activity windows touch it. Same empty
+    // answer as GetFights when no capture is running.
+    internal List<Fight> GetFightsOverlapping(double fromT, double toT)
+      => npcWindow?.Content is FightTable fightTable && fightTable.SessionActive
+        ? fightTable.GetFightsOverlapping(fromT, toT)
+        : [];
 
     internal void AddAndCopyDamageParse(CombinedStats combined, List<PlayerStats> selected)
     {
@@ -372,44 +414,55 @@ namespace EQLogParser
       }, DispatcherPriority.Render);
     }
 
-    internal void CloseDamageOverlay(bool reopen)
+    internal void CloseDamageOverlay(bool reopen, DamageOverlayWindow expected = null)
     {
-      Dispatcher.InvokeAsync(() =>
+      var closing = expected ?? _damageOverlays.Current;
+      void CloseOwnedWindow()
       {
-        _damageOverlay?.Close();
-        _damageOverlay = null;
-        AppSettings.IsDamageOverlayOpen = false;
-
-        if (reopen)
+        if (closing is null)
         {
-          OpenDamageOverlayIfEnabled(false, true);
+          if (reopen && _damageOverlays.Current is null) OpenDamageOverlayIfEnabled(false, true);
+          return;
         }
-      });
+        if (!_damageOverlays.Close(closing)) return;
+        AppSettings.IsDamageOverlayOpen = false;
+        if (reopen) OpenDamageOverlayIfEnabled(false, true);
+      }
+      if (Dispatcher.CheckAccess()) CloseOwnedWindow();
+      else Dispatcher.InvokeAsync(CloseOwnedWindow);
     }
 
-    internal void OpenDamageOverlayIfEnabled(bool reset, bool configure)
+    internal void DamageOverlayClosed(DamageOverlayWindow window)
+    {
+      if (_damageOverlays.Forget(window)) AppSettings.IsDamageOverlayOpen = false;
+    }
+
+    /*
+     * `revealOnContent` is for the times a meter opens itself — after a load, on resume, on the auto-open that follows fresh combat: it
+     * must not be seen before its first build has anything to list, so it appears transparent and the window raises itself once a paint
+     * drew rows. A meter the operator opened from the menu appears at once, because a click with no feedback reads as a broken menu.
+     */
+    internal void OpenDamageOverlayIfEnabled(bool reset, bool configure, bool revealOnContent = false)
     {
       if (configure)
       {
-        _damageOverlay = new DamageOverlayWindow(true)
-        {
-          ShowActivated = false
-        };
-
-        _damageOverlay.Show();
+        var window = new DamageOverlayWindow(true) { ShowActivated = false };
+        _damageOverlays.Replace(window);
+        window.Show();
       }
       // delay opening overlay so group IDs get populated
       else if (ConfigUtil.IfSet("IsDamageOverlayEnabled"))
       {
-        if (FightManager.Instance.HasOverlayFights())
+        // Recent completed damage may open the overlay too: a one-shot can be dead before the first derive lands.
+        if (DerivedMeter.HasActivity())
         {
-          _damageOverlay?.Close();
-          _damageOverlay = new DamageOverlayWindow(false, reset);
-          _damageOverlay.Opacity = 0;
-          _damageOverlay.ShowActivated = false;
-          _damageOverlay.Show();
-          _damageOverlay.UpdateLayout();
-          _damageOverlay.Opacity = 1.0;
+          var window = new DamageOverlayWindow(false, reset) { Opacity = 0, ShowActivated = false };
+          _damageOverlays.Replace(window);
+          window.Show();
+          window.UpdateLayout();
+
+          if (revealOnContent) window.RevealOnFirstContent();
+          else window.Opacity = 1.0;
           AppSettings.IsDamageOverlayOpen = true;
         }
       }
@@ -510,13 +563,10 @@ namespace EQLogParser
     /* Asked to set up, or to stop: the overlay's lock state is the answer, so the menu never has to remember one of its own. */
     private void ToggleConfigureFctOverlayClick(object sender, RoutedEventArgs e) => SetFctOverlayConfiguring(_fctOverlay is null || _fctOverlay.Locked);
 
-    /*
-     * View -> FCT Overlay -> Reset Position: the same three steps as the Damage Meter's, in the order this overlay needs. Closing
-     * first because a closing window writes where it was, which would restore what is about to be cleared; then forgetting the
-     * geometry; then rebuilding only if it was on screen, so resetting an overlay you are not using does not switch one on.
-     * Rebuilding rather than moving is the point — the shipped size and centring live in RestoreSettings, and a reset that only
-     * moved the current window would keep a size nobody can drag back from off-screen.
-     */
+        /*
+         * View → FCT Overlay → Reset Position: close first (a closing window writes where it was), forget the geometry, then rebuild only if it was on
+         * screen. Rebuild rather than move, because the shipped size and centring live in RestoreSettings.
+         */
     private void ResetFctOverlayClick(object sender, RoutedEventArgs e)
     {
       var wasShowing = _fctOverlay?.IsVisible == true;
@@ -530,13 +580,10 @@ namespace EQLogParser
       }
     }
 
-    /*
-     * Setup is the only way in. Locked means click-through (WS_EX_TRANSPARENT) with no header and no panel — numbers over EverQuest
-     * and nothing else — and it is where the overlay always opens and what Cancel and Save return you to: a state that outlived its
-     * session would turn an overlay into a click-eating rectangle the next time the game starts, so there is no setting for it.
-     * Asking from the menu is deliberate, because while locked the window takes no input at all, and this overlay lives mid-screen,
-     * where permanent settings furniture would fight the game.
-     */
+        /*
+         * Setup is the only way in. Locked means click-through with no header and no panel, and it is where the overlay always opens and what Cancel and
+         * Save return to — a state that outlived its session would leave a click-eating rectangle, so there is no setting for it.
+         */
     private void SetFctOverlayConfiguring(bool configuring)
     {
       if (_fctOverlay is null)
@@ -661,18 +708,8 @@ namespace EQLogParser
       // save once loaded but also if backup isnt trying to shutdown
       if (!_isStarting && Application.Current.ShutdownMode != ShutdownMode.OnExplicitShutdown)
       {
-        /* Timed because it writes settings.ini to disk on the UI thread, once a half minute — which is close enough to "every so often"
-           to be worth ruling in or out by measurement rather than by argument. */
-        PerfCounters.Run(SaveId, ConfigUtil.Save);
-      }
-    }
-
-    private void ComputeStatsTick(object sender, EventArgs e)
-    {
-      if (!_isStarting)
-      {
-        PerfCounters.Run(ComputeStatsId, ComputeStats);
-        _computeStatsTimer.Stop();
+        // Flush pending settings on the dispatcher; unchanged settings do not rewrite the file.
+        ConfigUtil.Save();
       }
     }
 
@@ -681,34 +718,57 @@ namespace EQLogParser
       switch (e.Mode)
       {
         case PowerModes.Suspend:
-          Log.Warn("Suspending");
+          // Info, not Warn: the machine going to sleep is a thing that happened to the session (triggers off, config written), not a defect —
+          // and a bare "Suspending" at Warn read like an error in an otherwise quiet log while explaining nothing about what the app did.
+          Log.Info("system: suspending - triggers stopped, settings written, overlays closed");
           _saveTimer?.Stop();
           ConfigUtil.Save();
           await TriggerManager.Instance.DisposeAsync();
-          FightManager.Instance.EventsNewOverlayFight -= EventsNewOverlayFight;
+          UnsubscribeOverlayFights();
           CloseDamageOverlay(false);
           break;
         case PowerModes.Resume:
-          Log.Warn("Resume");
+          Log.Info("system: resumed - triggers restarted, monitor overlays re-opened");
           _saveTimer?.Start();
           await TriggerManager.Instance.StartAsync();
-          FightManager.Instance.ResetOverlayFights(true);
-          OpenDamageOverlayIfEnabled(true, false);
-          FightManager.Instance.EventsNewOverlayFight += EventsNewOverlayFight;
+          OpenDamageOverlayIfEnabled(true, false, revealOnContent: true);
+          SubscribeOverlayFights();
           break;
       }
     }
 
-    private void EventsNewOverlayFight(Fight e)
+        /*
+         * The auto-open rule: raised on the derive thread, so creation goes through the dispatcher and is re-checked there — the meter opens at most once
+         * however many passes announce the same pull. This is also what gives the X its meaning: closing changes nothing, damage brings the board back at
+         * the same numbers; "Disable Meter" is how you keep it shut.
+         */
+    private void SubscribeOverlayFights()
+    {
+      DeriveEngine.LiveDamageObserved += OnLiveDamage;
+    }
+
+    // Removes unconditionally: `-=` on a handler that was never attached is a no-op. The pair used to be
+    // dial-keyed, and the dial got read AFTER a toggle had flipped it - so an off flip left the OTHER engine's
+    // handler pinned to a static event for the life of the process. One publisher remains; the lesson that
+    // removal should never need a condition stands with the pair.
+    private void UnsubscribeOverlayFights()
+    {
+      DeriveEngine.LiveDamageObserved -= OnLiveDamage;
+    }
+
+    // Damage arrived, and which row carries it is not the meter's business: it opens and reads whatever the snapshot says.
+    private void OnLiveDamage() => AutoOpenMeter();
+
+    private void AutoOpenMeter()
     {
       // another lazy optimization to avoid extra dispatches
-      if (_damageOverlay == null && ConfigUtil.IfSet("IsDamageOverlayEnabled"))
+      if (_damageOverlays.Current is null && ConfigUtil.IfSet("IsDamageOverlayEnabled"))
       {
         Dispatcher.InvokeAsync(() =>
         {
-          if (_damageOverlay == null)
+          if (_damageOverlays.Current is null)
           {
-            OpenDamageOverlayIfEnabled(false, false);
+            OpenDamageOverlayIfEnabled(false, false, revealOnContent: true);
           }
         });
       }
@@ -737,89 +797,299 @@ namespace EQLogParser
       await MainActions.CreateBackupAsync();
     }
 
-    /*
-     * A data point event arrives on a builder's thread and its redraw runs on the UI thread, so rebuilds that land close together queue full
-     * redraws behind each other - three builders can ask for three. Counting how often a request found one already waiting is the only way to
-     * see that shape afterwards: it is what one merged redraw would take away, and nothing else in the log distinguishes "each redraw is too
-     * slow" from "too many redraws were asked for".
-     */
-    /*
-     * The icon is handed over as an object and its Tag is read inside the dispatched callback, not here. Reading a property of that control
-     * from this thread throws - `InvalidOperationException: the calling thread cannot access this object` - because the event arrives on a
-     * stats builder's thread, and this shape is not incidental: the lambdas that used to sit here wrapped the whole `icon.Tag as string`
-     * expression inside InvokeAsync precisely so the read happened on the UI thread. Measuring how many redraws queue up cannot be allowed to
-     * move a property read across threads to do it.
-     */
+        /*
+         * A data point event arrives on a builder's thread and redraws on the UI thread, so rebuilds landing close together queue full redraws. The icon
+         * crosses as an object and its Tag is read INSIDE the dispatched callback — reading that control here throws.
+         */
     private void QueueChartUpdate(FrameworkElement icon, DataPointEvent e)
     {
-      if (Interlocked.Increment(ref _chartUpdatesWaiting) > 1)
-      {
-        PerfCounters.Note(ChartBacklogId);
-      }
-
-      /* The count is released by the redraw itself; a callback the dispatcher never ran means the application was closing anyway. */
-      Dispatcher.InvokeAsync(() =>
-      {
-        Interlocked.Decrement(ref _chartUpdatesWaiting);
-        HandleChartUpdate(icon.Tag as string, e);
-      });
+      Dispatcher.InvokeAsync(() => HandleChartUpdate(icon.Tag as string, e));
     }
 
     private void HandleChartUpdate(string key, DataPointEvent e)
     {
-      /* One span per data point rather than one counter: an open chart is the only other thing in this application that redraws
-         continuously during a fight, and how much a single update costs decides whether it can starve an overlay. */
-      PerfCounters.Run(ChartUpdateId, () =>
+      if (SyncFusionUtil.GetOpenWindows(dockSite).TryGetValue(key, out var value) &&
+        value.Content is LineChart chart)
       {
-        if (SyncFusionUtil.GetOpenWindows(dockSite).TryGetValue(key, out var value) &&
-          value.Content is LineChart chart)
-        {
-          chart.HandleUpdateEvent(e);
-        }
-      });
-    }
-
-    internal void CheckComputeStats()
-    {
-      if (_computeStatsTimer != null)
-      {
-        _computeStatsTimer.Stop();
-        _computeStatsTimer.Start();
+        chart.HandleUpdateEvent(e);
       }
     }
 
-    private void ComputeStats()
-    {
-      if (npcWindow?.Content is FightTable table && table.GetSelectedFights() is { } fights && table.GetAllRanges() is { } allRanges)
-      {
-        var filtered = fights.OrderBy(npc => npc.Id);
-        var opened = SyncFusionUtil.GetOpenWindows(dockSite);
+        /*
+         * The board path, from the one fight list: builders get ordinary Fight objects, damage and tanking both fed off the same materialized rows. The
+         * healing board arrives by another door (it reads records): the session materializes this window's heal facts into options.Heals
+         * (HealSummarySource). Same click, same AllRanges window; an empty selection still reaches the builders, which is how they clear.
+         */
+    /// <summary>
+        /// <summary>
+        /// The fight list pane as a plain reference for the board build. Reading <c>npcWindow.Content</c> is a DependencyObject read, so this is assigned
+        /// ON THE UI THREAD only — the first version read it inside the build, threw there, and no board shipped.
+        /// </summary>
+    private FightTable _fightPane;
 
-        GenerateStatsOptions damageStatsOptions = new();
-        damageStatsOptions.Npcs.AddRange(filtered);
-        damageStatsOptions.AllRanges = allRanges;
+    private void DerivedSelectionChanged(BoardRequest request, DerivedSnapshot snapshot)
+    {
+      var session = _engine;
+      if (session is null) return;
+
+      // Re-read the pane while still on the UI thread: another open could have replaced it.
+      if (npcWindow?.Content is FightTable pane) _fightPane = pane;
+
+      /*
+       * Read the tanking board's NPC filter off the open window BEFORE leaving the UI thread - the dock site is
+       * not something a worker task may walk.
+       */
+      var tankingDamageType = 0;
+      if (SyncFusionUtil.GetOpenWindows(dockSite).TryGetValue((tankingSummaryIcon.Tag as string)!, out var tankControl)
+          && tankControl != null)
+      {
+        tankingDamageType = ((TankingSummary)tankControl.Content).DamageType;
+      }
+
+            /*
+             * Materializing belongs on the worker with the build; the UI thread's part ends at the rows plus the key this answer is computed from. The gate
+             * drops a duplicate key, queues at most one newer request, and never overlaps two materializations.
+             */
+      if (request.Reason == BoardReason.Manual) _summaryGestureGeneration++;
+      var key = SummaryKeyFor(session.SessionId, request.Fights, request.ContentStamp, tankingDamageType, _summaryGestureGeneration);
+      var askedAt = Stopwatch.GetTimestamp();
+      var buildPane = _fightPane;
+      var outcome = _summaryGate.Request(key, () => BuildBoards(session, snapshot, buildPane, request, tankingDamageType, askedAt));
+
+            /*
+             * One Debug line per ask, whatever the gate decided: this is the only place that sees both the door (named by the pane) and what single-flight
+             * made of it. Pane doors that call builders directly do not come through here — StatsBuildTrace names those.
+             */
+      Log.Debug($"board ask [{request.Reason}]{(request.Detail is null ? string.Empty : $" {request.Detail}")}"
+               + $": {request.Fights.Count} fight(s), stamp {request.ContentStamp}, tank type {tankingDamageType}"
+               + $" -> {outcome}");
+    }
+
+        /*
+         * Every builder input in one long. Order matters as much as content (the pane walks rows in list order), and 0 is reserved for "never built", so a
+         * computed 0 becomes 1. A hash could collide in principle; at 64 bits over a session's announcements that beats an exact key built from thousands
+         * of ids on the UI thread — which is why the gate logs its non-Started outcomes instead of arguing later.
+         */
+    internal static long SummaryKeyFor(int sessionId, IReadOnlyList<DerivedFight> selected, long contentStamp, int tankingDamageType,
+      long gestureGeneration = 0)
+    {
+      var hash = unchecked((contentStamp * 397) ^ tankingDamageType);
+      foreach (var fight in selected) hash = unchecked(hash * 17 + fight.Id);
+      // The capture this question belongs to, mixed in LAST so nothing else about a session can collide with it. Two logs
+      // can hand out the same ids, stamp and filter — and an empty selection over two of them is the everyday case: closing
+      // one capture and opening another asks the SAME key for a board the new capture has never painted, which the gate would
+      // otherwise answer "already built" to. See BoardKeyTest.
+      hash = unchecked(hash * 31 + sessionId);
+      hash = unchecked(hash * 31 + gestureGeneration);
+      return hash == 0 ? 1 : hash;
+    }
+
+    /*
+     * Whether the capture this build was asked for is still the one on screen. Reads an int the UI thread writes, with Volatile.Read:
+     * the plain-data form of the law that a worker may not walk the dock site or touch `_engine`, and the question every board worker
+     * asks before it starts (BoardFanout's law 1) as well as the two checks this method makes on its own thread.
+     */
+    private bool SessionStillOpen(DeriveEngine session) => session.SessionId == Volatile.Read(ref _engineSessionId);
+
+        /*
+         * The worker's half: materialize, then feed all three boards off the SAME rows. `askedAt` shows how long this build waited behind another — a
+         * waited-3400 ms line IS single-flight working. Below BoardFanout.MinOutcomes the three builds run here in order; above it, side by side.
+         */
+    private bool BuildBoards(DeriveEngine session, DerivedSnapshot snapshot, FightTable pane, BoardRequest request, int tankingDamageType, long askedAt)
+    {
+      var waitedMs = StatsBuildTrace.ElapsedSince(askedAt);
+      SummaryInput input = null;
+      var succeeded = false;
+
+      /*
+       * Whose capture is this build for, still? A session that has been closed answers with an EMPTY summary (Dispose drops
+       * the snapshot, and BuildSummaryInput reads that as "clear every board"), so a build that outlived its own log would
+       * blank the boards of whatever opened next — including Clear All's own fresh session. Newest question wins: the gate
+       * never un-STARTS work, so it stops before painting instead. `_engineSessionId` is written on the UI thread only.
+       */
+      if (!SessionStillOpen(session))
+      {
+        Log.Debug($"board build abandoned [{request.Reason}]: capture {session.SessionId} closed while this was queued");
+        return false;
+      }
+
+      /*
+       * The door label every builder prints (StatsBuildTrace). It carries the reason and the content stamp so two lines can be compared:
+       * identical labels twice in a row means one door asked twice; different reasons mean two gestures, and different stamps mean the
+       * capture genuinely moved under the selection.
+       */
+      var door = $"derived [{request.Reason}]"
+                 + (request.Detail is null ? string.Empty : $" {request.Detail}")
+                 + $" stamp {request.ContentStamp} fights {request.Fights.Count}";
+
+      try
+      {
+        var materializeWatch = Stopwatch.StartNew();
+        input = DeriveEngine.BuildSummaryInput(snapshot, request.Fights);
+        materializeWatch.Stop();
+
+        if (!SessionStillOpen(session))
+        {
+          Log.Debug($"board build abandoned [{request.Reason}]: capture closed while this materialized");
+          return false;
+        }
+
+                /*
+                 * The three option objects are built up front because they may go to three workers: each board gets its own options (and its own BuildFailed
+                 * result), all carrying ONE trace group so siblings never warn about each other (StatsBuildTrace rule 2).
+                 */
+        var buildGroup = StatsBuildTrace.NextGroupId();
+
+        GenerateStatsOptions damageStatsOptions = new()
+          { Source = door, BuildGroup = buildGroup, SessionId = session.SessionId };
+        damageStatsOptions.Npcs.AddRange(input.Fights);
+        damageStatsOptions.AllRanges = input.AllRanges;
         damageStatsOptions.MinSeconds = 0;
-        _ = Task.Run(() => DamageStatsBuilder.Instance.BuildTotalStats(damageStatsOptions)).ContinueWith(t => Log.Error("DamageStatsBuilder error", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
 
-        GenerateStatsOptions healingStatsOptions = new();
-        healingStatsOptions.Npcs.AddRange(filtered);
-        healingStatsOptions.AllRanges = allRanges;
-        healingStatsOptions.MinSeconds = 0;
-        _ = Task.Run(() => HealingStatsBuilder.Instance.BuildTotalStats(healingStatsOptions)).ContinueWith(t => Log.Error("HealingStatsBuilder error", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
-
-        GenerateStatsOptions tankingStatsOptions = new();
-        tankingStatsOptions.Npcs.AddRange(filtered);
-        tankingStatsOptions.AllRanges = allRanges;
+        // Same rows, other direction: TankingStatsBuilder walks fight.TankingBlocks and takes each player's
+        // activity window from TankSegments, both of which the materializer fills off the same facts.
+        GenerateStatsOptions tankingStatsOptions = new()
+          { Source = door, BuildGroup = buildGroup, SessionId = session.SessionId };
+        tankingStatsOptions.Npcs.AddRange(input.Fights);
+        tankingStatsOptions.AllRanges = input.AllRanges;
         tankingStatsOptions.MinSeconds = 0;
+        tankingStatsOptions.DamageType = tankingDamageType;
 
-        if (opened.TryGetValue((tankingSummaryIcon.Tag as string)!, out var control) && control != null)
+        // Healing: no Fight objects involved anywhere on this path. The window is the selection's, the records
+        // are the capture's, and the builder's own filters (AoE healing, swarm pets) run over them unchanged —
+        // so the healing tab stops being the one board that ignored which list was clicked.
+        GenerateStatsOptions healingStatsOptions = new()
+          { Source = door, BuildGroup = buildGroup, SessionId = session.SessionId };
+        healingStatsOptions.Npcs.AddRange(input.Fights);
+        healingStatsOptions.AllRanges = input.AllRanges;
+        healingStatsOptions.MinSeconds = 0;
+        healingStatsOptions.Heals = input.Heals;
+
+        var records = input.Fights.Sum(static f => f.DamageBlocks.Sum(static b => b.Actions.Count));
+        var tankRecords = input.Fights.Sum(static f => f.TankingBlocks.Sum(static b => b.Actions.Count));
+        // Debug, like the `board ask [reason] -> outcome` line above: together they restate one click with counters,
+        // and that is exactly the level a player's log does NOT carry. It stays because those counters are what a Debug run
+        // reads when a board's numbers look wrong (how many records reached the builders, how long materialize took).
+        Log.Debug($"Derived damage summary [{request.Reason}]: {input.Fights.Count} fight(s), {records:N0} record(s), "
+                 + $"{tankRecords:N0} taken"
+                 + (input.WithoutDamage > 0 ? $", {input.WithoutDamage} selected fight(s) no facts at all" : string.Empty)
+                 + $" | materialized in {materializeWatch.Elapsed.TotalMilliseconds:F0} ms, waited {waitedMs:F0} ms behind any earlier build");
+
+                /*
+                 * Serial or fanned out, the boards are the same three calls over the same options; only the worker count changes, decided at the measured
+                 * threshold (docs/DesignNotes.md → "Three boards, three workers"). The decision reads UnaskedRefresh.OutcomeCount — the same meter the refresh
+                 * budget uses — so the two cannot drift apart. Fanning happens inside this one request: the gate still has one build in flight, so there is
+                 * never a second materialization.
+                 */
+        var outcomes = UnaskedRefresh.OutcomeCount(request.Fights);
+        if (BoardFanout.Decide(outcomes) == BoardFanoutMode.Parallel)
         {
-          tankingStatsOptions.DamageType = ((TankingSummary)control.Content).DamageType;
+                    /*
+                     * Each worker re-asks that the capture is still open before starting (a build that outlived its log must return before painting), and each
+                     * carries its own failure — the one deliberate behaviour change: serially a damage throw suppressed tanking and healing, fanned out one bad
+                     * record costs one grid (BoardFanout law 2).
+                     */
+          Log.Debug($"board fan-out [{request.Reason}]: {outcomes:N0} outcomes over three workers");
+          succeeded = BoardFanout.RunParallel([
+            new("damage", request.Reason.ToString(), () => SessionStillOpen(session),
+                () => DamageStatsBuilder.Instance.BuildTotalStats(damageStatsOptions)),
+            new("tanking", request.Reason.ToString(), () => SessionStillOpen(session),
+                () => TankingStatsBuilder.Instance.BuildTotalStats(tankingStatsOptions)),
+            new("healing", request.Reason.ToString(), () => SessionStillOpen(session),
+                () => HealingStatsBuilder.Instance.BuildTotalStats(healingStatsOptions))
+          ]);
+        }
+        else
+        {
+          DamageStatsBuilder.Instance.BuildTotalStats(damageStatsOptions);
+          TankingStatsBuilder.Instance.BuildTotalStats(tankingStatsOptions);
+          HealingStatsBuilder.Instance.BuildTotalStats(healingStatsOptions);
+          succeeded = true;
+        }
+        succeeded &= !damageStatsOptions.BuildFailed && !tankingStatsOptions.BuildFailed && !healingStatsOptions.BuildFailed
+                     && SessionStillOpen(session);
+
+      }
+      catch (Exception ex)
+      {
+        // Logged here rather than left to the task: an announcement that threw must still return the gate to idle (its own
+        // finally does that), and the boards keep whatever they had — which is why a partial board beats no board.
+        succeeded = false;
+        Log.Error("Derived damage summary error", ex);
+      }
+
+      // Watching happens AFTER the boards, under its own guard: it only decides whether a later derive tick is worth
+      // announcing, so losing it must cost that and nothing else. It used to sit first inside the try above, where one
+      // throw of its own — a dock-site read from this worker thread — silently took every board with it.
+      if (succeeded) WatchBoardNames(pane, input, snapshot?.Timeline, session.SessionId);
+
+      /*
+       * The capture's owed load cleanup, if it has one: all three builders have answered and the materializer has let go, so whatever the read,
+       * the first full derive and this build allocated and dropped is dead for good - the seam with something to collect. It runs on THIS worker
+       * (a pool thread; a blocking compaction does not belong inside the message loop) and before the grids repaint, so the pause lands behind the
+       * band the load left standing. Deliberately not gated on `succeeded`: a board that threw allocated anyway.
+       */
+      PayOwedLoadTidy(session);
+      return succeeded;
+    }
+
+    /// <summary>
+    /// Tell the fight list which names this build put on screen, so a later derive pass can ask the ONLY question that
+    /// entitles it to rebuild them: did any of these names change what it IS? New damage never qualifies (the operator's
+    /// rule, 2026-10-08 — "id rather it be like a snapshot of what was selected at the time except for the pet changes or
+    /// player turning npc"), and IdentityWatch measured why the scope is names rather than the identity digest: replaying a
+    /// capture as growing prefixes moved the digest on 6 of 6 passes while flipping ZERO verdicts, every move being a name
+    /// seen for the first time — digest-gating would rebuild once per pass and look exactly like the flicker this replaces.
+    /// </summary>
+    /// <remarks>
+    /// The walk covers records this build already materialized (one field read plus a hash-set add each; ~50 ms on a
+    /// whole-capture select-all that costs seconds anyway, and builds are rare by design). The set is deliberately wider than
+    /// the grid's own rows: a name involved in a selection flipping is worth a rebuild even if the grid folds it under
+    /// `X +Pets`. The pane comes from <see cref="_fightPane"/>, captured on the UI thread — this runs on the summary gate's
+    /// worker, where no window may be touched, and its own guard keeps a lost watch from costing a board.
+    /// </remarks>
+    private static void WatchBoardNames(FightTable pane, SummaryInput input, EntityTimeline builtUnder, int sessionId)
+    {
+      if (input is null) return;
+      try
+      {
+        var involved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var fight in input.Fights)
+        {
+          if (!string.IsNullOrEmpty(fight.Name)) involved.Add(fight.Name);
+
+          foreach (var block in fight.DamageBlocks)
+            foreach (var action in block.Actions)
+              if (action is DamageRecord damage)
+              {
+                if (!string.IsNullOrEmpty(damage.Attacker)) involved.Add(damage.Attacker);
+                if (!string.IsNullOrEmpty(damage.Defender)) involved.Add(damage.Defender);
+              }
+
+          foreach (var block in fight.TankingBlocks)
+            foreach (var action in block.Actions)
+              if (action is DamageRecord taken)
+              {
+                if (!string.IsNullOrEmpty(taken.Attacker)) involved.Add(taken.Attacker);
+                if (!string.IsNullOrEmpty(taken.Defender)) involved.Add(taken.Defender);
+              }
         }
 
-        _ = Task.Run(() => TankingStatsBuilder.Instance.BuildTotalStats(tankingStatsOptions)).ContinueWith(t => Log.Error("TankingStatsBuilder error", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
+        // Healers too: the healing board lists names no damage board necessarily showed.
+        foreach (var (_, heal) in input.Heals)
+        {
+          if (!string.IsNullOrEmpty(heal.Healer)) involved.Add(heal.Healer);
+          if (!string.IsNullOrEmpty(heal.Healed)) involved.Add(heal.Healed);
+        }
+
+        pane?.WatchBoardNames(builtUnder, [.. involved], sessionId);
+      }
+      catch (Exception ex)
+      {
+        Log.Debug($"board watch capture skipped: {ex.Message}");
       }
     }
+
 
     private void RestoreButtonUp(object sender, MouseButtonEventArgs e)
     {
@@ -902,7 +1172,7 @@ namespace EQLogParser
 
       if (string.IsNullOrEmpty(AppSettings.CurrentLogFile))
       {
-        new MessageWindow("No Log File Opened. Nothing to Save.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
+        new MessageWindow("No Log File Opened. Nothing to Export.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
       }
       else if (filtered.Count > 0)
       {
@@ -910,8 +1180,33 @@ namespace EQLogParser
       }
       else
       {
-        new MessageWindow("No Fights Selected. Nothing to Save.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
+        new MessageWindow("No Fights Selected. Nothing to Export.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
       }
+    }
+
+    /*
+     * The detailed export (issue #191): the selected fights as one .xlsx workbook of rows. Selection comes from the
+     * fight list exactly as the operator filtered it, and "no selection" is refused in words rather than exporting the
+     * whole night by surprise - a 200k-row file nobody asked for is a bad default.
+     */
+    private void MenuItemExportExcelClick(object sender, RoutedEventArgs e)
+    {
+      if (string.IsNullOrEmpty(AppSettings.CurrentLogFile))
+      {
+        new MessageWindow("No Log File Opened. Nothing to Export.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
+        return;
+      }
+
+      if (npcWindow?.Content is not FightTable fightTable || !fightTable.SessionActive) return;
+      var (snapshot, selected) = fightTable.GetExportSelection();
+      if (selected.Count == 0)
+      {
+        new MessageWindow("No Fights Selected. Nothing to Export.", Resource.FILEMENU_SAVE_FIGHTS).ShowDialog();
+        return;
+      }
+
+      var customTitle = playerParseTextWindow.Content is ParsePreview preview ? preview.CustomTitle : null;
+      MainActions.ExportWorkbook(snapshot, selected, customTitle);
     }
 
     private void MenuItemExportNpcNamesClick(object sender, RoutedEventArgs e)
@@ -956,13 +1251,16 @@ namespace EQLogParser
 
       if (enabled)
       {
+        // Disabled meters do not verify receipts. An empty opening cache must not prevent the worker that fills it from running.
+        if (!DerivedMeter.HasActivity()) DeriveEngine.Active?.RederiveAsync();
         OpenDamageOverlayIfEnabled(true, false);
       }
       else
       {
-        // close and clear old data
+        // Close only. The legacy call that also cleared the engine's per-fight overlay set is gone with
+        // the engine: a derived board holds nothing between ticks, and the seconds a reopened board adds
+        // up from are deliberately NOT reset by closing the window (only the clear button moves them).
         CloseDamageOverlay(false);
-        FightManager.Instance.ResetOverlayFights();
       }
 
       enableDamageOverlay.Header = enabled ? "Disable _Meter" : "Enable _Meter";
@@ -1025,6 +1323,60 @@ namespace EQLogParser
     }
 
     // Main Menu
+    /*
+     * The Identity Table window (see NamesTable). Docking it is not enough on its own: the census is built on demand, so a
+     * window reopened after an hour should answer about the log that is open now rather than about the one that was
+     * open when it was last looked at.
+     */
+    /*
+     * ToggleWindow, not SetState: a pane with a declared side belongs to its edge, and the util decides the state (see
+     * SyncFusionUtil.ShowStateFor). The right-hand strip holds this pane alone since Pet Owners was retired.
+     * their menu items identically. SetState(Dock) used to sit here, which is not a show/hide at all: it pulled the pane out
+     * of its strip into the middle of the layout, so a menu item people press to PEEK at a list relocated it.
+     *
+     * No Refresh call here, and that is deliberate: showing the pane fires IsVisibleChanged, which subscribes and rebuilds.
+     * This handler used to force a census on the way through as well - two full classification passes per click (~460 ms on
+     * a 5.5k-name capture), for a list that was about to be rebuilt anyway by the event the toggle itself raises.
+     */
+    private void MenuItemNamesClick(object sender, RoutedEventArgs e)
+    {
+      SyncFusionUtil.ToggleWindow(dockSite, nameof(namesWindow));
+    }
+
+    /*
+     * One-time repair of a saved layout for the identity pane.
+     *
+     * The Identity Table moved out of the fight list's tab group into the right-hand strip. A dockSite.xml
+     * written before that says "tabbed with npcWindow", and an operator would keep getting the OLD arrangement with no way
+     * to notice the new one exists - so the saved state is corrected once, then left alone: anyone who moves the pane after
+     * this build starts keeps their choice, because nothing here runs twice. Options / Reset Window State stays the escape
+     * hatch for anything else a stale layout got wrong.
+     *
+     * The tab link is set BEFORE the state, and the whole thing is guarded: an arrangement this build cannot express is
+     * logged, not thrown - MainWindowOnLoaded is the startup path, and a dock exception there takes the window down with it.
+     */
+    private void MigrateIdentityPaneIntoRightStrip()
+    {
+      const string migratedKey = "IdentityStripMigrated";
+      if (ConfigUtil.IfSet(migratedKey)) return;
+      ConfigUtil.SetSetting(migratedKey, true);
+
+      try
+      {
+        /*
+         * Side first, then state, and nothing else: two windows auto-hidden on the SAME side share that side's panel and
+         * tab together (that grouping is Syncfusion's own — it looks for auto-hidden siblings rather than a target name), so
+         * naming a partner would be a second opinion about a layout the side already decides.
+         */
+        DockingManager.SetSideInDockedMode(namesWindow, DockSide.Right);
+        DockingManager.SetState(namesWindow, DockState.AutoHidden);
+      }
+      catch (Exception ex)
+      {
+        Log.Debug("Identity pane could not be moved into the right-hand strip", ex);
+      }
+    }
+
     private void MenuItemWindowClick(object sender, RoutedEventArgs e)
     {
       if (ReferenceEquals(e.Source, eqLogMenuItem))
@@ -1131,7 +1483,7 @@ namespace EQLogParser
           return;
         }
 
-        OpenLogFile(fileName, lastMin);
+        OpenLogFile(fileName, lastMin, "recent-file menu");
       }
     }
 
@@ -1144,16 +1496,61 @@ namespace EQLogParser
           _isStarting = true;
           var seconds = Math.Round((DateTime.Now - _startLoadTime).TotalSeconds);
           var filePercent = Math.Round(_eqLogReader.GetProgress());
+
+          // One Debug line per tick, and it is the only honest answer to "the progress text vanished during a
+          // load": either the pump ticked and the reader reported this percent (reader-side question), or the
+          // ticks stop appearing while the load keeps running (the UI thread never got here). Cheap, bounded
+          // by the load's wall time, and Debug-only like every other `load:` line.
+          Log.Debug($"load: progress tick {filePercent:F0}% | lines={_eqLogReader.HandedOverLines:N0} | {seconds}s");
+
+          // The derived fight list has no rows of its own until the first snapshot (bulk ingest parks the derive
+          // lanes by design), so without this it would sit as a silent empty grid through the whole load. It gets the
+          // handover count rather than filePercent: the percent is THIS line's job (one copy per pump, at the top of the
+          // window), while the panel only needs to know whether a first build is owed at all — a follow-from-end open
+          // (Clear All, the startup auto-monitor) reads no history and its empty list is the correct answer.
+          if (npcWindow?.Content is FightTable pumpTable) pumpTable.ReportCaptureProgress(_eqLogReader.HandedOverLines);
+
           statusText.Text = filePercent < 100.0 ? $"Reading Log.. {filePercent}% in {seconds} seconds" : $"Additional Processing... {seconds} seconds";
           statusText.Foreground = Application.Current.Resources["EQWarnForegroundBrush"] as SolidColorBrush;
 
-          if (filePercent >= 100)
+          if (filePercent >= 100 && _eqLogReader.InitialLoadComplete)
           {
+            // Arm the band's no-fights guard at the completed read, even if no later snapshot arrives.
+            // This pump stops here; cleanup can defer hiding only until the band's own deadline.
+            if (npcWindow?.Content is FightTable finishedTable) finishedTable.ReportReadFinished();
+
             statusText.Foreground = Application.Current.Resources["EQGoodForegroundBrush"] as SolidColorBrush;
+
+                        /*
+                         * The load's cleanup is ARMED here and PAID LATER (PayOwedLoadTidy): at this seam there is nothing left to collect — Server GC swept the
+                         * read while it ran, and the first derive plus its boards (the real allocators) lie ahead. Field numbers: docs/DesignNotes.md ->
+                         * "Garbage collection after loading a log". Arming sets the mark that holds the fight list's band over the pause, and the owed session id
+                         * says WHICH capture owes it so a close or a new open drops the debt at its own door. Nothing else waits: monitoring, the
+                         * loading-complete event and the overlays land while the first pass runs. Only if a load happened — LogReader.LoadAllocatedGarbage keeps a
+                         * follow-from-end from collecting startup garbage for nothing.
+                         */
+            if (LogReader.LoadAllocatedGarbage(_eqLogReader.HandedOverLines) && _engine is { } loadedSession) ArmLoadTidy(loadedSession);
+
+            /*
+             * Two different states reach 100 %, and only one of them has read a log. Following from end of file
+             * (`lastMins: 0` - the startup auto-monitor open) seeks straight to EOF, so progress is 100 % immediately with
+             * nothing handed over. Saying "Finished Loading Log File in 1 seconds" there is how an empty fight list starts
+             * looking like a bug: the reader did its job, it just had no history to read. ONE phrase either way: both
+             * states are "monitoring now", and the parenthetical this used to append said nothing an operator could act
+             * on (removed 2026-10-09 on request - nobody could say where it came from, which is the same finding). Where
+             * the two states genuinely differ shows in eqlogparser.log, which is where a distinction earns its keep.
+             */
+            var followedFromEnd = _eqLogReader.HandedOverLines == 0;
             statusText.Text = "Monitoring Log";
 
             ConfigUtil.SetSetting("LastOpenedFile", AppSettings.CurrentLogFile);
-            Log.Info($"Finished Loading Log File in {seconds} seconds.");
+            /*
+             * The legacy phrase stays at Info - it is the line a player already knows. "We read nothing because this open
+             * follows from end of file" is diagnostic context for a reader of the log, not news, and on a startup auto-monitor or a
+             * Clear All it printed every single open; Debug=True still shows it beside the capture line below.
+             */
+            if (followedFromEnd) Log.Debug("Monitoring from the end of the file - no history was read.");
+            else Log.Info($"Finished Loading Log File in {seconds} seconds.");
             MainActions.UpdateStatus("Monitoring Last Log");
 
             await Task.Delay(500);
@@ -1163,15 +1560,9 @@ namespace EQLogParser
             {
               closeLogFile.IsEnabled = true;
               saveLogFile.IsEnabled = true;
-              FightManager.Instance.ResetOverlayFights(true);
-              OpenDamageOverlayIfEnabled(true, false);
-              FightManager.Instance.EventsNewOverlayFight += EventsNewOverlayFight;
+              OpenDamageOverlayIfEnabled(true, false, revealOnContent: true);
+              SubscribeOverlayFights();
             }, DispatcherPriority.DataBind);
-
-            // The parse is finished and its garbage is gone by definition: the split strings and per-line temporaries that make a load
-            // expensive for the collector. Asked for after the overlays have allocated their steady state, and collected on a pool thread,
-            // so the UI thread never sits inside a stop-the-world holding its own work.
-            GcTidyUp.Request("log loaded");
           }
           else
           {
@@ -1182,70 +1573,13 @@ namespace EQLogParser
       }, DispatcherPriority.DataBind);
     }
 
-    private void OwnerEditMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    /*
+     * `origin` names the door this open came through, and rides down into the reader's load line (see LogReader). The
+     * three doors behave differently enough that "an open happened" stopped being an answer: a PerfReport run showed a
+     * read loop with no session beside it, and a follow-from-end open holding 196 MB of row slots it could not fill.
+     */
+    private void OpenLogFile(string previousFile, int lastMins, string origin = "open")
     {
-      if (sender is not ImageAwesome ia || ia.DataContext is not PetMapping mapping)
-        return;
-
-      var cell = UiElementUtil.FindGridCell(ia);
-      if (cell is null)
-        return;
-
-      _currentEditMapping = mapping;
-      // value is the string, item is the expand-o object
-      ownerEditComboBox.SelectedValue = mapping.Owner;
-      UiElementUtil.OpenCellPopup(ownerEditPopup, ownerEditComboBox, cell, () =>
-      {
-        _currentEditPlayerClass = null;
-        classEditComboBox?.SetValue(ComboBox.SelectedValueProperty, null);
-      });
-    }
-
-    private void ClassEditMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
-    {
-      if (sender is not ImageAwesome ia || ia.DataContext is not ExpandoObject obj)
-        return;
-
-      var cell = UiElementUtil.FindGridCell(ia);
-      if (cell is null)
-        return;
-
-      _currentEditPlayerClass = obj;
-      classEditComboBox.SelectedItem = _currentEditPlayerClass.PlayerClass;
-      UiElementUtil.OpenCellPopup(classEditPopup, classEditComboBox, cell, () =>
-      {
-        _currentEditMapping = null;
-        ownerEditComboBox?.SetValue(ComboBox.SelectedValueProperty, null);
-      });
-    }
-
-    private void OwnerSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-      if (sender is not ComboBox combo || combo.SelectedValue is not string name || string.IsNullOrEmpty(name))
-        return;
-
-      if (_currentEditMapping == null || _currentEditMapping.Owner == name)
-        return;
-
-      PlayerRegistry.Instance.AddPetToPlayer(_currentEditMapping.Pet, name);
-      ownerEditPopup.IsOpen = false;
-    }
-
-    private void ClassSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-      if (sender is not ComboBox combo || combo.SelectedValue is not string className || string.IsNullOrEmpty(className))
-        return;
-
-      if (_currentEditPlayerClass == null || _currentEditPlayerClass.PlayerClass == className)
-        return;
-
-      PlayerRegistry.Instance.SetDefaultPlayerClass(_currentEditPlayerClass.Name, className);
-      classEditPopup.IsOpen = false;
-    }
-
-    private void OpenLogFile(string previousFile, int lastMins)
-    {
-      var openMark = PerfCounters.Begin(OpenLogId);
       try
       {
         string theFile = null;
@@ -1263,15 +1597,14 @@ namespace EQLogParser
             .Select(FileDialogUtil.ResolveDirectory).FirstOrDefault(dir => dir != null);
 
           // Cancel and failure both come back as "no file", so there is nothing here that can end the app.
-          PerfCounters.Run(PickFileId, () =>
-          {
-            theFile = FileDialogUtil.PickFile(this, start, "log file", "eqlog_Player_server|*.txt;*.gz;*.log");
-          });
+          theFile = FileDialogUtil.PickFile(this, start, "log file", "eqlog_Player_server|*.txt;*.gz;*.log");
         }
 
         if (!string.IsNullOrEmpty(theFile))
         {
           Log.Info($"Selected Log File: {theFile}");
+          Volatile.Write(ref _loadTidyOwedSessionId, 0);   // ...and neither may its unpaid cleanup be billed to this file
+          PostLoadCleanup.Reset();   // a cleanup marked by the previous capture must not hold this one's band or land in its read
           FileUtil.ParseFileName(theFile, out var name, out var server);
           var changed = ConfigUtil.ServerName != server;
 
@@ -1281,6 +1614,7 @@ namespace EQLogParser
             {
               DockingManager.SetState(npcWindow, DockState.Dock);
             }
+
 
             if (_recordSourceFile != null)
             {
@@ -1306,11 +1640,35 @@ namespace EQLogParser
 
             if (changed)
             {
-              // update pet/player windows all at once
+              /*
+               * The three per-server identity stores load in the order that reads them: the operator's own verdicts
+               * (identity-overrides.txt, R10 — loaded before the engine's first derive or the rules answer alone), then
+               * the sighting ledger (identity-priors.txt), then the roster, which seeds itself from that ledger. The order
+               * is not cosmetic: PlayerRegistry reads the ledger's roster lane, and IdentityPriorStore files what it is
+               * given under the server name IT holds — while this block still ran with the ledger pointing at the server
+               * we just left, one server's names landed in another's file.
+               */
+              IdentityOverrideStore.Instance.Init(server);
+              IdentityPriorStore.Instance.Init(server);
+
+              // players.txt -> the ledger's roster lane, once per server folder (LegacyPlayerImport: why once, and why the
+              // source file is left where it is). Runs before PlayerRegistry.Init so that the registry's memory comes up
+              // carrying this folder's roster whether or not the file still exists.
+              LegacyPlayerImport.ImportPlayersFileOnce(server);
+
+              // petmapping.txt -> the ledger's ownership lane, once per server folder (same gate, same reasons; see
+              // LegacyPlayerImport). Both migrations sit here so the two legacy files retire on one seam: after this line the
+              // ledger holds membership, class and ownership for this folder, and PlayerRegistry below is a mirror of it.
+              LegacyPlayerImport.ImportPetMapOnce(server);
+
+              /*
+               * The registry comes up as a mirror of that ledger: roster membership, class, and the pet→owner pairs. Nothing here
+               * pushes those into window-side collections any more. The three lists this call used to feed (Verified Players, Verified
+               * Pets, Pet Owners) each held a COPY of identity state, sorted on the UI thread as the parse learned names, and each was
+               * stale the moment a verdict moved; the Identity Table reads the derive's own census, and an owner rides in its Owner
+               * column (IdentityLookup is still the single answer to "who is one of ours" — it just has no copies underneath it now).
+               */
               PlayerRegistry.Instance.Init();
-              MainActions.LoadVerified(verifiedPlayersWindow, verifiedPetsWindow, PlayerRegistry.Instance.GetVerifiedPlayers(),
-                PlayerRegistry.Instance.GetVerifiedPets());
-              MainActions.LoadPetOwners(petMappingWindow, PlayerRegistry.Instance.GetPetMappings());
             }
 
             _recentFiles.Remove(theFile);
@@ -1320,8 +1678,48 @@ namespace EQLogParser
             AppSettings.CurrentLogFile = theFile;
             sidebarRaidRecordBorder.Visibility = Visibility.Visible;
             sidebarRaidRecordSeparator.Visibility = Visibility.Visible;
-            _eqLogReader = new LogReader(new LogProcessor(theFile), theFile, lastMins);
-            _ = _eqLogReader.StartAsync();
+
+            // Mirror session subscribes to the parser statics before any line flows, and shares
+            // the single chat sink slot via fan-out (archive first, derivation second — D8 seam).
+            _engine?.Dispose();
+            _engine = null;
+            _engineSessionId = 0;
+            IChatSink chatSink = new ChatDbSink();
+            /*
+             * The engine sizes its fact arrays from this file when the whole of it will be read (see FactCapacity):
+             * a gigabyte capture used to arrive at 4.8 M damage facts sitting in 8.4 M slots, and a 1 % undershoot
+             * costs a full doubling, so an estimate beats starting at 100 K and growing there.
+             *
+             * WHICH opens that is belongs to FactCapacity.HintForOpen now, because `lastMins` has three states and the
+             * middle one is the trap: negative reads the whole file, positive seeks back N seconds by timestamp, and ZERO
+             * — the auto-monitor, Open Monitor, Clear All — goes straight to end of file and captures nothing. The old
+             * two-way test put zero on the hinted side, and a PerfReport run printed the result for a 951 MB file:
+             * `facts rows=0 slack=127.0 MB … row arrays est=196.1 MB` — a fifth of a gigabyte reserved against no facts,
+             * with no route back, since compaction runs from the pass that classified and a capture that never grows
+             * schedules none. An idle monitor was the most expensive session this app had.
+             */
+            var hintBytes = FactCapacity.HintForOpen(lastMins, LogReader.FileSizeOrZero(theFile));
+            _engine = new DeriveEngine(hintBytes);
+            _engineSessionId = _engine.SessionId;
+            _engine.Start();
+            chatSink = new CompositeChatSink(chatSink, _engine.ChatSink);
+            // Debug, not Info: mode, door and `sized-from` are exactly what a capacity or "why is the working set this big"
+            // question needs, and nothing about a working session belongs in a player's log. With Debug=True the line is
+            // unchanged - which of the three ways of reading a file an open chose, who asked, and the capacity hint it fed.
+            Log.Debug($"capture: started ({Path.GetFileName(theFile)}) {FactCapacity.ModeWord(lastMins)}"
+                     + $" from {origin} | sized-from={hintBytes / (1024 * 1024):N0} MB");
+
+            // One reader, one lane, file order: the session's own capture is what the processor fills (see LogReader's
+            // class comment for why reading stays single-threaded).
+            _eqLogReader = new LogReader(new LogProcessor(chatSink, new TriggerHookAdapter()), theFile, origin, lastMins);
+            /*
+             * Start the read loop OFF this thread - and Task.Run is needed even though LogReader made all of its own
+             * awaits context-free, because the first segment runs on whoever called and everything here is already inside a
+             * dispatcher callback. A bulk open spends most of its life parked in the reader's full-queue Add: reading a
+             * 350 MB capture used to do that on the thread that paints this window, which is what made the numbers freeze
+             * while a big log loaded. The meter keeps its own dispatcher work - only who runs the reader changed.
+             */
+            _ = Task.Run(_eqLogReader.StartAsync);
             UpdateLoadingProgress();
           }, DispatcherPriority.Render);
         }
@@ -1333,31 +1731,31 @@ namespace EQLogParser
         // dispatcher handler would only have caught them again, with less context in the log.
         Log.Error("Problem Opening Log File", e);
       }
-      finally
-      {
-        PerfCounters.End(openMark);
-      }
     }
 
     private void CloseLogFile(bool changed)
     {
+      Volatile.Write(ref _loadTidyOwedSessionId, 0);   // a debt dies with its capture; the next file arms its own
+      PostLoadCleanup.Reset();   // a close ends the cleanup mark: whatever opens next is not holding on for this capture
       try
       {
-        if (changed)
-        {
-          MainActions.Clear(verifiedPetsWindow, verifiedPlayersWindow, petMappingWindow);
-        }
-
+        /*
+         * There is no window-side list to blank on a log change any more (the three retired panes' collections are deleted), so the
+         * fan-out to the grids is all this path needs: `LifecycleManager.Clear` is still the ONLY raiser of ActiveDataCleared.
+         */
         LifecycleManager.Clear(changed);
         var closedFile = AppSettings.CurrentLogFile;
         AppSettings.CurrentLogFile = null;
         statusText.Text = string.Empty;
         _eqLogReader?.Dispose();
         _eqLogReader = null;
+        _engine?.Dispose();
+        _engine = null;
+        _engineSessionId = 0;
         fileText.Text = string.Empty;
         ConfigUtil.ServerName = null;
         ConfigUtil.PlayerName = null;
-        FightManager.Instance.EventsNewOverlayFight -= EventsNewOverlayFight;
+        UnsubscribeOverlayFights();
         CloseDamageOverlay(false);
         closeLogFile.IsEnabled = false;
         saveLogFile.IsEnabled = false;
@@ -1369,6 +1767,144 @@ namespace EQLogParser
       {
         // ignore
       }
+    }
+
+    /*
+     * The fight list's "Clear All", in the only shape a projection can honour. Legacy's button wiped FightManager's store;
+     * there is no store here - every row is folded from the captured facts, so deleting rows would put them all back on the
+     * next pass. What this means is instead what the operator does by hand when they want this state: File / Open Monitor on
+     * the file that is already open. `lastMins: 0` seeks to end of file and follows from now, so afterwards the app holds
+     * exactly what a fresh monitor open holds - no facts, no rows, the seven views blanked (CloseLogFile fans out
+     * LifecycleManager.Clear, which raises ActiveDataCleared), the parser rewired to a new session - and it keeps precisely
+     * the thing a fresh open reads from disk: identity-overrides.txt and identity-priors.txt (roster, class and ownership
+     * lanes) plus what PlayerRegistry mirrors out of them, because the server did not change and this path re-initialises
+     * those stores only when it does.
+     *
+     * The consequence worth stating where the button lives: the past is unloaded, not destroyed. The file on disk is
+     * untouched, so opening it again - not in monitor mode - reads the night back.
+     */
+    internal void ClearAllFights()
+    {
+      var theFile = AppSettings.CurrentLogFile;
+
+      // Nothing open means nothing to clear; a log that moved or went away is not cleared into an error dialog either.
+      if (string.IsNullOrEmpty(theFile) || !File.Exists(theFile)) return;
+
+      Log.Info($"clear all: re-opening {Path.GetFileName(theFile)} as a monitor session (from end of file)");
+
+      OpenLogFile(theFile, 0, "clear all");
+
+      /*
+       * The capture that just died is the biggest thing this process holds - fact arrays, projected rows, boards, parsed records - and
+       * Clear All is the one verb that drops it while the app keeps running, which is where returned segments matter most: the next load
+       * lands in free space rather than in fragmentation. Tidied AFTER the re-open so what the pass sees is the dead session, and because
+       * the monitor seeks to end of file, nothing allocates behind the collector. Here rather than inside CloseLogFile because a close is
+       * nearly always the first half of an OPEN, and a pass between them lands in the middle of that bulk read.
+       *
+       * Asked through the same door a load uses - labelled "Cleaning up..", collected on a pool thread, and dropped if this capture is
+       * not the open answer when the collector starts. It belongs to the session the re-open above made, not to the one that died.
+       */
+      _ = PayLoadTidyAsync("capture cleared");
+    }
+
+        /*
+         * The two moments GC law allows (GcTidyUp owns why these are the only two): Clear All pays here at once, a load arms at 100 % and pays at its
+         * first answered board trio (PayOwedLoadTidy).
+         *
+         * The collect runs on a POOL thread — not because the UI keeps painting (a blocking compaction suspends every managed thread) but so our code,
+         * not the message loop, sits inside the pause. Labelled either way: a named pause reads as work.
+         *
+         * Ownership is asked at the collector's own door, because between handoff and start a person can open another log and a pass inside the next
+         * file's bulk read is the one forbidden thing; the count cannot cancel a begun pass, so it skips instead of relocating. Mark/Clear bracket ONE
+         * pass (that mark is also what holds the fight list's band over the pause) and Clear runs in a finally; FightTable caps its wait by itself.
+         */
+    private async Task<bool> PayLoadTidyAsync(string reason)
+    {
+      // The status line and the band are Dispatcher state, and both are written before the await below: the law is "asked from a click", so say it
+      // where it can be enforced instead of in a comment someone will stop reading.
+      Dispatcher.VerifyAccess();
+
+      const string notice = PostLoadCleanup.Notice;
+      if (_engine is not { } session) return false;
+
+      var prior = statusText.Text;
+      PostLoadCleanup.Mark();
+      statusText.Text = notice;
+      try
+      {
+        await Task.Run(() =>
+        {
+          if (!SessionStillOpen(session))
+          {
+            Log.Debug($"gc.tidy skipped [{reason}]: the capture changed before the collector started");
+            return;
+          }
+
+          GcTidyUp.TidyNow(reason);
+        });
+      }
+      finally
+      {
+        // Released only while this pass still owns the capture: a door Reset already dropped the hold, and releasing after it would take the
+        // replacement capture's hold away. Before the status line either way - the fight list waits on it to bring its bar down.
+        if (SessionStillOpen(session)) PostLoadCleanup.Clear();
+
+        // Restore the words only if they are still ours to restore: another path may have answered, and a capture that closed
+        // while this ran already wrote its own status line.
+        if (SessionStillOpen(session) && statusText.Text == notice) statusText.Text = prior;
+      }
+
+      return SessionStillOpen(session);
+    }
+
+    // The capture whose load owes its cleanup pass; 0 means none. Written on the UI thread, taken once by whichever build answers first.
+    private int _loadTidyOwedSessionId;
+
+    /*
+     * Arm - do not pay - the loaded capture's cleanup. See the 100 % pump for why this seam has nothing to collect; see PayOwedLoadTidy for the
+     * seam that does. Marking here is what holds the fight list's band from this moment, so the pause cannot arrive under a grid that just answered.
+     */
+    private void ArmLoadTidy(DeriveEngine session)
+    {
+      Volatile.Write(ref _loadTidyOwedSessionId, session.SessionId);
+      PostLoadCleanup.Mark();
+      Log.Debug($"gc.tidy armed for capture {session.SessionId} - paid when its first boards answer");
+    }
+
+    /*
+     * The load's cleanup, paid where the load has stopped allocating: the first board trio of THIS capture answered (once per capture; the exchange
+     * is what makes a later pass over a held selection pay nothing).
+     *
+     * The label and the band's words go to the dispatcher BEFORE the collection starts - a name that appears after the pause is a silent pause wearing
+     * a hat - which means this worker waits on them; the gate's work always arrives here from Task.Run, so no UI thread is waiting back on us. After the
+     * pass, the hold releases and the pane brings its bar down (FightTable.ReportCleanupState), then the status line goes back if it is still ours.
+     */
+    private void PayOwedLoadTidy(DeriveEngine session)
+    {
+      if (!PostLoadCleanup.TryTake(ref _loadTidyOwedSessionId, session.SessionId)) return;
+
+      // Closed underneath us: the door's Reset already took the mark and this capture's band with it, so nothing here releases or collects.
+      if (!SessionStillOpen(session))
+      {
+        Log.Debug("gc.tidy log loaded skipped: the capture closed before its first boards answered");
+        return;
+      }
+
+      var prior = string.Empty;
+      PostLoadCleanup.RunOwned(() => SessionStillOpen(session),
+        action => Dispatcher.Invoke(action), action => Dispatcher.BeginInvoke(action),
+        begin: () =>
+        {
+          prior = statusText.Text;
+          statusText.Text = PostLoadCleanup.Notice;
+          if (npcWindow?.Content is FightTable table) table.ReportCleanupState(true);
+        },
+        end: () =>
+        {
+          if (statusText.Text == PostLoadCleanup.Notice) statusText.Text = prior;
+          if (npcWindow?.Content is FightTable table) table.ReportCleanupState(false);
+        },
+        collect: () => GcTidyUp.TidyNow("log loaded"));
     }
 
     private void UpdateRecentFiles()
@@ -1438,22 +1974,6 @@ namespace EQLogParser
           icon.Visibility = ThemeConfig.CurrentTheme == "MaterialLight" ? Visibility.Visible : Visibility.Hidden;
         }
       }
-    }
-
-    private void RemovePetMouseDown(object sender, MouseButtonEventArgs e)
-    {
-      if (sender is not ImageAwesome ia || ia.DataContext is not ExpandoObject sortable)
-        return;
-
-      PlayerRegistry.Instance.RemoveVerifiedPet(((dynamic)sortable).Name);
-    }
-
-    private void RemovePlayerMouseDown(object sender, MouseButtonEventArgs e)
-    {
-      if (sender is not ImageAwesome ia || ia.DataContext is not ExpandoObject sortable)
-        return;
-
-      PlayerRegistry.Instance.RemoveVerifiedPlayer(((dynamic)sortable).Name);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "It's a callback function")]
@@ -1529,9 +2049,6 @@ namespace EQLogParser
       _saveTimer?.Stop();
       _eqLogReader?.Dispose();
       _notifyIcon?.Dispose();
-      petMappingGrid?.Dispose();
-      verifiedPetsGrid?.Dispose();
-      verifiedPlayersGrid?.Dispose();
       SystemEvents.PowerModeChanged -= SystemEventsPowerModeChanged;
 
       // restore from backup will use explicit mode

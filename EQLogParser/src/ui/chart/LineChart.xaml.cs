@@ -8,7 +8,6 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Threading;
 
 namespace EQLogParser
 {
@@ -26,51 +25,10 @@ namespace EQLogParser
       { Labels.Miss, true }
     };
 
-    /*
-     * One redraw of a chart costs as much as the log it is drawing, and which half of it to fix was guesswork: "chart.update n=9 avg 410
-     * max 1693 ms" on the heartbeat says a redraw is expensive and nothing about why. So an update is timed in phases (see PerfBreakdown),
-     * each phase also a span of its own on the heartbeat, and a redraw over SlowUpdateMs writes one line that lists the phases next to the
-     * sizes that explain them. The phases never nest - Reset() is called after each phase closes rather than from inside one - because a
-     * pass accounts for its phases in order.
-     *
-     * Which leaves one stretch of an update deliberately without a phase: AutoSelectViewOption, the few lines that move the view dropdown. It
-     * belongs to no step of the pipeline, and if a pass's total beats the sum of its phases by something worth noticing, that is where the
-     * remainder is - along with whatever a nested redraw it triggers spends under pick/series/refresh (see chart.plots versus chart.updates).
-     */
-    private const int PhaseClear = 0;
-    private const int PhaseWalk = 1;
-    private const int PhaseRolling = 2;
-    private const int PhasePick = 3;
-    private const int PhaseReset = 4;
-    private const int PhaseSeries = 5;
-    private const int PhaseRefresh = 6;
-
     /* A redraw over this much of a second is worth a line; a healthy one with the top five players takes tens of milliseconds. */
     private const double SlowUpdateMs = 300;
 
-    private static readonly PerfBreakdown UpdateTrace = new("chart.update",
-      "chart.clear", "chart.walk", "chart.rolling", "chart.pick", "chart.reset", "chart.series", "chart.refresh");
-
-    /* Data points arriving versus redraws actually performed: twice as many plots as updates is a cascade, and that number says so. */
-    private static readonly int UpdatesId = PerfCounters.Register("chart.updates");
-    private static readonly int PlotsId = PerfCounters.Register("chart.plots");
-
-    /* What a redraw was asked to draw - the sizes behind the milliseconds. */
-    private static readonly int RecordsId = PerfCounters.Register("chart.records");
-    private static readonly int LinesId = PerfCounters.Register("chart.lines");
-    private static readonly int PointsId = PerfCounters.Register("chart.points");
-
-    /*
-     * Time the chart control took with our series after we handed it over: posted at ContextIdle, which sits below WPF's layout and render
-     * priorities, so the gap is everything the framework did with the chart (and anything else queued behind it) between the assignment and
-     * the thread going quiet. A refresh of 2 ms next to a rendergap of 900 ms means the cost is Syncfusion's, not ours.
-     */
-    private static readonly int RenderGapId = PerfCounters.Register("chart.rendergap");
-
-    /* The pass being timed on this chart, null while nothing is measuring a redraw of it. */
-    private PerfBreakdown.Pass _trace;
-    private int _traceWalked;
-    private int _tracePlots;
+    /* What the last redraw drew. Only read to say "1,289 ms FOR what" on a slow pass - the milliseconds alone are not actionable. */
     private int _plotLines;
     private int _plotPoints;
 
@@ -129,9 +87,6 @@ namespace EQLogParser
 
     internal void Clear()
     {
-      var trace = _trace;
-      trace?.Open(PhaseClear);
-
       _playerPetValues.Clear();
       _playerValues.Clear();
       _petValues.Clear();
@@ -139,23 +94,29 @@ namespace EQLogParser
       _hasPets.Clear();
       _selectedGroups = null;
 
-      trace?.Close();
-
-      /* Emptying the chart control is timed apart from emptying our dictionaries: it is the one part of clearing that reaches Syncfusion. */
       Reset();
     }
 
+    /*
+     * What the LAST applied UPDATE answered -- the key is built and compared by ChartUpdateQuestion (Core, where the terms of a question are
+     * pinned by tests): data generation, selection, group selection, view option, top count. Nothing else enters a walk, so nothing else belongs
+     * in a comparison; dropdown moves redraw on their own through ListSelectionChanged from aggregates already in hand, which is why a skipped
+     * UPDATE can only ever have been asking to redraw what is already on screen.
+     */
+    private string _lastUpdateKey;
+
+    /* True while the chart holds the aggregates that key describes: with no data behind it, there is nothing to skip on. */
+    private bool _hasAppliedData;
+
+    /* Set when a pass was dropped as a duplicate, so the completion line says why it drew nothing. */
+    private bool _skippedDuplicate;
+
     internal void HandleUpdateEvent(DataPointEvent e)
     {
-      PerfCounters.Note(UpdatesId);
-
-      var trace = UpdateTrace.NewPass();
-      var outer = _trace;
       var action = e.Action;
+      var watch = Stopwatch.StartNew();
 
-      _trace = trace;
-      _traceWalked = 0;
-      _tracePlots = 0;
+      _skippedDuplicate = false;
       _plotLines = 0;
       _plotPoints = 0;
 
@@ -165,12 +126,40 @@ namespace EQLogParser
         {
           case "CLEAR":
             Clear();
+            _lastUpdateKey = null;
+            _hasAppliedData = false;
             break;
           case "UPDATE":
-            Clear();
+            /*
+             * The expensive door. A summary pane fires "UPDATE" on its OWN interactions -- selecting rows, changing a view option -- so one
+             * set of clicks can ask the same question several times over the same records: measured on a field run, two `DamageChart UPDATE`
+             * passes over 4,660,915 records drawing the identical answer (5 lines, 36,163 points), 1,589 ms and 1,107 ms, with no stats build
+             * between them. An unstamped event (generation < 0) is never skipped: unknown content always walks.
+             */
+            // The view option is resolved FIRST because it belongs to the question: a pass that auto-selects an option draws with it, so two
+            // events must be compared on the option they would both end up using. Changing it redraws through ListSelectionChanged anyway --
+            // from the aggregates already in hand -- so resolving it before a possible skip cannot leave the screen showing something else.
             _selectedGroups = e.SelectedGroups;
             AutoSelectViewOption(e.SelectedGroups, e.Selected);
-            AddDataPoints(e.Iterator, e.Selected);
+
+            var key = ChartUpdateQuestion.KeyOf(e, _currentViewOption, _currentTopCount);
+            if (ChartUpdateQuestion.IsRepeat(key, _lastUpdateKey, _hasAppliedData))
+            {
+              _skippedDuplicate = true;
+              // Debug, not Info: a skip is the healthy case (a repeated gesture, a duplicate announce), so printing it at
+              // all costs nothing and printing it in a player's log would teach them to wonder. The line exists for the
+              // "three asks arrived" vs "one ask, three builds" question, which is asked with Debug on.
+              Log.Debug($"chart.update skipped: {GetType().Name} was asked the question it just answered "
+                       + $"(data generation {e.DataGeneration}, nothing rebuilt since)");
+            }
+            else
+            {
+              Clear();
+              _selectedGroups = e.SelectedGroups;
+              AddDataPoints(e.Iterator, e.Selected);
+              _lastUpdateKey = key;
+              _hasAppliedData = true;
+            }
             break;
           case "SELECT":
             _selectedGroups = e.SelectedGroups;
@@ -182,20 +171,15 @@ namespace EQLogParser
       finally
       {
         /*
-         * The sizes go on the line because "chart.refresh 1,289 ms" is only diagnostic next to "…for 7 lines and 84,000 points": the first
-         * says where, the second says whether the answer is to draw less or to build it somewhere else.
+         * One line, and only for a pass a person could feel. The sizes go on it because "1,289 ms" is diagnostic only next to "…for 7 lines
+         * and 84,000 points": the milliseconds say whether, the numbers say whether the fix is to draw less or to build somewhere else.
+         * The per-phase breakdown this used to print went with the perf layer; what survives is the question it was assembled to answer.
          */
-        _trace = outer;
-
-        if (outer is null)
+        if (watch.Elapsed.TotalMilliseconds >= SlowUpdateMs)
         {
-          trace.Complete(SlowUpdateMs,
-            $"{GetType().Name} {action} | walked {_traceWalked} records -> {_plotLines} lines, {_plotPoints} points | plots {_tracePlots}");
-        }
-        else
-        {
-          /* Nested inside a pass someone else owns (a chart updating while another redraw is open): close ours, judge theirs. */
-          trace.Abort();
+          Log.Debug($"chart.redraw slow: {GetType().Name} {action} took {watch.Elapsed.TotalMilliseconds:F0} ms"
+                    + $" -> {_plotLines} lines, {_plotPoints} points"
+                    + (_skippedDuplicate ? " | duplicate of the pass already drawn - nothing re-walked" : ""));
         }
       }
     }
@@ -203,7 +187,6 @@ namespace EQLogParser
     private void AutoSelectViewOption(List<GroupEntry> selectedGroups, List<PlayerStats> selected)
     {
       var hasGroups = selectedGroups != null && selectedGroups.Count > 0;
-      var hasPlayers = selected != null && selected.Count > 0;
 
       if (hasGroups)
       {
@@ -228,22 +211,10 @@ namespace EQLogParser
 
     private void AddDataPoints(RecordGroupCollection recordIterator, List<PlayerStats> selected = null)
     {
-      var trace = _trace;
-      var walked = 0;
-
-      trace?.Open(PhaseWalk);
-
-      const string raidName = "Raid";
-      var lastTimes = new Dictionary<string, double>();
-      var timeRanges = new Dictionary<string, TimeRange>();
-      var petData = new Dictionary<string, DataPoint>();
-      var playerData = new Dictionary<string, DataPoint>();
-      var totalPlayerData = new Dictionary<string, DataPoint>();
-      var raidData = new Dictionary<string, DataPoint>();
-      var needTotalAccounting = new Dictionary<string, DataPoint>();
-      var needPlayerAccounting = new Dictionary<string, DataPoint>();
-      var needPetAccounting = new Dictionary<string, DataPoint>();
-      var needRaidAccounting = new Dictionary<string, DataPoint>();
+      var petData = new Dictionary<string, ChartSeriesBuilder>();
+      var playerData = new Dictionary<string, ChartSeriesBuilder>();
+      var totalPlayerData = new Dictionary<string, ChartSeriesBuilder>();
+      var raid = new ChartSeriesBuilder("Raid");
 
       foreach (var dataPoint in recordIterator)
       {
@@ -259,47 +230,32 @@ namespace EQLogParser
 
         var totalName = _petTotalName;
 
-        /*
-         * Every series is measured against the previous record carrying its own name, and the three names this loop cares about are known right
-         * here, so their last time and gap are read once. Aggregate used to look both up again by name for each of the four series, which is how
-         * a walk that only sums numbers was spending its time hashing strings: eleven dictionary probes per record where three carry information.
-         */
-        var raidDiff = lastTimes.TryGetValue(raidName, out var raidLast) ? dataPoint.CurrentTime - raidLast : 0;
-        var totalDiff = lastTimes.TryGetValue(totalName, out var totalLast) ? dataPoint.CurrentTime - totalLast : 0;
-        var oneDiff = lastTimes.TryGetValue(dataPoint.Name, out var oneLast) ? dataPoint.CurrentTime - oneLast : 0;
-
         /* Tested once for the record instead of once per series: two bit tests and a string lookup that four series were each repeating. */
         var isCrit = LineModifiersParser.IsCrit(dataPoint.ModifiersMask);
         var isTwincast = LineModifiersParser.IsTwincast(dataPoint.ModifiersMask);
         var isHit = !MissTypes.ContainsKey(dataPoint.Type);
 
-        if (!raidData.TryGetValue(raidName, out var raidAggregate))
-        {
-          raidAggregate = new DataPoint { Name = raidName };
-          raidData[raidName] = raidAggregate;
-        }
-
-        Aggregate(_raidValues, needRaidAccounting, dataPoint, raidAggregate, timeRanges, raidLast, raidDiff, isCrit, isTwincast, isHit);
+        raid.Add(dataPoint, isCrit, isTwincast, isHit);
 
         if (!totalPlayerData.TryGetValue(totalName, out var totalAggregate))
         {
-          totalAggregate = new DataPoint { Name = totalName, PlayerName = playerName };
+          totalAggregate = new ChartSeriesBuilder(totalName, playerName);
           totalPlayerData[totalName] = totalAggregate;
         }
 
-        Aggregate(_playerPetValues, needTotalAccounting, dataPoint, totalAggregate, timeRanges, totalLast, totalDiff, isCrit, isTwincast, isHit);
+        totalAggregate.Add(dataPoint, isCrit, isTwincast, isHit);
 
         if (dataPoint.PlayerName == null)
         {
           if (!playerData.TryGetValue(dataPoint.Name, out var aggregate))
           {
-            aggregate = new DataPoint { Name = dataPoint.Name, PlayerName = dataPoint.Name };
+            aggregate = new ChartSeriesBuilder(dataPoint.Name, dataPoint.Name);
             playerData[dataPoint.Name] = aggregate;
           }
 
-          Aggregate(_playerValues, needPlayerAccounting, dataPoint, aggregate, timeRanges, oneLast, oneDiff, isCrit, isTwincast, isHit);
+          aggregate.Add(dataPoint, isCrit, isTwincast, isHit);
         }
-        else if (dataPoint.PlayerName != null)
+        else
         {
           if (!_hasPets.TryGetValue(totalName, out var value))
           {
@@ -310,108 +266,26 @@ namespace EQLogParser
           value.Add(dataPoint.Name);
           if (!petData.TryGetValue(dataPoint.Name, out var petAggregate))
           {
-            petAggregate = new DataPoint { Name = dataPoint.Name, PlayerName = playerName };
+            petAggregate = new ChartSeriesBuilder(dataPoint.Name, playerName);
             petData[dataPoint.Name] = petAggregate;
           }
 
-          Aggregate(_petValues, needPetAccounting, dataPoint, petAggregate, timeRanges, oneLast, oneDiff, isCrit, isTwincast, isHit);
+          petAggregate.Add(dataPoint, isCrit, isTwincast, isHit);
         }
-
-        lastTimes[dataPoint.Name] = dataPoint.CurrentTime;
-        lastTimes[raidName] = dataPoint.CurrentTime;
-        lastTimes[totalName] = dataPoint.CurrentTime;
-        walked++;
       }
 
-      PerfCounters.Gauge(RecordsId, walked);
-
-      /* The 5 second rolling window is its own phase because it walks every point a second time, and that is a different thing to fix. */
-      trace?.Open(PhaseRolling);
-
-      UpdateRemaining(_raidValues, needRaidAccounting, lastTimes, timeRanges);
-      UpdateRemaining(_playerPetValues, needTotalAccounting, lastTimes, timeRanges);
-      UpdateRemaining(_playerValues, needPlayerAccounting, lastTimes, timeRanges);
-      UpdateRemaining(_petValues, needPetAccounting, lastTimes, timeRanges);
-
-      PopulateRolling(_raidValues);
-      PopulateRolling(_playerPetValues);
-      PopulateRolling(_playerValues);
-      PopulateRolling(_petValues);
-
-      trace?.Close();
-
-      _traceWalked = walked;
+      raid.Finish();
+      if (raid.Points.Count > 0) _raidValues["Raid"] = raid.Points;
+      FinishSeries(totalPlayerData, _playerPetValues);
+      FinishSeries(playerData, _playerValues);
+      FinishSeries(petData, _petValues);
 
       Plot(selected);
     }
 
-    private static void PopulateRolling(Dictionary<string, List<DataPoint>> data)
-    {
-      foreach (var points in data.Values)
-      {
-        var count = points.Count;
-        if (count == 0)
-          continue;
-
-        var left = 0;
-        var windowTotal = 0L;
-
-        for (var right = 0; right < count; right++)
-        {
-          windowTotal += points[right].TotalPerSecond;
-
-          while (left < right && (points[right].CurrentTime - points[left].CurrentTime) > 5)
-          {
-            windowTotal -= points[left].TotalPerSecond;
-            left++;
-          }
-
-          var windowCount = right - left + 1;
-          points[right].RollingTotal = windowTotal;
-          if (windowCount > 0)
-          {
-            points[right].RollingDps = windowTotal / windowCount;
-          }
-        }
-      }
-    }
-
-    /*
-     * A redraw asked for by a dropdown, a top-count change or a player selection has no data event to hide inside, so it opens a pass of its
-     * own. Either way the same phase names are used, which is what makes "the chart is slow" answerable no matter what was just clicked.
-     */
-    private void Plot(List<PlayerStats> selected = null)
-    {
-      var outer = _trace;
-      var owned = outer is null ? UpdateTrace.NewPass() : null;
-      var trace = owned ?? outer;
-
-      _trace = trace;
-      PerfCounters.Note(PlotsId);
-
-      if (owned is null)
-      {
-        _tracePlots++;
-      }
-
-      try
-      {
-        DrawChart(selected, trace);
-      }
-      finally
-      {
-        /* Closing here rather than at the end of the body: a redraw that throws has to stop naming itself in "in progress" like any other. */
-        trace.Close();
-        _trace = outer;
-
-        owned?.Complete(SlowUpdateMs, $"redraw without data event | {_plotLines} lines, {_plotPoints} points");
-      }
-    }
-
-    private void DrawChart(List<PlayerStats> selected, PerfBreakdown.Pass trace)
+    private void Plot(List<PlayerStats> selected)
     {
       _lastSelected = selected;
-      trace?.Open(PhasePick);
 
       Dictionary<string, List<DataPoint>> workingData;
 
@@ -497,40 +371,14 @@ namespace EQLogParser
       topCountList.Visibility = (selected == null || selected.Count == 0) && selectedName != Labels.ByGroupOption
         ? Visibility.Visible : Visibility.Collapsed;
 
-      trace?.Open(PhaseReset);
       Reset();
-      trace?.Close();
 
       titleLabel.Content = label;
 
-      trace?.Open(PhaseSeries);
       var series = BuildCollection(sortedValues);
 
-      /* Handing the control a whole new collection is the one line in this file that is not ours, so it is timed on its own. */
-      trace?.Open(PhaseRefresh);
+      /* Handing the control a whole new collection is the one line in this file that is not ours. */
       sfLineChart.Series = series;
-      trace?.Close();
-
-      WatchRenderGap();
-    }
-
-    /*
-     * Posts a callback at ContextIdle, which sits under WPF's layout and render priorities: the gap between posting it and running it is what
-     * the framework took with the chart we just handed over. Deliberately coarse - it also counts whatever else queued up behind it, and the
-     * beat lines already say how loaded that queue was - which is why it is reported beside our phases instead of inside their sum, and why a
-     * two millisecond refresh next to a 900 ms gap points at the chart control rather than at this file.
-     */
-    private void WatchRenderGap()
-    {
-      if (Dispatcher is not { HasShutdownStarted: false } dispatcher)
-      {
-        return;
-      }
-
-      var posted = Stopwatch.GetTimestamp();
-
-      dispatcher.BeginInvoke(new Action(() => PerfCounters.Record(RenderGapId,
-        (Stopwatch.GetTimestamp() - posted) * 1000d / Stopwatch.Frequency)), DispatcherPriority.ContextIdle);
     }
 
     /// <summary>
@@ -597,10 +445,15 @@ namespace EQLogParser
 
       /* What the control was asked to draw, since line count and point count are what its own work scales with. */
       var points = 0;
+      var rolling = yPath is "RollingDps" or "RollingTotal";
+      var through = _raidValues.TryGetValue("Raid", out var raid) && raid.Count > 0
+        ? raid[^1].CurrentTime : double.NegativeInfinity;
 
       foreach (var value in CollectionsMarshal.AsSpan(sortedValues))
       {
-        points += value.Count;
+        // Rolling-only points show quiet tails through the selected data edge, never through the PC clock.
+        var plotted = rolling ? ChartRollingSeries.Build(value, through) : value;
+        points += plotted.Count;
 
         var name = value.First().Name;
         name = ((_currentViewOption == Labels.PetPlayerOption) && !_hasPets.ContainsKey(name)) ? name.Split(' ')[0] : name;
@@ -609,8 +462,16 @@ namespace EQLogParser
           Label = name,
           XBindingPath = "DateTime",
           YBindingPath = yPath,
-          ItemsSource = value,
+          ItemsSource = plotted,
           ShowTooltip = false,
+          /*
+           * Nobody ever asked for a tween, and the default one is not free: during a live tail the chart's own data pass measured 2-6 ms
+           * while the framework took **404-1,029 ms** (avg 427) with what it was handed, 3.6 times a second — a gap posted at ContextIdle is
+           * the UI thread being busy (field log 2026-10-08: about one freeze per second, worst 547 ms, for a plot of 5 lines and 137 points).
+           * Series are rebuilt on every update here, so the animation was replayed from scratch
+           * each time. A chart whose numbers move is the one thing you do NOT want sliding into place twice a second.
+           */
+          EnableAnimation = false,
         };
 
         collection.Add(series);
@@ -618,8 +479,6 @@ namespace EQLogParser
 
       _plotLines = collection.Count;
       _plotPoints = points;
-      PerfCounters.Gauge(LinesId, _plotLines);
-      PerfCounters.Gauge(PointsId, _plotPoints);
 
       return collection;
     }
@@ -768,138 +627,13 @@ namespace EQLogParser
       }
     }
 
-    /*
-     * lastTime and diff arrive as arguments instead of being looked up from dictionaries by aggregate.Name: the caller knows the name it is
-     * folding this record into and has already read both, so looking them up again here only cost hashing. isCrit, isTwincast and isHit arrive
-     * the same way - one test per record rather than one per series. Same values in, same values out; see DesignNotes for what it measured.
-     */
-    private static void Aggregate(Dictionary<string, List<DataPoint>> theValues,
-      Dictionary<string, DataPoint> needAccounting, DataPoint dataPoint, DataPoint aggregate,
-      Dictionary<string, TimeRange> timeRanges, double lastTime, double diff, bool isCrit, bool isTwincast, bool isHit)
+    private static void FinishSeries(Dictionary<string, ChartSeriesBuilder> builders,
+      Dictionary<string, List<DataPoint>> values)
     {
-      if (!timeRanges.TryGetValue(aggregate.Name, out var value))
+      foreach (var (name, builder) in builders)
       {
-        value = new TimeRange(new TimeSegment(dataPoint.CurrentTime, dataPoint.CurrentTime));
-        timeRanges[aggregate.Name] = value;
-      }
-
-      if (diff > FightManager.FightTimeout)
-      {
-        value.Add(new TimeSegment(dataPoint.CurrentTime, dataPoint.CurrentTime));
-        Insert(aggregate, theValues, timeRanges);
-        aggregate.CritsPerSecond = 0;
-        aggregate.TcPerSecond = 0;
-        aggregate.AttemptsPerSecond = 0;
-        aggregate.HitsPerSecond = 0;
-        aggregate.TotalPerSecond = 0;
-
-        // is this good? i don't know
-        // trying to insert null for time not seen
-        var noData = new DataPoint
-        {
-          Name = aggregate.Name,
-          PlayerName = aggregate.PlayerName,
-          CurrentTime = lastTime + 6
-        };
-
-        Insert(noData, theValues, timeRanges);
-        noData.CurrentTime = dataPoint.CurrentTime - 6;
-        Insert(noData, theValues, timeRanges);
-      }
-      else if (diff >= 1)
-      {
-        timeRanges[aggregate.Name].Add(new TimeSegment(aggregate.CurrentTime, dataPoint.CurrentTime));
-        Insert(aggregate, theValues, timeRanges);
-        aggregate.CritsPerSecond = 0;
-        aggregate.TcPerSecond = 0;
-        aggregate.AttemptsPerSecond = 0;
-        aggregate.HitsPerSecond = 0;
-        aggregate.TotalPerSecond = 0;
-      }
-      else
-      {
-        needAccounting[aggregate.Name] = aggregate;
-      }
-
-      aggregate.CurrentTime = dataPoint.CurrentTime;
-      aggregate.CritsPerSecond += isCrit ? (uint)1 : 0;
-      aggregate.TcPerSecond += isTwincast ? (uint)1 : 0;
-      aggregate.AttemptsPerSecond += 1;
-      aggregate.HitsPerSecond += isHit ? 1 : 0;
-      aggregate.TotalPerSecond += dataPoint.Total;
-      aggregate.Total += dataPoint.Total;
-      aggregate.FightTotal += dataPoint.Total;
-      aggregate.FightHits += 1;
-      aggregate.FightCritHits += isCrit ? (uint)1 : 0;
-      aggregate.FightTcHits += isTwincast ? (uint)1 : 0;
-    }
-
-    private static void UpdateRemaining(Dictionary<string, List<DataPoint>> chartValues, Dictionary<string, DataPoint> needAccounting,
-      Dictionary<string, double> lastTimes, Dictionary<string, TimeRange> timeRanges)
-    {
-      foreach (var remaining in needAccounting.Values)
-      {
-        var lastTime = lastTimes[remaining.Name];
-        var lastSegment = timeRanges[remaining.Name].TimeSegments.Last();
-        timeRanges[remaining.Name].Add(new TimeSegment(lastSegment.BeginTime, lastTime));
-        remaining.CurrentTime = lastTime;
-        Insert(remaining, chartValues, timeRanges);
-      }
-
-      needAccounting.Clear();
-    }
-
-    private static void Insert(DataPoint aggregate, Dictionary<string, List<DataPoint>> chartValues,
-      Dictionary<string, TimeRange> timeRanges)
-    {
-      var newEntry = new DataPoint
-      {
-        Name = aggregate.Name,
-        PlayerName = aggregate.PlayerName,
-        CurrentTime = aggregate.CurrentTime,
-        Total = aggregate.Total,
-        FightTotal = aggregate.FightTotal,
-        FightHits = aggregate.FightHits,
-        FightCritHits = aggregate.FightCritHits,
-        FightTcHits = aggregate.FightTcHits,
-        CritsPerSecond = aggregate.CritsPerSecond,
-        TcPerSecond = aggregate.TcPerSecond,
-        AttemptsPerSecond = aggregate.AttemptsPerSecond,
-        HitsPerSecond = aggregate.HitsPerSecond,
-        TotalPerSecond = aggregate.TotalPerSecond,
-        DateTime = DateUtil.FromDotNetSeconds(aggregate.CurrentTime)
-      };
-
-      var totalSeconds = timeRanges[aggregate.Name].GetTotal();
-      newEntry.ValuePerSecond = (long)Math.Round(aggregate.FightTotal / totalSeconds, 2);
-
-      if (aggregate.FightHits > 0)
-      {
-        newEntry.Avg = (long)Math.Round(Convert.ToDecimal(aggregate.FightTotal) / aggregate.FightHits, 2);
-        newEntry.CritRate = Math.Round(Convert.ToDouble(aggregate.FightCritHits) / aggregate.FightHits * 100, 2);
-        newEntry.TcRate = Math.Round(Convert.ToDouble(aggregate.FightTcHits) / aggregate.FightHits * 100, 2);
-      }
-
-      if (!chartValues.TryGetValue(aggregate.Name, out var playerValues))
-      {
-        playerValues = [];
-        chartValues[aggregate.Name] = playerValues;
-      }
-
-      if (playerValues.Count != 0 && playerValues.LastOrDefault() is { } test)
-      {
-        if (test.CurrentTime.Equals(newEntry.CurrentTime))
-        {
-          playerValues[^1] = newEntry;
-        }
-        else if (newEntry.CurrentTime > test.CurrentTime)
-        {
-          playerValues.Add(newEntry);
-        }
-      }
-      else
-      {
-        playerValues.Add(newEntry);
+        builder.Finish();
+        values[name] = builder.Points;
       }
     }
   }

@@ -1,0 +1,278 @@
+<UserControl x:Class="EQLogParser.NamesTable"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:fa="http://schemas.fontawesome.com/icons/"
+             xmlns:local="clr-namespace:EQLogParser"
+             xmlns:syncfusion="http://schemas.syncfusion.com/wpf"
+             mc:Ignorable="d"
+             d:DesignHeight="450" d:DesignWidth="900">
+  <!-- Paging needs a whole-census count and visibility dials above the page. See docs/DesignNotes.md: Identity Table paging. -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+    </Grid.RowDefinitions>
+
+    <Grid.Resources>
+      <!-- Hidden rather than Collapsed: a row that offers no pencil still reserves its width, so the words in the Type
+           and Class columns line up whether or not this row can be overruled. See PlaceholderVisibilityConverter. -->
+      <local:PlaceholderVisibilityConverter x:Key="PlaceholderVisibilityConverter" />
+      <BooleanToVisibilityConverter x:Key="BoolToVis" />
+
+      <!-- The same checkbox-in-a-combobox idiom EventViewer and the breakdown panes use for their multi-selects: a row of
+           CheckBox + word in the drop-down, the SelectedText of the picked row in the closed box. -->
+      <local:ComboBoxItemTemplateSelector x:Key="ComboBoxSelector" />
+    </Grid.Resources>
+
+    <!--
+      The strip: the count on the left and the two dials on the right. The count names the RANGE the reader is looking at plus
+      the size of the answer — "Showing 2,001 to 3,000 of 12,406 Identities", and "… of 37 Identities, 12,406 total" when a dial
+      narrows it — because a paged grid cannot answer "how much is there" on its own. The last number is the one that matters when
+      a dial narrows: an operator who filtered down to nothing needs to know the capture still has the name, not that the page is
+      empty. Page-level position lives beside the arrows instead (see the pager row).
+
+      The dials are VISIBILITY only (the plan's words): they decide which rows a page shows, never which names exist, and
+      they cost the index one filter pass per change — the census's own order and every claim behind the rows are untouched.
+    -->
+    <Grid Grid.Row="0">
+      <Label x:Name="titleCount" Style="{StaticResource EQTitleStyle}" VerticalAlignment="Center"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+        <!--
+          The type dial: the closed vocabulary of kinds (IdentityVocabulary.TypeOptions — Player, Pet, Mercenary, NPC, Spell),
+          one checkbox row each, all checked at birth. A click on a row toggles it; closing the list applies the change if any.
+          The closed box reads what was picked last ("All Types" when nothing was narrowed), and the count beside it says how
+          many rows that means — the two numbers together are the whole answer to "why is my name not here".
+        -->
+        <ComboBox x:Name="typeFilterBox" Width="150" Margin="0,0,8,2" IsTextSearchEnabled="False"
+                  DropDownClosed="TypeFilterDropDownClosed" ItemTemplateSelector="{StaticResource ComboBoxSelector}" />
+        <!-- The name dial: the app's one filter idiom (UiElementUtil.SetWatermark, like every filter box in the app).
+             Matching is case-insensitive "contains", and a pause of typing is what rebuilds — not a keystroke. -->
+        <TextBox x:Name="nameSearchBox" Margin="0,0,8,2" Width="170"
+                 TextChanged="NameSearchBoxTextChanged" PreviewKeyDown="NameSearchBoxPreviewKeyDown" />
+      </StackPanel>
+    </Grid>
+
+    <!-- Sibling controls: on-demand slices feed PagedSource; the binding follows that view through template initialization.
+         PageCount and cache invalidation are explicit. Source is never assigned in on-demand mode.
+
+         The arrows are Syncfusion's own (DisplayMode=PreviousNext) — nothing here draws them. What the vendor does NOT say is
+         how many pages there are or which one is showing, so `pagerInfo` sits at the end of the same row and says exactly that
+         ("Page 3 of 14"); it refreshes on PageIndexChanged as well as on publish, because the arrows move the pager without
+         asking this pane first. Docked Right rather than inside the pager's template: the vendor centres its buttons, and
+         retemplating a vendored control to add one TextBlock is a maintenance debt this pane does not need. -->
+    <Grid Grid.Row="1">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <DockPanel Grid.Row="1" LastChildFill="True">
+        <TextBlock x:Name="pagerInfo" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="8,0,6,2"
+                   Foreground="{DynamicResource ContentForegroundAlt}" />
+        <syncfusion:SfDataPager x:Name="idPager"
+                                DisplayMode="PreviousNext"
+                                UseOnDemandPaging="True"
+                                PageIndexChanged="PagerPageIndexChanged"
+                                OnDemandLoading="PagerOnDemandLoading" />
+      </DockPanel>
+      <syncfusion:SfDataGrid x:Name="namesGrid" Grid.Row="0"
+                             ItemsSource="{Binding ElementName=idPager, Path=PagedSource}"
+                             AllowResizingColumns="True"
+                             AllowSorting="True"
+                             AutoGenerateColumns="False"
+                             CurrentCellBorderThickness="0"
+                             CanMaintainScrollPosition="True"
+                             LiveDataUpdateMode="AllowDataShaping"
+                             FrozenColumnCount="1"
+                             GridLinesVisibility="Both"
+                             HeaderRowHeight="{DynamicResource EQTableHeaderRowHeight}"
+                             IsReadOnly="True"
+                             RowHeight="{DynamicResource EQTableRowHeight}"
+                             GridCopyOption="CopyData,IncludeHeaders,IncludeFormat"
+                             SelectionMode="Extended"
+                             ShowRowHeader="False">
+        <syncfusion:SfDataGrid.SortColumnDescriptions>
+          <!--
+            What the list opens in: names ascending. The census's own order (raid-side first, then busiest) rearranged rows
+            underneath whoever was reading and looking for one name meant scanning a shuffled list; sorting by hand is the whole
+            point of a 4,000 row table.
+
+            A header click replaces this, and the pane keeps BOTH in step: the pane rebuilds its published list in the clicked
+            order (IdentityRowOrder is the comparison, NamesTable.RequestViewRebuild is the door). Custom comparers make the
+            vendor's page-local sort identical to the global order, including tie breaks. This markup is the default; after
+            that the grid's descriptor is the truth and this pane mirrors it.
+          -->
+          <syncfusion:SortColumnDescription ColumnName="Name" SortDirection="Ascending"/>
+        </syncfusion:SfDataGrid.SortColumnDescriptions>
+        <!--
+          No context menu. Every verdict a right-click used to offer is now the pencil in the Type cell (the same verb,
+          the same file), so the menu was a second door to the same room - and a hidden one, since nothing on the row
+          hinted at it. Taking a claim back lives in the Name cell's history icon.
+        -->
+        <!--
+          Widths are pixels, not grid stars: SfDataGrid's Width is a double, so "1.6*" throws while the column is being
+          created and takes the whole window (and the app, which docks it at startup) down with a XamlParseException that
+          points at a line of markup and never says what it disliked. The numbers below are only the FIRST paint: the pane
+          sizes these from the same theme-scaled variables every other table reads (ApplyColumnWidths, re-run when the
+          theme changes), because ThemeConfig cannot answer anything until after this markup has been loaded.
+
+          Five columns in a fixed order — Name, Type, Class, Owner, Why: the cells you can edit sit together right after the name,
+          and WHY is the read-only explanation, so it goes last instead of between the things you click.
+
+          What this window used to carry and still does not: Damage/Healing belong on a damage board, not on an identity list; Notes
+          held sentences that were mostly empty and, where they were not, are now the WHY cell's tooltip — see ProvenanceFor. Owner
+          came BACK on 2026-10-09 (see the column below), and the Pet Owners window it was deferred to is gone with its file frozen.
+        -->
+        <syncfusion:SfDataGrid.Columns>
+          <!--
+            Name, with the pane's one button — the history icon, Solid_History (2026-11; it was Solid_Calculator until then, which is the
+            same glyph the four summary panes use for their OPTIONS button, so this window's only verb shared a picture with an unrelated
+            verb in four other windows). It is where the take-back lives now that it stopped being a dropdown entry: a list of ANSWERS should
+            not carry a verb whose honest outcome is often an identical cell, and an operator who cannot see the control cannot call it dead.
+            Clicking forgets every stored belief about this name — override, ledger row, registry claims, and the stored fallback class (this
+            capture's own cast-learned windows stay — kind is static, class is live evidence) — and lets this capture's own lines answer again
+            (ClassificationCommands.Recalculate). The glyph is a clock whose arrow runs back because that is the verb: back to what THIS log
+            says. The word under it reads "Recalculating…" until the pass that answers the click has landed and been shown, and a name this
+            capture never mentions keeps its row afterwards — reading Unknown (TakenBackNames) rather than vanishing.
+          -->
+          <syncfusion:GridTemplateColumn HeaderText="Name" MappingName="Name" Width="190">
+            <syncfusion:GridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Grid>
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                  <fa:ImageAwesome Margin="8,1,4,0" Style="{StaticResource EQIconStyle}" Icon="Solid_History" Cursor="Hand"
+                                   MouseLeftButtonUp="RecalcMouseLeftButtonUp"
+                                   ToolTip="Re-calculate type, class, and ownership based solely on the current log file"/>
+                    <TextBlock VerticalAlignment="Center" Text="{Binding DisplayText}"/>
+                  </StackPanel>
+                </Grid>
+              </DataTemplate>
+            </syncfusion:GridTemplateColumn.CellTemplate>
+          </syncfusion:GridTemplateColumn>
+
+          <!--
+            Type: the verdict word and the pencil that overrules it. The pencil swaps THIS CELL to a ComboBox (in the cell, not floating
+            over it — see the in-cell editor note in NamesTable.xaml.cs) and opens its list; picking writes. One dropdown instead of five menu items means the whole vocabulary of KINDS is visible at once. The take-back
+            is not in that list (2026-11) - it is the history icon beside the name, where a click can be seen.
+          -->
+          <syncfusion:GridTemplateColumn HeaderText="Type" MappingName="Type" Width="90">
+            <syncfusion:GridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Grid>
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                  <!--
+                    No pencil where the answer is forced: a summon whose own spelling carries its owner (`Tuona`s ward`) and
+                    a spell effect (its Type reads "Spell") each have exactly one right Type, and offering three wrong ones beside it is an
+                    invitation to break a row nobody can put back. NameRow.Overrulable decides; see CanOverrule.
+
+                    The space is taken either way: PlaceholderVisibilityConverter answers HIDDEN, not Collapsed, so a row with no pencil still reserves
+                    the icon's width and every word in this column starts at the same pixel (ARowWithoutAPencilStillPaysForOne).
+                  -->
+                  <fa:ImageAwesome Margin="8,1,4,0" Style="{StaticResource EQIconStyle}" Icon="Regular_Edit" Cursor="Hand"
+                                   Visibility="{Binding Overrulable, Converter={StaticResource PlaceholderVisibilityConverter}}"
+                                   MouseLeftButtonUp="TypeEditMouseLeftButtonUp" ToolTip="Choose type"/>
+                  <TextBlock VerticalAlignment="Center" Text="{Binding Type}"/>
+                </StackPanel>
+                  <ComboBox HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                            Visibility="{Binding IsTypeEditing, Converter={StaticResource BoolToVis}}"
+                            ItemsSource="{Binding EditorItems}"
+                            Style="{DynamicResource EQComboBoxStyle}"
+                            IsTextSearchEnabled="False"
+                            IsVisibleChanged="CellEditorVisibilityChanged"
+                            DropDownClosed="CellEditorDropDownClosed"
+                            LostKeyboardFocus="CellEditorLostFocus"
+                            SelectionChanged="TypeCellEditorSelectionChanged" />
+                </Grid>
+              </DataTemplate>
+            </syncfusion:GridTemplateColumn.CellTemplate>
+          </syncfusion:GridTemplateColumn>
+          <!--
+            Class, with the same pencil as Type - but only on a row where choosing a class MEANS something. Setting one
+            writes players.txt (SetDefaultPlayerClass verifies the name as a player), so an NPC row gets no icon: typing a
+            mob into the roster is exactly the pollution this window exists to catch. Nor does a Pet or Merc row get one -
+            nothing persists mercenaries, and a pet's class belongs to nobody's roster. A name the rules have not placed
+            declares itself with Type first; the pencil arrives as soon as the row reads Player (NameRow.ClassEditable).
+
+            It sits BEFORE Why: the columns you can edit stay together right after the Name, and the read-only sentence that explains a verdict goes
+            last rather than between two things you click.
+          -->
+          <syncfusion:GridTemplateColumn HeaderText="Class" MappingName="PlayerClass" Width="100">
+            <syncfusion:GridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Grid>
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                  <fa:ImageAwesome Margin="8,1,4,0" Style="{StaticResource EQIconStyle}" Icon="Regular_Edit" Cursor="Hand"
+                                   Visibility="{Binding ClassEditable, Converter={StaticResource PlaceholderVisibilityConverter}}"
+                                   MouseLeftButtonUp="ClassEditMouseLeftButtonUp" ToolTip="Choose class"/>
+                    <TextBlock VerticalAlignment="Center" Text="{Binding PlayerClass}"/>
+                  </StackPanel>
+                  <ComboBox HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                            Visibility="{Binding IsClassEditing, Converter={StaticResource BoolToVis}}"
+                            ItemsSource="{Binding EditorItems}"
+                            Style="{DynamicResource EQComboBoxStyle}"
+                            IsTextSearchEnabled="False"
+                            IsVisibleChanged="CellEditorVisibilityChanged"
+                            DropDownClosed="CellEditorDropDownClosed"
+                            LostKeyboardFocus="CellEditorLostFocus"
+                            SelectionChanged="ClassCellEditorSelectionChanged" />
+                </Grid>
+              </DataTemplate>
+            </syncfusion:GridTemplateColumn.CellTemplate>
+          </syncfusion:GridTemplateColumn>
+          <!--
+            Owner, and the same pencil again — but only on a row that READS Pet (NameRow.OwnerEditable → PetOwnership.CanEditOwner).
+            This column came back on 2026-10-09: it used to be absent because "Pet Owners window lists the same pairs", and that
+            reasoning died with the window's write side — petmapping.txt is frozen (docs/DesignNotes.md → "petmapping.txt is a feed now"),
+            so an identity list that could neither show nor correct a summon's owner left no door at all except a file the app no longer reads.
+
+            Three things this cell says, and one it never says. It shows WHO the summon belongs to; the pencil's list holds VALID OWNERS
+            ONLY (2026-11 — the old trailing "No Owner" entry wrote a narrow forget while a wider take-back sat in another column, so it is
+            gone: taking an owner back means taking everything back, and that is one click on the history icon beside the name); a row whose
+            answer is nobody opens the list blank. What never appears here is the old placeholder wording: rows written before the change
+            hold "Unknown Pet Owner", and `PetOwnership.DisplayOf` answers "No Owner" for that, for the new word, and for no mapping at all —
+            an empty cell reads as a classifier bug, while "nobody said whose" is a real answer.
+          -->
+          <syncfusion:GridTemplateColumn HeaderText="Owner" MappingName="Owner" Width="130">
+            <syncfusion:GridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Grid>
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                  <fa:ImageAwesome Margin="8,1,4,0" Style="{StaticResource EQIconStyle}" Icon="Regular_Edit" Cursor="Hand"
+                                   Visibility="{Binding OwnerEditable, Converter={StaticResource PlaceholderVisibilityConverter}}"
+                                   MouseLeftButtonUp="OwnerEditMouseLeftButtonUp" ToolTip="Choose Pet Owner"/>
+                    <TextBlock VerticalAlignment="Center" Text="{Binding Owner}"/>
+                  </StackPanel>
+                  <ComboBox HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                            Visibility="{Binding IsOwnerEditing, Converter={StaticResource BoolToVis}}"
+                            ItemsSource="{Binding EditorItems}"
+                            Style="{DynamicResource EQComboBoxStyle}"
+                            IsTextSearchEnabled="False"
+                            IsVisibleChanged="CellEditorVisibilityChanged"
+                            DropDownClosed="CellEditorDropDownClosed"
+                            LostKeyboardFocus="CellEditorLostFocus"
+                            SelectionChanged="OwnerCellEditorSelectionChanged" />
+                </Grid>
+              </DataTemplate>
+            </syncfusion:GridTemplateColumn.CellTemplate>
+          </syncfusion:GridTemplateColumn>
+          <!--
+            The whole point of the window: which rule read what, in TWO WORDS ("Who", "Chat", "Cast", "Healed", "Owner in
+            Name" - see WhyWord), with the details demoted to the tooltip. It used to print the rule code ("R15-healed") at
+            256 px - wider than the Class column and part of 771 px of fixed startup pixels across the four - to read a
+            string nobody could decode without the source open. Then it carried " (earlier)" on every remembered verdict,
+            which paid width for something only a hover needs; the cell is bare now and the tooltip ends in "in previous log".
+          -->
+          <syncfusion:GridTemplateColumn HeaderText="Why" MappingName="Why" Width="110">
+            <syncfusion:GridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding Why}" FontSize="{DynamicResource EQContentSize}" VerticalAlignment="Center"
+                           ToolTip="{Binding Provenance}"/>
+              </DataTemplate>
+            </syncfusion:GridTemplateColumn.CellTemplate>
+          </syncfusion:GridTemplateColumn>
+        </syncfusion:SfDataGrid.Columns>
+      </syncfusion:SfDataGrid>
+    </Grid>
+  </Grid>
+</UserControl>

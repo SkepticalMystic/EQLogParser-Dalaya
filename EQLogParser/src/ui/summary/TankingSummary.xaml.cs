@@ -22,34 +22,21 @@ namespace EQLogParser
     private bool _currentPetValue;
     private int _currentGroupCount;
     private readonly DispatcherTimer _selectionTimer;
-    private readonly TankingStatsBuilder _tankingStatsBuilder;
-    private readonly HealingStatsBuilder _healingStatsBuilder;
-    private readonly ITankingSummaryHost _host;
+
+    /*
+     * "Calculating Tanking DPS..." and the emptied grid, shown only if the build is still running when a short delay expires -- see
+     * DeferredBusyState. Cancelling happens for every event type this pane listens to, including the healing pass that repaints it afterwards.
+     */
+    private readonly DeferredBusyState _busyState = new();
     private bool _ready;
 
-    // XAML requires a public parameterless ctor. The main Tanking Summary tab instantiates
-    // the control via XAML and gets the live singletons + MainActions forwarding. Other hosts
-    // (e.g. the Raid Damage window's Tanking tab) construct directly via the injected overload
-    // so the two views can't stomp on each other's state or events. HealingStatsBuilder is
-    // threaded through because the tanking view overlays received-healing onto each tank's
-    // stats via HealingStatsBuilder.PopulateHealing — for an embedded raid-damage tanking
-    // tab to show that overlay correctly, it must call the isolated context's healing manager.
-    public TankingSummary() : this(TankingStatsBuilder.Instance, HealingStatsBuilder.Instance, new MainActionsTankingHost(), null) { }
-
-    internal TankingSummary(TankingStatsBuilder tankingStatsManager, HealingStatsBuilder healingStatsManager, ITankingSummaryHost host, string columnPersistenceKey)
+    public TankingSummary()
     {
-      _tankingStatsBuilder = tankingStatsManager;
-      _healingStatsBuilder = healingStatsManager;
-      _host = host;
       InitializeComponent();
+      SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
 
-      // Override the XAML default Tag="TankingSummaryColumns" so multiple TankingSummary
-      // instances (main tab + embedded raid-damage view) persist column visibility under
-      // separate ConfigUtil keys and don't overwrite each other on save.
-      if (!string.IsNullOrEmpty(columnPersistenceKey))
-      {
-        selectedColumns.Tag = columnPersistenceKey;
-      }
+      // One builder for the four identity words, shared with the other summaries and the fight list (IdentityVerdictMenu).
+      IdentityVerdictMenu.Populate(menuItemSetKind, ApplyVerdict);
 
       // if pets are shown
       showPets.IsChecked = _currentPetValue = ConfigUtil.IfSet("TankingSummaryShowPets", true);
@@ -95,7 +82,7 @@ namespace EQLogParser
         else if (prog.Icon == EFontAwesomeIcon.Solid_HourglassEnd)
         {
           prog.Visibility = Visibility.Hidden;
-          EventsTankingSummaryOptionsChanged();
+          EventsTankingSummaryOptionsChanged("hourglass after time change");
           _selectionTimer.Stop();
         }
       };
@@ -144,19 +131,12 @@ namespace EQLogParser
             (dataGrid.SelectedItem as PlayerStats)?.MoreStats != null;
           menuItemShowDefensiveTimeline.IsEnabled = dataGrid.SelectedItems.Count is 1 or 2 && _currentGroupCount == 1;
 
-          // default before making check
           menuItemShowDeathLog.IsEnabled = false;
-          menuItemSetPlayerClass.IsEnabled = false;
-          menuItemSetAsPet.IsEnabled = false;
-          menuItemSetAsPlayer.IsEnabled = false;
+          // The two Assign items and the Set cascade are NOT reset here: UpdateDataGridMenuItems' last block enables them from the
+          // selection (exactly one row, or they grey out — IdentityVerdictMenu.Present).
 
           if (dataGrid.SelectedItem is PlayerStats playerStats && dataGrid.SelectedItems.Count == 1)
           {
-            menuItemSetPlayerClass.IsEnabled = PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName);
-            menuItemSetAsPet.IsEnabled = playerStats.OrigName != Labels.Unk && playerStats.OrigName != Labels.Rs &&
-            !PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName) && !PlayerRegistry.Instance.IsMerc(playerStats.OrigName);
-            menuItemSetAsPlayer.IsEnabled = !PlayerRegistry.Instance.IsVerifiedPlayer(playerStats.OrigName) &&
-            PlayerRegistry.IsPossiblePlayerName(playerStats.OrigName);
             selectedName = playerStats.OrigName;
             menuItemShowDeathLog.IsEnabled = !string.IsNullOrEmpty(playerStats.Special) && playerStats.Special.Contains('X');
           }
@@ -169,19 +149,24 @@ namespace EQLogParser
         else
         {
           menuItemShowHealingBreakdown.IsEnabled = menuItemShowTankingBreakdown.IsEnabled =
-          menuItemShowTankingLog.IsEnabled = menuItemSetAsPet.IsEnabled = menuItemSetAsPlayer.IsEnabled = menuItemShowSpellCounts.IsEnabled = copyTankingParseToEQClick.IsEnabled =
+          menuItemShowTankingLog.IsEnabled = menuItemShowSpellCounts.IsEnabled = copyTankingParseToEQClick.IsEnabled =
           copyOptions.IsEnabled = copyReceivedHealingParseToEQClick.IsEnabled = menuItemShowSpellCasts.IsEnabled = menuItemShowHitFreq.IsEnabled =
-          menuItemSetPlayerClass.IsEnabled = menuItemShowDefensiveTimeline.IsEnabled = false;
+          menuItemShowDefensiveTimeline.IsEnabled = false;
         }
 
         menuItemSetAsPet.Header = $"Assign {selectedName} as Pet of";
-        menuItemSetAsPlayer.Header = $"Set {selectedName} as Verified Player";
         menuItemSetPlayerClass.Header = $"Assign Default Class for {selectedName}";
+
+        // Exactly one selected row, or these verbs sleep (IdentityVerdictMenu.Present). The two Assign items follow the same law —
+        // "whose pet is this" is as much a one-name judgement as "what is this".
+        var verdictName = SelectedVerdictName();
+        menuItemSetAsPet.IsEnabled = menuItemSetPlayerClass.IsEnabled = verdictName != null;
+        IdentityVerdictMenu.Present(menuItemSetKind, verdictName);
       });
     }
 
-    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEqClick(Labels.TankParse);
-    private void CopyReceivedHealingToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEqClick(Labels.ReceivedHealParse);
+    private void CopyToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.TankParse);
+    private void CopyReceivedHealingToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.ReceivedHealParse);
     private void DataGridSelectionChanged(object sender, GridSelectionChangedEventArgs e) => DataGridSelectionChanged();
 
     private void CreatePetOwnerMenu()
@@ -189,7 +174,8 @@ namespace EQLogParser
       menuItemPetOptions.Children.Clear();
       if (CurrentStats != null)
       {
-        foreach (var stats in CurrentStats.StatsList.Where(stats => PlayerRegistry.Instance.IsVerifiedPlayer(stats.OrigName)).OrderBy(stats => stats.OrigName))
+        // The owner list is the same question as the menu above, so it cannot offer somebody the menu refused.
+        foreach (var stats in CurrentStats.StatsList.Where(stats => IdentityLookup.IsOneOfUs(stats.OrigName)).OrderBy(stats => stats.OrigName))
         {
           var item = new MenuItem { IsEnabled = true, Header = stats.OrigName };
           item.Click += AssignOwnerClick;
@@ -202,19 +188,27 @@ namespace EQLogParser
     {
       if (dataGrid.SelectedItem is PlayerStats stats && sender is MenuItem { Header: string header })
       {
-        PlayerRegistry.Instance.AddPetToPlayer(stats.OrigName, header);
-        PlayerRegistry.Instance.AddVerifiedPet(stats.OrigName);
+        PetAssignment.Assign(stats.OrigName, header);
       }
     }
 
-    private void SetAsPlayerClick(object sender, RoutedEventArgs e)
-    {
-      if (dataGrid.SelectedItem is PlayerStats stats)
-      {
-        var name = stats.OrigName;
-        PlayerRegistry.Instance.AddVerifiedPlayer(name, DateUtil.ToDotNetSeconds(DateTime.Now));
-      }
-    }
+    /*
+     * The ONE name the identity verbs act on: exactly one selected player row (group headers select nothing), otherwise null — which is what
+     * greys the menu. Refusing a multi-selection is the operator's rule, not a missing feature: a verdict re-routes sides, rows and +Pets
+     * folding for every name it covers, so a ctrl-click block would rewrite routing across rows nobody inspected — and there is no undo,
+     * identity-overrides.txt keeps only the latest word. No batch path is kept "for later" either: an unreachable one drifts into reachable.
+     */
+    private string SelectedVerdictName()
+      => dataGrid.SelectedItems.Count == 1 && dataGrid.SelectedItem is PlayerStats stats && stats is not GroupEntry && !string.IsNullOrEmpty(stats.OrigName)
+        ? stats.OrigName
+        : null;
+
+    /*
+     * The cascade's four picks (greyed unless exactly one row is selected). Written to identity-overrides.txt + the ledger row dropped, then
+     * re-derived (IdentityVerdictMenu.Write): a verdict is a new READING of the facts, so the grid repaints from the next pass rather than
+     * being patched here.
+     */
+    private void ApplyVerdict(IdentityKind kind) => IdentityVerdictMenu.Write(SelectedVerdictName(), kind);
 
     private void DataGridCopyContent(object sender, GridCopyPasteEventArgs e)
     {
@@ -269,8 +263,18 @@ namespace EQLogParser
       }
     }
 
-    private void EventsClearedActiveData(bool cleared) => ClearData();
+    private void EventsClearedActiveData(bool cleared)
+    {
+      _busyState.Cancel();   // a cleared capture has no build left to announce
+      ClearData();
+    }
 
+    /*
+     * "No board" is NULL, never an empty list — one rule across all three summary panes (see DamageSummary.ClearData for the
+     * reasoning and the field report behind it). A placeholder collection reads as data to this pane's own guards while showing nothing.
+     */
+    // An empty collection, not null: null is the grid's word for "data has not arrived", and it answers that with a centered spinner.
+    // See SummaryTable.ShowNoResults; this pane's guards ask CurrentStats, so nothing reads the widget for an answer.
     private void ClearData()
     {
       CurrentStats = null;
@@ -280,13 +284,16 @@ namespace EQLogParser
 
     private void EventsGenerationStatus(StatsGenerationEvent e)
     {
-      Dispatcher.InvokeAsync(() =>
+      DispatchGenerationStatus(e, () =>
       {
+        // Any state of a build ends the promise made by the one before it; STARTED makes a new one, on its own delay.
+        _busyState.Cancel();
+
         if (e.Type == Labels.HealParse && e.State == "COMPLETED")
         {
           if (CurrentStats != null)
           {
-            _healingStatsBuilder.PopulateHealing(CurrentStats);
+            HealingStatsBuilder.Instance.PopulateHealing(CurrentStats);
             dataGrid.SelectedItems.Clear();
             dataGrid.View?.RefreshFilter();
 
@@ -305,8 +312,8 @@ namespace EQLogParser
           switch (e.State)
           {
             case "STARTED":
-              title.Content = "Calculating Tanking DPS...";
-              dataGrid.ItemsSource = NoResultsList;
+              // Title only: a rebuild keeps the previous board on screen (see DamageSummary.EventsGenerationStatus).
+              _busyState.Arm(() => title.Content = "Calculating Tanking DPS...", "tanking");
               break;
             case "COMPLETED":
               CurrentStats = e.CombinedStats;
@@ -333,7 +340,7 @@ namespace EQLogParser
                 minTimeChooser.Value = Convert.ToInt64(CurrentStats.RaidStats.MinTime);
 
                 title.Content = CurrentStats.FullTitle;
-                isHealingLimited = _healingStatsBuilder.PopulateHealing(CurrentStats);
+                isHealingLimited = HealingStatsBuilder.Instance.PopulateHealing(CurrentStats);
                 dataGrid.ItemsSource = CurrentStats.StatsList;
               }
 
@@ -348,6 +355,10 @@ namespace EQLogParser
             case "NONPC":
             case "NODATA":
               CurrentStats = null;
+              // Empty answers clear the grid: see DamageSummary's NONPC/NODATA branch. A shift-click that
+              // removes the last selected fight announced zero fights and left the previous rows on screen — and they clear to an
+              // empty COLLECTION, not null, which the grid renders as a spinner over an answer that already arrived.
+              dataGrid.ItemsSource = NoResultsList;
               maxTimeChooser.MaxValue = 0;
               minTimeChooser.MaxValue = 0;
               title.Content = e.State == "NONPC" ? Labels.NoNpcs : Labels.NoData;
@@ -378,7 +389,7 @@ namespace EQLogParser
             className = playerStats.ClassName;
           }
 
-          var isPet = PlayerRegistry.Instance.IsVerifiedPet(name);
+          var isPet = IdentityLookup.IsPet(name);
           if (isPet && _currentPetValue is false)
           {
             return false;
@@ -396,9 +407,11 @@ namespace EQLogParser
       }
     }
 
+    // Re-slicing needs a board, so the question is asked of the answer (`CurrentStats`) rather than of the grid — an empty
+    // placeholder used to satisfy `ItemsSource != null` and light the hourglass over nothing. See DamageSummary.TimeChanged.
     private void TimeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-      if (dataGrid.ItemsSource != null)
+      if (CurrentStats != null)
       {
         _selectionTimer.Stop();
         _selectionTimer.Start();
@@ -423,8 +436,14 @@ namespace EQLogParser
 
         if (needRequery)
         {
-          var tankingOptions = new GenerateStatsOptions { DamageType = DamageType, MaxSeconds = (long)maxTimeChooser.Value, MinSeconds = (long)minTimeChooser.Value };
-          _ = Task.Run(() => _tankingStatsBuilder.RebuildTotalStats(tankingOptions)).ContinueWith(t =>
+          var tankingOptions = new GenerateStatsOptions
+          {
+            Source = "tank pane damage type changed",
+            DamageType = DamageType,
+            MaxSeconds = (long)maxTimeChooser.Value,
+            MinSeconds = (long)minTimeChooser.Value
+          };
+          _ = Task.Run(() => TankingStatsBuilder.Instance.RebuildTotalStats(tankingOptions)).ContinueWith(t =>
             Log.Error("Problem building tanking stats", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
         }
       }
@@ -435,7 +454,7 @@ namespace EQLogParser
       if (name == "Tanking")
       {
         var selected = GetSelectedStats();
-        _tankingStatsBuilder.FireChartEvent("UPDATE", DamageType, selected);
+        TankingStatsBuilder.Instance.FireChartEvent("UPDATE", DamageType, selected);
       }
     }
 
@@ -446,14 +465,21 @@ namespace EQLogParser
         var selectionChanged = new PlayerStatsSelectionChangedEventArgs();
         selectionChanged.Selected.AddRange(selected);
         selectionChanged.CurrentStats = CurrentStats;
-        _host.FireTankingSelectionChanged(selectionChanged);
+        MainActions.FireTankingSelectionChanged(selectionChanged);
       });
     }
 
-    private void EventsTankingSummaryOptionsChanged()
+    /*
+     * This pane's own door into the tanking builder — like the other summary panes it bypasses MainWindow's single-flight gate, so it
+     * names itself for StatsBuildTrace. `source` separates the three ways it happens: a time-window dial, this pane being shown for the
+     * first time, and the hourglass timer finishing (which runs by itself at startup, because setting the saved values moves the min/max
+     * dependency properties — the reason a board can fill twice in the second after a fight list click and never again afterwards).
+     */
+    private void EventsTankingSummaryOptionsChanged(string source = "options")
     {
       var statOptions = new GenerateStatsOptions
       {
+        Source = $"tank pane {source}",
         MinSeconds = (long)minTimeChooser.Value,
         MaxSeconds = ((long)maxTimeChooser.Value > 0) ? (long)maxTimeChooser.Value : -1,
         DamageType = DamageType
@@ -461,7 +487,7 @@ namespace EQLogParser
 
       if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
       {
-        _ = Task.Run(() => _tankingStatsBuilder.RebuildTotalStats(statOptions)).ContinueWith(t =>
+        _ = Task.Run(() => TankingStatsBuilder.Instance.RebuildTotalStats(statOptions)).ContinueWith(t =>
           Log.Error("Problem building tanking stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       }
     }
@@ -470,32 +496,33 @@ namespace EQLogParser
     {
       if (VisualParent != null && !_ready)
       {
-        _tankingStatsBuilder.EventsGenerationStatus += EventsGenerationStatus;
-        _healingStatsBuilder.EventsGenerationStatus += EventsGenerationStatus;
-        _host.EventsClearedActiveData += EventsClearedActiveData;
-        _host.EventsChartOpened += EventsChartOpened;
-        _host.EventsTankingSelectionChanged += EventsTankingSelectionChanged;
-        EventsTankingSummaryOptionsChanged();
+        TankingStatsBuilder.Instance.EventsGenerationStatus += EventsGenerationStatus;
+        HealingStatsBuilder.Instance.EventsGenerationStatus += EventsGenerationStatus;
+        CombatEvents.ActiveDataCleared += EventsClearedActiveData;
+        MainActions.EventsChartOpened += EventsChartOpened;
+        MainActions.EventsTankingSelectionChanged += EventsTankingSelectionChanged;
+        EventsTankingSummaryOptionsChanged("pane shown");
         _ready = true;
       }
     }
 
     private void EventsTankingSelectionChanged(PlayerStatsSelectionChangedEventArgs data)
     {
-      _tankingStatsBuilder.FireChartEvent("SELECT", DamageType, data.Selected);
+      TankingStatsBuilder.Instance.FireChartEvent("SELECT", DamageType, data.Selected);
     }
 
     public void HideContent()
     {
-      _tankingStatsBuilder.EventsGenerationStatus -= EventsGenerationStatus;
-      _healingStatsBuilder.EventsGenerationStatus -= EventsGenerationStatus;
-      _host.EventsClearedActiveData -= EventsClearedActiveData;
-      _host.EventsChartOpened -= EventsChartOpened;
-      _host.EventsTankingSelectionChanged -= EventsTankingSelectionChanged;
+      _busyState.Cancel();   // a hidden pane must not wake to "Calculating..." on nobody's screen
+      TankingStatsBuilder.Instance.EventsGenerationStatus -= EventsGenerationStatus;
+      HealingStatsBuilder.Instance.EventsGenerationStatus -= EventsGenerationStatus;
+      CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
+      MainActions.EventsChartOpened -= EventsChartOpened;
+      MainActions.EventsTankingSelectionChanged -= EventsTankingSelectionChanged;
       ClearData();
 
       // window is close so reset
-      _tankingStatsBuilder.FireChartEvent("UPDATE", DamageType, null, true);
+      TankingStatsBuilder.Instance.FireChartEvent("UPDATE", DamageType, null, true);
       _ready = false;
     }
   }

@@ -5,7 +5,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -311,6 +310,7 @@ namespace EQLogParser
         toTrigger.ResetDurationSeconds = fromTrigger.ResetDurationSeconds;
         toTrigger.Priority = fromTrigger.Priority;
         toTrigger.RepeatedResetTime = fromTrigger.RepeatedResetTime;
+        toTrigger.RepeatedResetSlides = fromTrigger.RepeatedResetSlides;
         toTrigger.LockoutTime = fromTrigger.LockoutTime;
         toTrigger.EnableTimer = fromTrigger.EnableTimer;
         toTrigger.SelectedOverlays = fromTrigger.SelectedOverlays is { Count: > 0 } srcOverlays
@@ -508,8 +508,7 @@ namespace EQLogParser
             Application.Current.Resources["TextOverlayFontFamily-" + toTextModel.Node.Id] = new FontFamily(toTextModel.FontFamily);
           }
 
-          if (!string.IsNullOrEmpty(fromOverlay.FontSize) && fromOverlay.FontSize.Split("pt") is { Length: 2 } split &&
-            double.TryParse(split[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var newFontSize))
+          if (UiElementUtil.TryParseFontSize(fromOverlay.FontSize, out var newFontSize))
           {
             Application.Current.Resources["TextOverlayFontSize-" + toTextModel.Node.Id] = newFontSize;
           }
@@ -782,7 +781,7 @@ namespace EQLogParser
       }
       catch (Exception e)
       {
-        Log.Debug(e);
+        Log.Debug("Trigger import step failed", e);
       }
 
       return watcher;
@@ -837,7 +836,7 @@ namespace EQLogParser
         }
         catch (Exception e)
         {
-          Log.Debug(e);
+          Log.Debug("Trigger import step failed", e);
         }
       });
     }

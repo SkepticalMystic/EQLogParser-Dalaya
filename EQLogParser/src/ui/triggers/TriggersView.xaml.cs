@@ -5,7 +5,6 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -133,7 +132,9 @@ namespace EQLogParser
       AddEditorInstance(new RangeEditor(typeof(long), 0, 99999), "EndEarlyRepeatedCount");
       AddEditorInstance(new RangeEditor(typeof(long), 0, 99999), "WarningSeconds");
       AddEditorInstance(new RangeEditor(typeof(long), 1, 99999), "TimesToLoop");
-      AddEditorInstance(new RangeEditor(typeof(double), 0, 99999), "RepeatedResetTime");
+      // The window and its anchor policy share a row, the way a pattern shares one with "Use Regex": a number that changes meaning without
+      // saying so is how this one was reported ("it jumps back to 1 even though matches have been arriving continuously").
+      AddEditorInstance(new RepeatedResetEditor(OnEditorSiblingChanged), "RepeatedResetTime");
       AddEditorInstance(new RangeEditor(typeof(double), 0, 99999), "LockoutTime");
       AddEditorInstance(new RangeEditor(typeof(double), 0, 300), "PreviousLineWindowSeconds");
       AddEditorInstance(new AdaptiveDurationEditor(), "DurationSeconds");
@@ -609,17 +610,70 @@ namespace EQLogParser
       loopingTimerItem.Visibility = timerType == 4 ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    /*
+     * Everything that decides whether an edited trigger may be saved, in ONE place because two doors need the answer: the grid's own
+     * ValueChanged event, and an editor whose control writes a SIBLING property (RepeatedResetEditor's "Sliding Reset"), which the grid
+     * never sees. Two copies of these rules would drift, and a Save button enabled over an invalid pattern is how a broken trigger gets
+     * written to the file - the regex/condition helpers also repaint their editors red, so both doors keep that side effect identical.
+     */
+    private bool IsTriggerSaveValid(TriggerPropertyModel trigger)
+    {
+      var isValid = TriggerUtil.TestRegexProperty(trigger.UseRegex, trigger.Pattern, _patternEditor);
+      isValid = isValid && TriggerUtil.TestRegexProperty(trigger.PreviousUseRegex, trigger.PreviousPattern, _previousPatternEditor);
+      isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex, trigger.EndEarlyPattern, _endEarlyPatternEditor);
+      isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex2, trigger.EndEarlyPattern2, _endEarlyPattern2Editor);
+      isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex3, trigger.EndEarlyPattern3, _endEarlyPattern3Editor);
+      isValid = isValid && TriggerUtil.TestConditionProperty(trigger.MatchVariableCondition, _conditionEditor);
+
+      // make sure there is a pattern
+      return isValid && !string.IsNullOrEmpty(trigger.Pattern?.Trim());
+    }
+
+    /*
+     * "There is unsaved work in the pane", said by a control that lives INSIDE an editor cell.
+     *
+     * A PropertyGrid raises ValueChanged for the property its row tracks. A checkbox bound to a sibling of that property - here
+     * Trigger.RepeatedResetSlides beside RepeatedResetTime, exactly as PatternEditor's box sits beside Pattern - writes through to the model
+     * and the grid notices nothing: Save stayed greyed, so the choice lived until the pane closed and then silently vanished. That is a whole
+     * feature delivered looking finished, which is why this exists.
+     *
+     * PatternEditor gets away with it by nudging its pattern text through a transient space to force the row's own event. A numeric box cannot
+     * be nudged without writing a number nobody typed (and a 0.76 that snaps back to 0.75 would also fire the real setter twice against the
+     * window's own bounds), so this editor is simply told what dirty means and the pane decides validity through the same helper its event uses.
+     *
+     * What it is told is "the box moved", not "something changed", and that difference is the whole method. Every other door in this pane asks
+     * the second question before waking Save - ValueChanged compares the brush properties against trigger.Node.TriggerData, the last saved value -
+     * and this one must too, because a checkbox cannot tell a click from a load: selecting or refreshing a row pushes the STORED value into a box
+     * that had none, which raises Checked about work nobody did. Without the comparison Save lit up for every trigger clicked.
+     */
+    private void OnEditorSiblingChanged()
+    {
+      if (generalPropertyGrid.SelectedObject is not TriggerPropertyModel trigger || !SlidingResetUnsaved(trigger))
+      {
+        return;
+      }
+
+      saveButton.IsEnabled = IsTriggerSaveValid(trigger);
+      cancelButton.IsEnabled = true;
+    }
+
+    /*
+     * "Is there unsaved work in the sliding reset box?" Answered against trigger.Node.TriggerData, the last saved value - the same baseline
+     * ValueChanged uses for the brush properties.
+     *
+     * The word UNSAVED is the point of the name: the sign is what broke once (asking the opposite question re-lights Save on every click on a
+     * trigger), and it is its own method because a test can reach a question but not a click - constructing TriggersView needs the whole pane,
+     * while this compares two plain values on the model the pane already holds.
+     */
+    internal static bool SlidingResetUnsaved(TriggerPropertyModel trigger) =>
+      trigger.RepeatedResetSlides != trigger.Node.TriggerData.RepeatedResetSlides;
+
     private void ValueChanged(object sender, ValueChangedEventArgs args)
     {
       if (args.Property.SelectedObject is TriggerPropertyModel trigger)
       {
         var triggerChange = true;
-        var isValid = TriggerUtil.TestRegexProperty(trigger.UseRegex, trigger.Pattern, _patternEditor);
-        isValid = isValid && TriggerUtil.TestRegexProperty(trigger.PreviousUseRegex, trigger.PreviousPattern, _previousPatternEditor);
-        isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex, trigger.EndEarlyPattern, _endEarlyPatternEditor);
-        isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex2, trigger.EndEarlyPattern2, _endEarlyPattern2Editor);
-        isValid = isValid && TriggerUtil.TestRegexProperty(trigger.EndUseRegex3, trigger.EndEarlyPattern3, _endEarlyPattern3Editor);
-        isValid = isValid && TriggerUtil.TestConditionProperty(trigger.MatchVariableCondition, _conditionEditor);
+        var isValid = IsTriggerSaveValid(trigger);
 
         if (args.Property.Name == patternItem.PropertyName || args.Property.Name == previousPatternItem.PropertyName)
         {
@@ -690,12 +744,6 @@ namespace EQLogParser
           triggerChange = false;
         }
 
-        // make sure there is a pattern
-        if (string.IsNullOrEmpty(trigger.Pattern?.Trim()))
-        {
-          isValid = false;
-        }
-
         if (triggerChange)
         {
           saveButton.IsEnabled = isValid;
@@ -724,8 +772,8 @@ namespace EQLogParser
           textChange = textOverlay.FontFamily != original.FontFamily;
           Application.Current.Resources["TextOverlayFontFamily-" + textOverlay.Node.Id] = new FontFamily(textOverlay.FontFamily);
         }
-        else if (args.Property.Name == fontSizeItem.PropertyName && textOverlay.FontSize.Split("pt") is { Length: 2 } split &&
-          double.TryParse(split[0], NumberStyles.Any, CultureInfo.InvariantCulture, out var newFontSize))
+        else if (args.Property.Name == fontSizeItem.PropertyName &&
+          UiElementUtil.TryParseFontSize(textOverlay.FontSize, out var newFontSize))
         {
           textChange = textOverlay.FontSize != original.FontSize;
           Application.Current.Resources["TextOverlayFontSize-" + textOverlay.Node.Id] = newFontSize;

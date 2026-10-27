@@ -256,6 +256,7 @@
           </TextBlock>
         </StackPanel>
         <Image Height="{DynamicResource EQTitleSize}" HorizontalAlignment="Right" Margin="0,0,15,0"
+               gif:ImageBehavior.AutoStart="False" local:VisibleGifAnimation.Enabled="True"
                Visibility="{Binding Character.IsEnabled, Converter={StaticResource BooleanToVisibilityConverter}}">
           <Image.Style>
             <Style TargetType="Image">
@@ -338,6 +339,12 @@
     </DataTemplate>
     <DataTemplate x:Key="HeaderBestSecondTemplateToolTip">
       <TextBlock FontSize="{DynamicResource EQContentSize}" Foreground="{DynamicResource PrimaryForeground}" Text="Max Amount of Damage done in a single Second" />
+    </DataTemplate>
+    <DataTemplate x:Key="HeaderSecondsTemplateToolTip">
+      <TextBlock FontSize="{DynamicResource EQContentSize}" Foreground="{DynamicResource PrimaryForeground}" Text="Recorded combat duration, including pauses. Used to calculate DPS or HPS" />
+    </DataTemplate>
+    <DataTemplate x:Key="HeaderBusyTemplateToolTip">
+      <TextBlock FontSize="{DynamicResource EQContentSize}" Foreground="{DynamicResource PrimaryForeground}" Text="Estimated active time within Sec, excluding pauses over 10 seconds. Does not affect DPS or HPS" />
     </DataTemplate>
     <DataTemplate x:Key="HeaderSpellCountsTemplateToolTip">
       <TextBlock FontSize="{DynamicResource EQContentSize}" Foreground="{DynamicResource PrimaryForeground}" Text="Cast Count (# Interrupted)" />

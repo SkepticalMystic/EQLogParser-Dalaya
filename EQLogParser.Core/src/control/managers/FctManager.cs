@@ -26,7 +26,7 @@ namespace EQLogParser
      */
     internal long MaxQueueAgeMs = 500;
 
-    // singleton with set for unit test, like FightManager
+    // singleton with set for unit test
     internal static FctManager Instance { get; set; } = new();
 
     /*
@@ -67,20 +67,6 @@ namespace EQLogParser
     internal int DroppedCount => Volatile.Read(ref _dropped);
 
     /*
-     * The same losses as counted perf entries so a night of "the overlay went quiet" leaves a line behind. Registered with uiThread: false —
-     * these increments happen on the parsing thread, and "in progress" means the UI thread was inside something (see PerfCounters.Register).
-     */
-    private static readonly int DropStaleId = PerfCounters.Register("fct.dropStale", uiThread: false);
-    private static readonly int DropCeilingId = PerfCounters.Register("fct.dropCeiling", uiThread: false);
-
-    /*
-     * How much is waiting to be drawn, published for the heartbeat (UiBeatMonitor). Read-only and approximate, exactly like the field
-     * behind it. It distinguishes the two ways "the numbers stopped" can go: a queue sitting at its ceiling means the log thread kept
-     * producing and the drain was the bottleneck, while an empty queue behind a stalled UI thread means the interface stopped asking.
-     */
-    internal int PendingCount => Volatile.Read(ref _pendingCount);
-
-    /*
      * Whose fight the overlay draws. This is the entire "is this record mine" decision: three handlers ask it, and every comparison in them
      * goes through here rather than reading the log's character directly, so the question is answered in one place. Where those handlers say
      * "I", "my pet" or "me" (iAmAttacker and friends), read "the subject".
@@ -105,9 +91,9 @@ namespace EQLogParser
 
     private FctManager()
     {
-      DamageLineParser.Instance.EventsDamageProcessed += HandleDamage;
-      HealingLineParser.Instance.EventsHealProcessed += HandleHeal;
-      MiscLineParser.Instance.EventsResistProcessed += HandleResist;
+      DamageLineParser.EventsDamageProcessed += HandleDamage;
+      HealingLineParser.EventsHealProcessed += HandleHeal;
+      MiscLineParser.EventsResistProcessed += HandleResist;
     }
 
     /* Drops the pending feed and unsubscribes from the parsers, so a replaced Instance does not stay
@@ -115,9 +101,9 @@ namespace EQLogParser
     public void Dispose()
     {
       Enabled = false;
-      DamageLineParser.Instance.EventsDamageProcessed -= HandleDamage;
-      HealingLineParser.Instance.EventsHealProcessed -= HandleHeal;
-      MiscLineParser.Instance.EventsResistProcessed -= HandleResist;
+      DamageLineParser.EventsDamageProcessed -= HandleDamage;
+      HealingLineParser.EventsHealProcessed -= HandleHeal;
+      MiscLineParser.EventsResistProcessed -= HandleResist;
       Clear();
     }
 
@@ -142,7 +128,6 @@ namespace EQLogParser
         if (now - command.EnqueueTick > MaxQueueAgeMs)
         {
           Interlocked.Increment(ref _dropped);
-          PerfCounters.Note(DropStaleId);
           continue;
         }
 
@@ -170,10 +155,10 @@ namespace EQLogParser
       /* Which of my pets, if either, is on this line: the pet's own numbers get rows of their own (FctRow), so "counts as
          me" and "is my pet" have to stay separate questions. Damage landing ON the pet is still just damage taken — there
          is no pet row for that, because "who was hit" is not something a player filters. */
-      var petAttacker = PlayerRegistry.Instance.GetPlayerFromPet(record.Attacker) == Subject;
+      var petAttacker = IdentityLookup.OwnerOf(record.Attacker) == Subject;
       var iAmAttacker = record.Attacker == Subject || petAttacker;
       var iAmDefender = record.Defender == Subject ||
-                        PlayerRegistry.Instance.GetPlayerFromPet(record.Defender) == Subject;
+                        IdentityLookup.OwnerOf(record.Defender) == Subject;
 
       // FCT covers one character's fight only (Subject says which); anything else is noise
       if (!iAmAttacker && !iAmDefender)
@@ -211,7 +196,7 @@ namespace EQLogParser
         Crit = crit,
         Periodic = record.Type == Labels.Dot,
         Proc = proc,
-        // Total is the amount actually dealt (damage records never carry OverTotal today)
+        // Total is the amount actually dealt — a damage record holds no other amount (over-heal is HealRecord's)
         Value = record.Total,
         Source = DisplaySource(record),
         // the glyph'd events: mask flags, plus Decapitation whose only tell is the spell name in SubType
@@ -322,10 +307,10 @@ namespace EQLogParser
       }
 
       var iAmCaster = e.Record.Attacker == Subject ||
-                      PlayerRegistry.Instance.GetPlayerFromPet(e.Record.Attacker) == Subject;
+                      IdentityLookup.OwnerOf(e.Record.Attacker) == Subject;
       var iAmResister = e.Record.Defender == Subject ||
                         e.Record.Defender == "You" || // a line worded with the literal "You" still means me
-                        PlayerRegistry.Instance.GetPlayerFromPet(e.Record.Defender) == Subject;
+                        IdentityLookup.OwnerOf(e.Record.Defender) == Subject;
 
       if (!iAmCaster && !iAmResister)
       {
@@ -397,7 +382,6 @@ namespace EQLogParser
         }
 
         Interlocked.Increment(ref _dropped);
-        PerfCounters.Note(DropCeilingId);
         queued = Interlocked.Decrement(ref _pendingCount);
       }
     }

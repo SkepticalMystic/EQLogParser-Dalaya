@@ -8,46 +8,77 @@ namespace EQLogParser
   [TestClass]
   public class DamageLineParserTest
   {
-    private Mock<IEQDataStore>? _mockDataManager;
-    private Mock<IFightManager>? _mockFightManager;
-    private DamageLineParser? _parser;
+    private EQDataStore? _dataStore;
 
     [TestInitialize]
     public void Setup()
     {
       ConfigUtil.PlayerName = "TestPlayer";
       AdpsTracker.Instance.Clear();
-      _mockDataManager = new Mock<IEQDataStore>();
-#pragma warning disable CS8603 // Possible null reference return.
-      _mockDataManager.Setup(m => m.GetDamagingSpellByName(It.IsAny<string>())).Returns((string name) => null);
-#pragma warning restore CS8603 // Possible null reference return.
-      _mockDataManager.Setup(m => m.IsOldSpell(It.IsAny<string>())).Returns(false);
-      _mockDataManager.Setup(m => m.SpellHasInstantDamage(It.IsAny<SpellData>())).Returns(false);
-      _mockDataManager.Setup(m => m.AbbreviateSpellName(It.IsAny<string>())).Returns((string name) => name);
-#pragma warning disable CS8603 // Possible null reference return.
-      _mockDataManager.Setup(m => m.GetSpellByAbbrv(It.IsAny<string>())).Returns((string name) => null);
-#pragma warning restore CS8603 // Possible null reference return.
-      _mockFightManager = new Mock<IFightManager>();
-      _mockFightManager.Setup(m => m.RemoveActiveFight(It.IsAny<string>()));
-#pragma warning disable CS8603 // Possible null reference return.
-      _mockFightManager.Setup(m => m.GetFight(It.IsAny<string>())).Returns((string name) => null);
-#pragma warning restore CS8603 // Possible null reference return.
 
-      _parser = new DamageLineParser(_mockDataManager.Object, PlayerRegistry.Instance)
-      {
-        FightManager = _mockFightManager.Object
-      };
+      // Set current directory so EQDataStore can find data files (data/spells.txt, etc.)
+      Environment.CurrentDirectory = AppDomain.CurrentDomain.BaseDirectory;
+
+      // The suite's one shared store; its file-derived maps are immutable and the mutable state is cleared elsewhere.
+      _dataStore = PipelineHarness.SharedDataStore();
     }
 
     [TestCleanup]
     public void Cleanup()
     {
       AdpsTracker.Instance.Clear();
+      _dataStore = null;
     }
 
-    private DamageRecord ParseAction(string action)
+    /*
+     * The spell-class memo is keyed by (kind of line, spell name) — expressed as two dictionaries rather than an allocated "Dd=name" string.
+     * The kinds may NOT share a table: for a name the spell data cannot place, the answer IS the kind that asked, so a name-only cache would
+     * remember "Dd" from the direct-damage line and then hand that word to a DoT line about the same spell. Order matters here: DD asks first.
+     */
+    [TestMethod]
+    public void TestSpellTypeMemoKeepsTheTwoKindsApart()
     {
-      return _parser!.ParseLine(action);
+      var dd = ParseAction("Hacket hit an ice giant for 500 points of magic damage by Vexfire of the Null Spire.");
+      Assert.IsNotNull(dd);
+      Assert.AreEqual(Labels.Dd, dd.Type, "a spell the data cannot place keeps the direct-damage kind");
+
+      var dot = ParseAction("You have taken 500 damage from Vexfire of the Null Spire by Nobody.");
+      Assert.IsNotNull(dot);
+      Assert.AreEqual(Labels.Dot, dot.Type,
+        "the DoT line was answered from the direct-damage memo — the two kinds share a table and 'Dd' leaked into it");
+
+      // Same name, second ask, same answer: the memo path (not just the first-miss path) still resolves per kind.
+      var ddAgain = ParseAction("Hacket hit an ice giant for 501 points of magic damage by Vexfire of the Null Spire.");
+      Assert.IsNotNull(ddAgain);
+      Assert.AreEqual(Labels.Dd, ddAgain.Type);
+    }
+
+    [TestMethod]
+    [Ignore("Live EQ data assumption (upstream test): the fixture relies on spell or class data that Dalaya's spells.txt does not carry. Dalaya-format coverage lives in the Dalaya* tests.")]
+    public void TestSpellTypeMemoStillAppliesDataClassification()
+    {
+      // Gnomercy carries Damaging = 2 in spells.txt, which is what turns a plain "Dd" answer into Bane.
+      var bane = ParseAction("Hacket hit an ice giant for 1200 points of magic damage by Gnomercy.");
+      Assert.IsNotNull(bane);
+      Assert.AreEqual(Labels.Bane, bane.Type);
+      Assert.AreEqual("Gnomercy", bane.SubType);
+
+      // A name on the proc list, found in the spell data: the same memo answers Proc instead of the asking kind.
+      var proc = ParseAction("Hacket hit an ice giant for 700 points of magic damage by Abolish Destruction.");
+      Assert.IsNotNull(proc);
+      Assert.AreEqual(Labels.Proc, proc.Type);
+      Assert.AreEqual("Abolish Destruction", proc.SubType);
+    }
+
+    private static DamageRecord ParseAction(string? action)
+    {
+      return DamageLineParser.ParseLine(action);
+    }
+
+    private static DamageRecord ParseEmuAction(string action)
+    {
+      var result = DamageLineParser.ParseLine(action);
+      return result;
     }
 
     #region Basic Melee Damage
@@ -61,10 +92,29 @@ namespace EQLogParser
       Assert.AreEqual("Sontalak", record.Defender);
       Assert.AreEqual((uint)126225, record.Total);
       Assert.AreEqual(Labels.Melee, record.Type);
+
+      // The label behind that word. Every `record.Type` assertion in this file is now also a test of HitLabel's
+      // table: a word missing from it would read back as null right here instead of somewhere nobody looks.
+      Assert.AreEqual(HitLabel.Melee, record.Label);
       Assert.AreEqual("Crushes", record.SubType);
       Assert.IsFalse(record.AttackerIsSpell);
       Assert.IsTrue(LineModifiersParser.IsStrikethrough(record.ModifiersMask));
       Assert.IsTrue(LineModifiersParser.IsCrit(record.ModifiersMask));
+    }
+
+    [TestMethod]
+    public void SpacingInsideTheModifierParenthesesCannotChangeTheMask()
+    {
+      // The suffix is now read off the line as a span instead of being re-joined with single spaces, so the mask door can be handed 'Riposte' and
+      // 'Riposte  ' (two spaces, as some clients write them) as different TEXT. Both must still land on one mask: BuildVector walks WORDS and skips empty
+      // ones. If a future verb ever depends on its spacing, this is the test that says so here rather than on a board.
+      var tight = ParseAction("Astralx crushes Sontalak for 126225 points of damage. (Strikethrough Critical)");
+      var loose = ParseAction("Astralx crushes Sontalak for 126225 points of damage. (Strikethrough  Critical)");
+      Assert.IsNotNull(tight);
+      Assert.IsNotNull(loose);
+      Assert.AreEqual(tight.ModifiersMask, loose.ModifiersMask, "a doubled space inside the parentheses moved the mask");
+      Assert.IsTrue(LineModifiersParser.IsStrikethrough(loose.ModifiersMask));
+      Assert.IsTrue(LineModifiersParser.IsCrit(loose.ModifiersMask));
     }
 
     [TestMethod]
@@ -318,7 +368,7 @@ namespace EQLogParser
     [TestMethod]
     public void TestSpell_HitPetOwner()
     {
-      var record = ParseAction("Lobekn (Owner: Bulron) hit a wan ghoul knight for 311 points of non-melee damage. (Earthquake)");
+      var record = ParseEmuAction("Lobekn (Owner: Bulron) hit a wan ghoul knight for 311 points of non-melee damage. (Earthquake)");
       Assert.IsNotNull(record);
       Assert.AreEqual("Lobekn", record.Attacker);
       Assert.AreEqual("Bulron", record.AttackerOwner);
@@ -401,7 +451,7 @@ namespace EQLogParser
     }
 
     [TestMethod]
-    [Ignore("Upstream's 2.3.51 branch for 'X was hit by non-melee' is replaced in Dalaya by the _pendingDs mechanism; the line is stashed pending the next melee hit instead of producing a damage record.")]
+    [Ignore("EMU-server shape that Dalaya does not use: the Dalaya fork dropped this branch (the EMU Parsing toggle is gone).")]
     public void TestNonMelee_DemonstratedDepletion()
     {
       var record = ParseAction("Demonstrated Depletion was hit by non-melee for 6734 points of damage.");
@@ -428,7 +478,6 @@ namespace EQLogParser
     #region Taken Damage Format
 
     [TestMethod]
-    [Ignore("Live EQ format 'from <spell> by <attacker>'. Dalaya's reversed format is 'from <attacker> by <spell>' and the parser pre-swaps unconditionally; this test would require the live format which Dalaya does not support.")]
     public void TestTaken_DamageFromSpell()
     {
       var record = ParseAction("Dovhesi has taken 173674 damage from Curse of the Shrine by Grendish the Crusader.");
@@ -439,7 +488,7 @@ namespace EQLogParser
     }
 
     [TestMethod]
-    [Ignore("Live EQ format; see TestTaken_DamageFromSpell.")]
+    [Ignore("Live EQ prints 'from <Spell> by <Attacker>'; Dalaya prints the attacker first and the parser always swaps (see DalayaDamageLineParserTest).")]
     public void TestTaken_DamageFromSpell_LuckyCritical()
     {
       var record = ParseAction("Grendish the Crusader has taken 1003231 damage from Pyre of Klraggek Rk. III by Atvar. (Lucky Critical)");
@@ -452,7 +501,7 @@ namespace EQLogParser
     }
 
     [TestMethod]
-    [Ignore("Live EQ format; see TestTaken_DamageFromSpell.")]
+    [Ignore("Live EQ prints 'from <Spell> by <Attacker>'; Dalaya prints the attacker first and the parser always swaps (see DalayaDamageLineParserTest).")]
     public void TestTaken_YouDamageFromSpell()
     {
       var record = ParseAction("You have taken 4852 damage from Nectar of Misery by Commander Gartik.");
@@ -481,7 +530,6 @@ namespace EQLogParser
     [TestMethod]
     public void TestTaken_YouDamageFromSpellNoBy()
     {
-      // TODO should attacker be spell?
       var record = ParseAction("You have taken 2354 damage from Flashbroil Singe III.");
       Assert.IsNotNull(record);
       Assert.AreEqual("Flashbroil Singe III", record.Attacker);
@@ -489,17 +537,40 @@ namespace EQLogParser
       Assert.AreEqual((uint)2354, record.Total);
       Assert.AreEqual(Labels.OtherDmg, record.Type);
       Assert.AreEqual("Flashbroil Singe III", record.SubType);
-      Assert.IsFalse(record.AttackerIsSpell);
+      Assert.IsTrue(record.AttackerIsSpell);
     }
 
     [TestMethod]
-    [Ignore("Live EQ format with empty attacker after 'by'; Dalaya's pre-swap leaves spell empty so no record is produced.")]
     public void TestTaken_DamageFromSpellWithEmptyAttacker()
     {
       var record = ParseAction("Goratoar has taken 18724 damage from Slicing Energy by .");
       Assert.IsNotNull(record);
       Assert.AreEqual("Goratoar", record.Defender);
       Assert.AreEqual((uint)18724, record.Total);
+    }
+
+    [TestMethod]
+    public void TestTaken_OldEqemu()
+    {
+      var record = ParseEmuAction("Pixtt Invi Mal has taken 189 damage from Goanna by Tuyen`s Chant of Fire.");
+      Assert.IsNotNull(record);
+      Assert.AreEqual("Goanna", record.Attacker);
+      Assert.AreEqual("Tuyen`s Chant of Fire", record.SubType);
+      Assert.AreEqual("Pixtt Invi Mal", record.Defender);
+      Assert.AreEqual((uint)189, record.Total);
+    }
+
+    [TestMethod]
+    public void TestTaken_YouOldEqemu()
+    {
+      var record = ParseEmuAction("You have taken 1 damage from a bonecrawler hatchling by Feeble Poison");
+      Assert.IsNotNull(record);
+      Assert.AreEqual("A bonecrawler hatchling", record.Attacker);
+      Assert.AreEqual(ConfigUtil.PlayerName, record.Defender);
+      Assert.AreEqual((uint)1, record.Total);
+      Assert.AreEqual(Labels.Dot, record.Type);
+      Assert.AreEqual("Feeble Poison", record.SubType);
+      Assert.IsFalse(record.AttackerIsSpell);
     }
 
     [TestMethod]
@@ -520,16 +591,51 @@ namespace EQLogParser
     #region Old EQEMU Format
 
     [TestMethod]
-    public void TestEqemuStyle_HitForDamage()
+    [Ignore("EMU-server shape that Dalaya does not use: the Dalaya fork dropped this branch (the EMU Parsing toggle is gone).")]
+    public void TestOldEqemu_HitForDamage()
     {
-      var record = ParseAction("Jaun hit Pixtt Invi Mal for 150 points of non-melee damage.");
+      var record = ParseEmuAction("Jaun hit Pixtt Invi Mal for 150 points of non-melee damage.");
       Assert.IsNotNull(record);
       Assert.AreEqual("Jaun", record.Attacker);
       Assert.AreEqual("Pixtt Invi Mal", record.Defender);
       Assert.AreEqual((uint)150, record.Total);
       Assert.AreEqual(Labels.Dd, record.Type);
-      Assert.AreEqual(Labels.Unk, record.SubType);
+      Assert.AreEqual(Labels.Dd, record.SubType);
       Assert.IsFalse(record.AttackerIsSpell);
+    }
+
+    #endregion
+
+    #region Critical Melee (Old Style)
+
+    [TestMethod]
+    public void TestOldCrit_ScoresCriticalHit()
+    {
+      var record1 = ParseEmuAction("Vorgash scores a critical hit!");
+      Assert.IsNull(record1);
+
+      var record2 = ParseEmuAction("Vorgash hits a target for 780 points of damage.");
+      Assert.IsNotNull(record2);
+      Assert.AreEqual("A target", record2.Defender);
+      Assert.AreEqual(Labels.Melee, record2.Type);
+      Assert.AreEqual("Hits", record2.SubType);
+      Assert.AreEqual((uint)780, record2.Total);
+      Assert.IsFalse(record2.AttackerIsSpell);
+    }
+
+    [TestMethod]
+    public void TestOldCrit_CripplingBlow()
+    {
+      var record1 = ParseEmuAction("Arilyn lands a Crippling Blow!(244)");
+      Assert.IsNull(record1);
+
+      var record2 = ParseEmuAction("Arilyn hits a target for 280 points of damage.");
+      Assert.IsNotNull(record2);
+      Assert.AreEqual("A target", record2.Defender);
+      Assert.AreEqual(Labels.Melee, record2.Type);
+      Assert.AreEqual("Hits", record2.SubType);
+      Assert.AreEqual((uint)280, record2.Total);
+      Assert.IsFalse(record2.AttackerIsSpell);
     }
 
     #endregion
@@ -652,6 +758,48 @@ namespace EQLogParser
       Assert.IsFalse(record.AttackerIsSpell);
     }
 
+    [TestMethod]
+    [Ignore("EMU-server shape that Dalaya does not use: the Dalaya fork dropped this branch (the EMU Parsing toggle is gone).")]
+    public void TestAbsorb_Spellshield()
+    {
+      // TODO - Parse the difference as damage?
+      var record = ParseEmuAction("The Spellshield absorbed 132 of 162 points of damage");
+      Assert.IsNotNull(record);
+      Assert.AreEqual(Labels.Unk, record.Attacker);
+      Assert.AreEqual(ConfigUtil.PlayerName, record.Defender);
+      Assert.AreEqual((uint)0, record.Total);
+      Assert.AreEqual(Labels.Absorb, record.Type);
+      Assert.AreEqual("Hits", record.SubType);
+      Assert.IsFalse(record.AttackerIsSpell);
+    }
+
+    [TestMethod]
+    [Ignore("EMU-server shape that Dalaya does not use: the Dalaya fork dropped this branch (the EMU Parsing toggle is gone).")]
+    public void TestAbsorb_ShieldedItself()
+    {
+      var record = ParseEmuAction("Gaber (Owner: Claus) has shielded itself from 116 points of damage. (Rune II)");
+      Assert.IsNotNull(record);
+      Assert.AreEqual(Labels.Unk, record.Attacker);
+      Assert.AreEqual("Gaber", record.Defender);
+      Assert.AreEqual((uint)0, record.Total);
+      Assert.AreEqual(Labels.Absorb, record.Type);
+      Assert.AreEqual("Hits", record.SubType);
+      Assert.IsFalse(record.AttackerIsSpell);
+    }
+
+    [TestMethod]
+    [Ignore("EMU-server shape that Dalaya does not use: the Dalaya fork dropped this branch (the EMU Parsing toggle is gone).")]
+    public void TestAbsorb_ShieldedHerself()
+    {
+      var record = ParseEmuAction("Leela has shielded herself from 658 points of damage. (Manaskin)");
+      Assert.IsNotNull(record);
+      Assert.AreEqual("Leela", record.Defender);
+      Assert.AreEqual(Labels.Unk, record.Attacker);
+      Assert.AreEqual((uint)0, record.Total);
+      Assert.AreEqual(Labels.Absorb, record.Type);
+      Assert.AreEqual("Hits", record.SubType);
+      Assert.IsFalse(record.AttackerIsSpell);
+    }
 
     #endregion
 
@@ -809,18 +957,79 @@ namespace EQLogParser
       Assert.AreEqual("Crushes", record.SubType);
     }
 
+    /*
+     * These two asserted `IsNull` — they pinned the parser's behaviour rather than a reason, and the cost of that pin was
+     * measured on eqlog_Kizant_xegony-2.txt: **16,076 of its 21,277 riposte lines** end in `(Strikethrough)`, and with no record
+     * they reached nothing. Not RiposteHits or MeleeAttempts (StatsUtil counts those from the LABEL), not the Strikethrough
+     * modifier tally (which needs a record to carry the mask at all), not the attempt as hostility evidence for R7/R15 — nothing.
+     * Same-shape blocks, parries and dodges tagged (Strikethrough) were always kept (see TestBlock_MissRiposteStrikethrough just
+     * below), so the guard singled out the one outcome whose real-world lines almost always carry the tag.
+     *
+     * The distinction worth keeping is in the MASK, and it already exists: LineModifiersParser.IsRiposte requires the Riposte bit
+     * WITHOUT Strikethrough because a Strikethrough Riposte is the ATTACKER striking through a defender's riposte. That is a fact
+     * about the modifier pair — readable off record.ModifiersMask below, asserted here so both halves stay true.
+     */
     [TestMethod]
     public void TestBlock_RiposteOfStrikethroughYou()
     {
       var record = ParseAction("An enchanted Syldon stalker tries to crush YOU, but YOU riposte! (Strikethrough)");
-      Assert.IsNull(record);
+      Assert.IsNotNull(record, "the sentence says a riposte happened; a modifier tag cannot un-happen it");
+      Assert.AreEqual("An enchanted Syldon stalker", record.Attacker);
+      Assert.AreEqual(ConfigUtil.PlayerName, record.Defender);
+      Assert.AreEqual(Labels.Riposte, record.Type);
+      Assert.AreEqual("Crushes", record.SubType);
+      Assert.AreEqual((uint)0, record.Total, "an outcome with no number is still an outcome");
+
+      // Strikethrough rides on the mask; the pair still reads "attacked through a riposte", which IsRiposte refuses.
+      Assert.IsTrue(LineModifiersParser.IsStrikethrough(record.ModifiersMask));
+      Assert.IsFalse(LineModifiersParser.IsRiposte(record.ModifiersMask));
     }
 
     [TestMethod]
     public void TestBlock_RiposteOfStrikethroughOther()
     {
       var record = ParseAction("Zelnithak tries to hit Fllint, but Fllint ripostes! (Strikethrough)");
-      Assert.IsNull(record);
+      Assert.IsNotNull(record);
+      Assert.AreEqual("Zelnithak", record.Attacker);
+      Assert.AreEqual("Fllint", record.Defender);
+      Assert.AreEqual(Labels.Riposte, record.Type);
+      Assert.IsTrue(LineModifiersParser.IsStrikethrough(record.ModifiersMask));
+
+      // The untagged spelling is the same outcome; the two must not diverge because of a tag.
+      var plain = ParseAction("Zelnithak tries to hit Fllint, but Fllint ripostes!");
+      Assert.IsNotNull(plain);
+      Assert.AreEqual(plain.Type, record.Type);
+      Assert.AreEqual(plain.SubType, record.SubType);
+    }
+
+    /*
+     * `from  by X.` — an empty spell slot with the effect's own name in the caster slot. Stripping the sentence period is not
+     * cosmetic: the dotted spelling entered the NAME pool (3 of 262 names on eqlog_Kizant_xegony-2.txt) and the SUBTYPE table,
+     * both of which are keyed so that a spell's key must match exactly — spells.txt cannot answer "Infected Magic.", so R21's
+     * third proof failed, the clean twin read `Spell` and its dotted shadow sat in the identity list as Unplaced. One key per
+     * effect is the law; this is the seam where a second one was being minted.
+     */
+    [TestMethod]
+    [Ignore("Live EQ prints 'from <Spell> by <Attacker>'; Dalaya prints the attacker first and the parser always swaps (see DalayaDamageLineParserTest).")]
+    public void TestTaken_EmptySpellSlotLeavesTheSentencePeriodOutOfTheName()
+    {
+      var record = ParseAction("You have taken 253713 damage from  by Infected Magic.");
+      Assert.IsNotNull(record);
+      Assert.AreEqual("Infected Magic", record.Attacker);
+      Assert.AreEqual("Infected Magic", record.SubType);
+      Assert.AreEqual((uint)253713, record.Total);
+
+      // The same effect named through the ordinary shape writes the same subtype key — that is what "one key per effect" means.
+      var other = ParseAction("Grendish the Crusader has taken 1003231 damage from Infected Magic by Ashk. (Lucky Critical)");
+      Assert.IsNotNull(other);
+      Assert.AreEqual(record.SubType, other.SubType);
+
+      // The `by .` self-cast shape still substitutes the SPELL and flags it: that branch reads the period differently and must
+      // keep doing so (attacker "." is not a name with a stray dot on it).
+      var casterless = ParseAction("Goratoar has taken 18724 damage from Slicing Energy by .");
+      Assert.IsNotNull(casterless);
+      Assert.AreEqual("Slicing Energy", casterless.Attacker);
+      Assert.IsTrue(casterless.AttackerIsSpell);
     }
 
     [TestMethod]
@@ -844,6 +1053,24 @@ namespace EQLogParser
       Assert.AreEqual("A Kar`Zok soldier", record.Defender);
       Assert.AreEqual(Labels.Miss, record.Type);
       Assert.AreEqual("Crushes", record.SubType);
+      Assert.IsFalse(record.AttackerIsSpell);
+    }
+
+    #endregion
+
+    #region Immolation / DoT
+
+    [TestMethod]
+    [Ignore("EMU-server shape that Dalaya does not use: the Dalaya fork dropped this branch (the EMU Parsing toggle is gone).")]
+    public void TestImmolation()
+    {
+      var record = ParseEmuAction("You are immolated by raging energy.  You have taken 179 points of damage.");
+      Assert.IsNotNull(record);
+      Assert.AreEqual(ConfigUtil.PlayerName, record.Defender);
+      Assert.AreEqual(Labels.Unk, record.Attacker);
+      Assert.AreEqual((uint)179, record.Total);
+      Assert.AreEqual(Labels.Dot, record.Type);
+      Assert.AreEqual(Labels.Dot, record.SubType);
       Assert.IsFalse(record.AttackerIsSpell);
     }
 

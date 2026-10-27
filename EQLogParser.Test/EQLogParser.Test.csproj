@@ -17,9 +17,16 @@
     <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
   <ItemGroup>
+    <!--
+      Test-only, and it ships nothing: XAML stores an enum literal as TEXT in the BAML and resolves it at window load,
+      so a glyph name that is not a member of FontAwesome5.EFontAwesomeIcon builds at zero warnings and throws
+      XamlParseException when MainWindow opens. The enum lives in the portable FontAwesome5.dll, which is what lets
+      XamlIconNameTest run on Linux, where the app itself cannot.
+    -->
+    <PackageReference Include="FontAwesome5" Version="2.1.11" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />
-    <PackageReference Include="MSTest.TestAdapter" Version="4.4.1" />
-    <PackageReference Include="MSTest.TestFramework" Version="4.4.1" />
+    <PackageReference Include="MSTest.TestAdapter" Version="4.5.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="4.5.1" />
     <PackageReference Include="Moq" Version="4.20.72" />
     <PackageReference Include="coverlet.collector" Version="10.0.1">
       <PrivateAssets>all</PrivateAssets>
@@ -27,10 +34,12 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
-    <!-- Upstream test written against upstream's static parser API (PreLineParser.NeedProcessing with delegates,
-         static Process()). Dalaya's parsers are instance-based/DI (per-context PlayerRegistry), so it does not
-         compile here. Kept in the tree so upstream edits merge cleanly; port to the instance API to re-enable. -->
-    <Compile Remove="src\parsing\LineParsersTest.cs" />
+    <!-- Dalaya: these exercised the pre-engine ParseContext/FightManager path. They come back, rewritten, with the Raid Damage
+         rebuild on the derive engine; excluded until then. -->
+    <Compile Remove="src\integration\BaselineCapturedTest.cs" />
+    <Compile Remove="src\integration\BaselineHarness.cs" />
+    <Compile Remove="src\integration\BaselineInvariantsTest.cs" />
+    <Compile Remove="src\integration\BaselineSnapshots.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\EQLogParser\EQLogParser.csproj" />
@@ -48,8 +57,9 @@
     <EmbeddedResource Include="src\util\fixtures\nag\*.json" />
   </ItemGroup>
   <ItemGroup>
-    <!-- Checked-in mini import fixtures, derived from real user exports (kept small on purpose;
-         the full files stay under gitignored local/). Copied to bin as mini-data\... -->
+    <!-- Checked-in mini test fixtures (kept small on purpose; real log/chat files are never
+         committed — derive/mini-fight.txt is hand-synthesized in EQ log format). Copied to bin
+         as mini-data\... -->
     <None Include="data\**" Link="mini-data\%(RecursiveDir)%(Filename)%(Extension)">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

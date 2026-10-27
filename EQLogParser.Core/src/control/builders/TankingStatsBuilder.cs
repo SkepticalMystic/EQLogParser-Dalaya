@@ -22,62 +22,91 @@ namespace EQLogParser
     private List<List<ActionGroup>> _tankingGroups = [];
     private PlayerStats _raidTotals;
     private List<Fight> _selected;
+    private int _captureSessionId;
     private string _title;
 
-    private readonly EQDataStore _dataStore;
-    private readonly PlayerRegistry _playerRegistry;
-    private readonly FightManager _fightManager;
-
-    internal TankingStatsBuilder() : this(EQDataStore.Instance, PlayerRegistry.Instance, FightManager.Instance) { }
-
-    internal TankingStatsBuilder(EQDataStore dataStore, PlayerRegistry playerRegistry, FightManager fightManager)
+    /*
+     * Same law as DamageStatsBuilder: the clear signal belongs to the singleton, never to an instance. Tanking is the
+     * half DerivedTotals builds a second time for every damage-meter refresh, so an instance subscription here leaked
+     * twice per tick - see DamageStatsBuilder's static constructor for the measurement.
+     */
+    static TankingStatsBuilder()
     {
-      _dataStore = dataStore;
-      _playerRegistry = playerRegistry;
-      _fightManager = fightManager;
-      _fightManager.EventsClearedActiveData += (_) =>
-      {
-        lock (_lock)
-        {
-          Reset();
-        }
-      };
+      Instance.ClearedByActiveData();
     }
 
+    private void ClearedByActiveData() => CombatEvents.ActiveDataCleared += (_) => Reset();
+
+    // Traced wrapper (see StatsBuildTrace): re-slicing the groups in hand, which is what this pane's own dials ask for.
     internal void RebuildTotalStats(GenerateStatsOptions options)
     {
-      var built = false;
+      options.BuildFailed = false;
+      var trace = StatsBuildTrace.Begin("tanking", options.Source, "re-slice", options.BuildGroup);
+      try
+      {
+        RebuildTotalStatsCore(options, trace);
+      }
+      finally
+      {
+        StatsBuildTrace.End(trace, $"window {options.MinSeconds}..{options.MaxSeconds} type {options.DamageType}");
+      }
+    }
+
+    private void RebuildTotalStatsCore(GenerateStatsOptions options, in StatsBuildTrace.Handle trace)
+    {
+      ChartDataGeneration = trace.Seq;
 
       lock (_lock)
       {
         if (_tankingGroups.Count > 0)
         {
           FireNewStatsEvent();
-          ComputeTankingStats(options);
-          built = true;
+          ComputeTankingStats(options, trace);
         }
-      }
-
-      // Outside the lock: the tidy waits before collecting, and it must not be holding the builder while it does.
-      if (built)
-      {
-        GcTidyUp.Request("stats built");
       }
     }
 
+    // Traced wrapper (see StatsBuildTrace).
     internal void BuildTotalStats(GenerateStatsOptions options)
     {
+      options.BuildFailed = false;
+      var trace = StatsBuildTrace.Begin("tanking", options.Source, "full", options.BuildGroup);
+      try
+      {
+        BuildTotalStatsCore(options, trace);
+      }
+      finally
+      {
+        StatsBuildTrace.End(trace, $"npcs={options.Npcs.Count} type {options.DamageType}");
+      }
+    }
+
+    private void BuildTotalStatsCore(GenerateStatsOptions options, in StatsBuildTrace.Handle trace)
+    {
+      ChartDataGeneration = trace.Seq;
       lock (_lock)
       {
         try
         {
+          _captureSessionId = options.SessionId;
           FireNewStatsEvent();
           Reset();
 
           _selected = [.. options.Npcs];
           _selected.Sort(static (a, b) => a.Id.CompareTo(b.Id));
-          _title = options?.Npcs.Count > 0 ? options.Npcs[0].Name : null;
 
+          /*
+           * The title comes from the SORTED selection, never from `options.Npcs[0]`. The sort above is the legacy law - a
+           * selection's fights are counted in time order, and row ids are handed out in the fight list's own display order
+           * (`published[i].Id = i + 1`), so the lowest id IS the first row of the list. Reading element zero of the caller's
+           * raw input instead made the title a property of however the grid happened to enumerate its selection: a whole-capture
+           * select-all then printed a different NPC every time (field report, `EQLogParser.log`: three select-alls over identical
+           * rows, three titles), while legacy printed the top row 100% of the time because its selection arrived in list order.
+           */
+          _title = _selected.Count > 0 ? _selected[0].Name : null;
+
+          // Phases named and timed the way DamageStatsBuilder's are (StatsBuildTrace.Stage): which half of a tanking
+          // rebuild costs, separately from materialization.
           var damageBlocks = new List<ActionGroup>();
           foreach (var fight in CollectionsMarshal.AsSpan(_selected))
           {
@@ -89,8 +118,16 @@ namespace EQLogParser
             }
 
             _raidTotals.Ranges.Add(new TimeSegment(fight.BeginTankingTime, fight.LastTankingTime));
-            _raidTotals.AllRanges.Add(options.AllRanges.TimeSegments);
             StatsUtil.UpdateRaidTimeRanges(fight.TankSegments, fight.TankSubSegments, _playerTimeRanges, _playerSubTimeRanges);
+          }
+
+          // Once for the whole selection instead of once per fight (the damage board carried the same line): merging is
+          // idempotent, so adding the same spans again proved nothing and each proof cost a search - on a whole-capture
+          // selection that is 4,452 searches through a growing list. Null-guarded for an empty selection, which carries
+          // no AllRanges at all.
+          if (options.AllRanges is not null)
+          {
+            _raidTotals.AllRanges.Add(options.AllRanges.TimeSegments);
           }
 
           damageBlocks.Sort((a, b) => a.BeginTime.CompareTo(b.BeginTime));
@@ -100,11 +137,12 @@ namespace EQLogParser
             _raidTotals.TotalSeconds = _raidTotals.MaxTime = _raidTotals.Ranges.GetTotal();
 
             var rangeIndex = 0;
-            double lastTime = 0;
             var newBlock = new List<ActionGroup>();
-            foreach (var block in CollectionsMarshal.AsSpan(damageBlocks))
+            for (var i = 0; i < damageBlocks.Count;)
             {
-              if (_raidTotals.Ranges.TimeSegments.Count > rangeIndex && block.BeginTime > _raidTotals.Ranges.TimeSegments[rangeIndex].EndTime)
+              var blockTime = damageBlocks[i].BeginTime;
+
+              if (_raidTotals.Ranges.TimeSegments.Count > rangeIndex && blockTime > _raidTotals.Ranges.TimeSegments[rangeIndex].EndTime)
               {
                 rangeIndex++;
                 if (newBlock.Count > 0)
@@ -115,23 +153,31 @@ namespace EQLogParser
                 newBlock = [];
               }
 
-              if (!lastTime.Equals(block.BeginTime))
+              if (i + 1 < damageBlocks.Count && damageBlocks[i + 1].BeginTime == blockTime)
               {
-                var copy = new ActionGroup();
-                copy.Actions.AddRange(block.Actions);
-                copy.BeginTime = block.BeginTime;
-                newBlock.Add(copy);
+                // Parallel fights: one entry per second is what the chart's buckets assume, so this run becomes a single
+                // joined block. The only allocation left in this phase.
+                var joined = new ActionGroup { BeginTime = blockTime };
+                while (i < damageBlocks.Count && damageBlocks[i].BeginTime == blockTime)
+                {
+                  joined.Actions.AddRange(damageBlocks[i++].Actions);
+                }
+
+                newBlock.Add(joined);
               }
               else
               {
-                newBlock.LastOrDefault()?.Actions?.AddRange(block.Actions);
+                // Grouped by REFERENCE, as on the damage board: these are `Fight.TankingBlocks`, already one ActionGroup
+                // per second of that fight, and copying each one (a fresh list of record references per second of being
+                // beaten on) measured as the whole cost of this phase - `groups 1068 ms` against `walk 30 ms` on a
+                // whole-capture selection. Nothing mutates a finished group's Actions.
+                newBlock.Add(damageBlocks[i++]);
               }
-
-              lastTime = block.BeginTime;
             }
 
             _tankingGroups.Add(newBlock);
-            ComputeTankingStats(options);
+            StatsBuildTrace.Stage(trace, "groups");
+            ComputeTankingStats(options, trace);
           }
           else if (_selected == null || _selected.Count == 0)
           {
@@ -144,10 +190,21 @@ namespace EQLogParser
         }
         catch (Exception ex)
         {
+          options.BuildFailed = true;
           Log.Error(ex);
+          if (StatsBuildTrace.FailFast)
+            throw;   // tests: a swallowed builder throw is an empty board, not a failed run
         }
       }
     }
+
+    /*
+     * B13: the content generation this builder's groups currently hold -- the trace sequence of the build that wrote them (-1 until a
+     * build has run). Stamped on every chart event so a chart can tell "new data to aggregate" from "the same question again"; see
+     * DataPointEvent.DataGeneration. A build ALWAYS restamps (that is what makes reuse safe), and this builder's groups are written only
+     * inside builds -- the one exception clears them and resets this to -1 with them.
+     */
+    internal long ChartDataGeneration { get; private set; } = -1;
 
     internal void FireChartEvent(string action, int damageType, List<PlayerStats> selected = null, bool reset = false)
     {
@@ -160,7 +217,7 @@ namespace EQLogParser
         }
 
         // send update
-        var de = new DataPointEvent { Action = action, Iterator = new TankGroupCollection(_tankingGroups, damageType) };
+        var de = new DataPointEvent { Action = action, DataGeneration = ChartDataGeneration, Iterator = new TankGroupCollection(_tankingGroups, damageType) };
 
         if (selected is not null)
         {
@@ -171,7 +228,7 @@ namespace EQLogParser
       }
     }
 
-    private void ComputeTankingStats(GenerateStatsOptions options)
+    private void ComputeTankingStats(GenerateStatsOptions options, in StatsBuildTrace.Handle trace)
     {
       lock (_lock)
       {
@@ -222,6 +279,8 @@ namespace EQLogParser
               _raidTotals.TotalSeconds = _raidTotals.MaxTime;
             }
 
+            StatsBuildTrace.Stage(trace, "window");
+
             var lastTime = double.NaN;
             var prevPlayerTimes = new Dictionary<string, double>();
             foreach (var group in CollectionsMarshal.AsSpan(_tankingGroups))
@@ -237,17 +296,18 @@ namespace EQLogParser
                       _raidTotals.Total += record.Total;
                       var stats = StatsUtil.CreatePlayerStats(individualStats, record.Defender);
                       var isNewFrame = StatsUtil.CheckNewFrame(prevPlayerTimes, stats.Name, block.BeginTime);
-                      StatsUtil.UpdateStats(stats, record, isNewFrame);
-                      var subStats = StatsUtil.CreatePlayerSubStats(stats.SubStats, record.SubType, record.Type);
+                      StatsUtil.UpdateDamageStats(stats, record, isNewFrame);
+                      BusyTimePolicy.Note(stats, block.BeginTime);
+                      var subStats = stats.SubStatOf(record.SubType, record.Type);
 
                       var critHits = subStats.CritHits;
-                      StatsUtil.UpdateStats(subStats, record, false);
+                      StatsUtil.UpdateDamageStats(subStats, record, false);
 
-                      // don't count misses/dodges or where no damage was done
-                      if (record.Total > 0)
+                      // don't count misses/dodges or where no damage was done; scoped builds keep no amounts (GenerateStatsOptions.CollectHitTotals).
+                      if (record.Total > 0 && options.CollectHitTotals)
                       {
-                        var values = subStats.CritHits > critHits ? subStats.CritFreqValues : subStats.NonCritFreqValues;
-                        AddValue(values, record.Total, 1);
+                        // The histogram is not built here: the walk keeps the amount and Attempt turns the list into counts when HitFreqChart asks.
+                        subStats.RecordHitTotal(record.Total, isCrit: subStats.CritHits > critHits);
                       }
                     }
                   }
@@ -257,7 +317,9 @@ namespace EQLogParser
               }
             }
 
-            _raidTotals.Dps = (long)Math.Round(_raidTotals.Total / _raidTotals.TotalSeconds, 2);
+            StatsBuildTrace.Stage(trace, "walk");
+
+            _raidTotals.Dps = StatsUtil.RatePerSecond(_raidTotals.Total, _raidTotals.TotalSeconds);
             StatsUtil.PopulateSpecials(_raidTotals);
 
             var uniqueClasses = new HashSet<string>();
@@ -282,7 +344,10 @@ namespace EQLogParser
               var filteredTimeRange = StatsUtil.FilterTimeRange(timeRange, startTime, stopTime);
               stats.TotalSeconds = filteredTimeRange.GetTotal();
 
-              var playerClass = _playerRegistry.GetPlayerClass(stats.OrigName, lastTime);
+              // Busy is cut inside the span this row's Sec was just read from, so incoming attempts cannot out-count their own range.
+              BusyTimePolicy.Apply(stats, filteredTimeRange);
+
+              var playerClass = PlayerRegistry.Instance.GetPlayerClass(stats.OrigName, lastTime);
               stats.ClassName = playerClass;
               playerClasses.TryAdd(stats.OrigName, playerClass);
 
@@ -292,10 +357,17 @@ namespace EQLogParser
               }
             }
 
+            /*
+             * Same diagnostic split as DamageStatsBuilder: the loop above touches EVERY name on the board (mobs included),
+             * copying each name's time ranges and asking the registry for a class, while what follows is O(players) summary
+             * arithmetic. They scale differently - 12k names on a group night cost ~55 ms here as well.
+             */
+            StatsBuildTrace.Stage(trace, "totals");
+
             var combined = new CombinedStats
             {
               RaidStats = _raidTotals,
-              TargetTitle = (_selected.Count > 1 ? "Combined (" + _selected.Count + "): " : "") + _title,
+              TargetTitle = StatsUtil.CombinedPrefix(_selected.Count, options.ShorthandCombinedCount) + _title,
               TimeTitle = string.Format(CultureInfo.CurrentCulture, StatsUtil.TimeFormat, _raidTotals.TotalSeconds),
               TotalTitle = string.Format(CultureInfo.CurrentCulture, StatsUtil.TotalFormat, StatsUtil.FormatTotals(_raidTotals.Total),
                 " Tanked ", StatsUtil.FormatTotals(_raidTotals.Dps)),
@@ -317,6 +389,7 @@ namespace EQLogParser
             // generating new stats
             var genEvent = new StatsGenerationEvent
             {
+              SessionId = _captureSessionId,
               Type = Labels.TankParse,
               State = "COMPLETED",
               CombinedStats = combined
@@ -326,33 +399,32 @@ namespace EQLogParser
             genEvent.UniqueGroupCount = _tankingGroupIds.Count;
             EventsGenerationStatus?.Invoke(genEvent);
             FireChartEvent("UPDATE", options.DamageType);
+            StatsBuildTrace.Stage(trace, "present");
           }
           catch (Exception ex)
           {
+            options.BuildFailed = true;
             Log.Error(ex);
+            if (StatsBuildTrace.FailFast)
+              throw;   // tests: a swallowed builder throw is an empty board, not a failed run
           }
         }
       }
 
-      static void AddValue(Dictionary<long, int> dict, long key, int amount)
-      {
-        if (!dict.TryAdd(key, amount))
-        {
-          dict[key] += amount;
-        }
-      }
     }
 
     private void FireNewStatsEvent()
     {
       // generating new stats
-      EventsGenerationStatus?.Invoke(new StatsGenerationEvent { Type = Labels.TankParse, State = "STARTED" });
+      EventsGenerationStatus?.Invoke(new StatsGenerationEvent
+        { SessionId = _captureSessionId, Type = Labels.TankParse, State = "STARTED" });
     }
 
     private void FireNoDataEvent(string state, int damageType)
     {
       // nothing to do
-      EventsGenerationStatus?.Invoke(new StatsGenerationEvent { Type = Labels.TankParse, State = state });
+      EventsGenerationStatus?.Invoke(new StatsGenerationEvent
+        { SessionId = _captureSessionId, Type = Labels.TankParse, State = state });
       FireChartEvent("CLEAR", damageType);
     }
 
