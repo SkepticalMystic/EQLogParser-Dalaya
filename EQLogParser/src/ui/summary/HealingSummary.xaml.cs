@@ -24,9 +24,24 @@ namespace EQLogParser
     private readonly DeferredBusyState _busyState = new();
     private bool _ready;
 
-    public HealingSummary()
+    private readonly HealingStatsBuilder _builder;
+    private readonly ISummaryHost _host;
+
+    public HealingSummary() : this(HealingStatsBuilder.Instance, MainActionsSummaryHost.Instance, null)
     {
+    }
+
+    internal HealingSummary(HealingStatsBuilder builder, ISummaryHost host, string columnsKey)
+    {
+      _builder = builder;
+      _host = host;
+      Embedded = !host.FollowsMainWindow;
       InitializeComponent();
+      if (columnsKey != null)
+      {
+        selectedColumns.Tag = columnsKey;
+      }
+
       SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
 
       // One builder for the four identity words, shared with the other summaries and the fight list (IdentityVerdictMenu).
@@ -130,8 +145,8 @@ namespace EQLogParser
       });
     }
 
-    private void CopyToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.HealParse);
-    private void CopyTopHealsToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.TopHealParse);
+    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.HealParse);
+    private void CopyTopHealsToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.TopHealParse);
     private void DataGridSelectionChanged(object sender, GridSelectionChangedEventArgs e) => DataGridSelectionChanged();
 
     /*
@@ -344,7 +359,7 @@ namespace EQLogParser
       if (name == "Healing")
       {
         var selected = GetSelectedStats();
-        HealingStatsBuilder.Instance.FireChartEvent("UPDATE", selected);
+        _builder.FireChartEvent("UPDATE", selected);
       }
     }
 
@@ -355,7 +370,7 @@ namespace EQLogParser
         var selectionChanged = new PlayerStatsSelectionChangedEventArgs();
         selectionChanged.Selected.AddRange(selected);
         selectionChanged.CurrentStats = CurrentStats;
-        MainActions.FireHealingSelectionChanged(selectionChanged);
+        _host.FireHealingSelectionChanged(selectionChanged);
       });
     }
 
@@ -376,7 +391,7 @@ namespace EQLogParser
 
       if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
       {
-        _ = Task.Run(() => HealingStatsBuilder.Instance.RebuildTotalStats(statOptions)).ContinueWith(t =>
+        _ = Task.Run(() => _builder.RebuildTotalStats(statOptions)).ContinueWith(t =>
           Log.Error($"Problem building healing stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       }
     }
@@ -385,9 +400,17 @@ namespace EQLogParser
     {
       if (VisualParent != null && !_ready)
       {
-        HealingStatsBuilder.Instance.EventsGenerationStatus += EventsGenerationStatus;
-        CombatEvents.ActiveDataCleared += EventsClearedActiveData;
-        MainActions.EventsChartOpened += EventsChartOpened;
+        _builder.EventsGenerationStatus += EventsGenerationStatus;
+        if (_host.FollowsMainWindow)
+        {
+          CombatEvents.ActiveDataCleared += EventsClearedActiveData;
+        }
+
+        if (_host.FollowsMainWindow)
+        {
+          MainActions.EventsChartOpened += EventsChartOpened;
+        }
+
         MainActions.EventsHealingSummaryOptionsChanged += EventsHealingSummaryOptionsChanged;
         EventsHealingSummaryOptionsChanged("pane shown");
         _ready = true;
@@ -397,13 +420,13 @@ namespace EQLogParser
     public void HideContent()
     {
       _busyState.Cancel();   // a hidden pane must not wake to "Calculating HPS..." on nobody's screen
-      HealingStatsBuilder.Instance.EventsGenerationStatus -= EventsGenerationStatus;
+      _builder.EventsGenerationStatus -= EventsGenerationStatus;
       CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
       MainActions.EventsChartOpened -= EventsChartOpened;
       ClearData();
 
       // healing always rebuilds and doesn't have a simple way to reset to all data
-      _ = Task.Run(() => HealingStatsBuilder.Instance.RebuildTotalStats(
+      _ = Task.Run(() => _builder.RebuildTotalStats(
         new GenerateStatsOptions { Source = "healing pane hidden" })).ContinueWith(t =>
         Log.Error("Problem building healing stats", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       _ready = false;

@@ -9,6 +9,9 @@ namespace EQLogParser
   internal class DamageStatsBuilder
   {
     internal static DamageStatsBuilder Instance = new();
+
+    // A scoped builder (the Raid Damage window's) reads class and pet knowledge from this lane's registry; null = whatever the calling thread is bound to.
+    internal ParseLane DisplayLane { get; set; }
     internal event Action<DataPointEvent> EventsUpdateDataPoint;
     internal event Action<StatsGenerationEvent> EventsGenerationStatus;
 
@@ -113,6 +116,7 @@ namespace EQLogParser
      */
     internal void RebuildTotalStats(GenerateStatsOptions options, bool reset = false)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       options.BuildFailed = false;
       var trace = StatsBuildTrace.Begin("damage", options.Source, "re-slice", options.BuildGroup);
       try
@@ -150,6 +154,7 @@ namespace EQLogParser
     // Traced wrapper (see StatsBuildTrace): the door label comes in on the options, the cost and the record count go out on the line.
     internal void BuildTotalStats(GenerateStatsOptions options)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       options.BuildFailed = false;
       var trace = StatsBuildTrace.Begin("damage", options.Source, "full", options.BuildGroup);
       try

@@ -102,11 +102,6 @@
     <Compile Remove="SyncfusionKey.cs" />
   </ItemGroup>
   <ItemGroup>
-    <!-- Dalaya: the pre-engine Raid Damage window, kept as reference while it is rebuilt on the derive engine. -->
-    <Compile Remove="src\ui\raiddamage\legacy\**" />
-    <Page Remove="src\ui\raiddamage\legacy\**" />
-  </ItemGroup>
-  <ItemGroup>
     <Reference Update="System">
       <Private>False</Private>
     </Reference>

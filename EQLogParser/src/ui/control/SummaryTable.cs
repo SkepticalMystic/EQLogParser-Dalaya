@@ -22,6 +22,9 @@ namespace EQLogParser
     internal CombinedStats CurrentStats;
     internal List<List<ActionGroup>> CurrentGroups;
     internal readonly List<string> SelectedClasses = [];
+
+    // An embedded pane (the Raid Damage window's tabs) paints builds of its own capture, which the main engine's session id knows nothing about.
+    internal bool Embedded;
     private static readonly string[] Item = ["Rank", "Rank"];
 
     internal void InitSummaryTable(Label title, SfGridBase gridBase, ComboBox columnsCombo, ComboBox classesCombo)
@@ -65,7 +68,7 @@ namespace EQLogParser
     {
       Dispatcher.InvokeAsync(() =>
       {
-        if (generation.SessionId != (DeriveEngine.Active?.SessionId ?? 0)) return;
+        if (!Embedded && generation.SessionId != (DeriveEngine.Active?.SessionId ?? 0)) return;
         apply();
       });
     }

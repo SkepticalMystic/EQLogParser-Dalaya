@@ -42,9 +42,25 @@ namespace EQLogParser
      * hide the real state from whoever reads it next (docs/CodingStandards.md → Nullable Reference Types). */
     private PlayerStats _currentEditPlayer;
 
-    public DamageSummary()
+    private readonly DamageStatsBuilder _builder;
+    private readonly ISummaryHost _host;
+
+    public DamageSummary() : this(DamageStatsBuilder.Instance, MainActionsSummaryHost.Instance, null)
     {
+    }
+
+    // An embedded pane (Raid Damage) is handed its own builder and host, plus the key its column choices persist under.
+    internal DamageSummary(DamageStatsBuilder builder, ISummaryHost host, string columnsKey)
+    {
+      _builder = builder;
+      _host = host;
+      Embedded = !host.FollowsMainWindow;
       InitializeComponent();
+      if (columnsKey != null)
+      {
+        selectedColumns.Tag = columnsKey;
+      }
+
       SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
 
       // The four identity words come from one builder (IdentityVerdictMenu) rather than from markup, so the three summary panes and the
@@ -170,7 +186,7 @@ namespace EQLogParser
       });
     }
 
-    private void CopyToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.DamageParse);
+    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.DamageParse);
     internal override bool IsPetsCombined() => _viewOptions?.GetSelectedOptionName() == Labels.PetPlayerOption;
     private void DataGridSelectionChanged(object sender, GridSelectionChangedEventArgs e) => DataGridSelectionChanged();
 
@@ -434,7 +450,7 @@ namespace EQLogParser
       return [.. nonEmptyGroups.OrderBy(g => g.Total).Reverse()];
     }
 
-    private static bool AssignGroup(PlayerStats stats, int groupId)
+    private bool AssignGroup(PlayerStats stats, int groupId)
     {
       if (stats.AssignedGroup != groupId)
       {
@@ -442,7 +458,7 @@ namespace EQLogParser
 
         if (!string.IsNullOrEmpty(stats?.OrigName))
         {
-          DamageStatsBuilder.Instance.SetPlayerAssignedGroup(stats.OrigName, groupId);
+          _builder.SetPlayerAssignedGroup(stats.OrigName, groupId);
         }
 
         return true;
@@ -507,7 +523,7 @@ namespace EQLogParser
 
       if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
       {
-        _ = Task.Run(() => DamageStatsBuilder.Instance.RebuildTotalStats(statOptions)).ContinueWith(t =>
+        _ = Task.Run(() => _builder.RebuildTotalStats(statOptions)).ContinueWith(t =>
           Log.Error("Problem building damage stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       }
     }
@@ -541,7 +557,7 @@ namespace EQLogParser
 
       // IMMEDIATELY persist the change to player object BEFORE any rebuild
       _currentEditPlayer.AssignedGroup = combo.SelectedIndex;
-      DamageStatsBuilder.Instance.SetPlayerAssignedGroup(_currentEditPlayer.OrigName, combo.SelectedIndex);
+      _builder.SetPlayerAssignedGroup(_currentEditPlayer.OrigName, combo.SelectedIndex);
 
       // If we're in Group View, use incremental update with progress indicator
       if (_viewOptions?.GetSelectedOptionName() == Labels.ByGroupOption)
@@ -921,7 +937,7 @@ namespace EQLogParser
         // outside Group View. Empty here means "no group rows selected", which is what FireChartEvent
         // expects; the players themselves already arrive through GetSelectedStats().
         var groups = dataGrid.SelectedItems.OfType<GroupEntry>().ToList();
-        DamageStatsBuilder.Instance.FireChartEvent("UPDATE", selected, groups);
+        _builder.FireChartEvent("UPDATE", selected, groups);
       }
     }
 
@@ -992,7 +1008,7 @@ namespace EQLogParser
           }
         }
 
-        MainActions.FireDamageSelectionChanged(selectionChanged);
+        _host.FireDamageSelectionChanged(selectionChanged);
       });
     }
 
@@ -1000,13 +1016,21 @@ namespace EQLogParser
     {
       if (VisualParent != null && !_ready)
       {
-        DamageStatsBuilder.Instance.EventsGenerationStatus += EventsGenerationStatus;
-        CombatEvents.ActiveDataCleared += EventsClearedActiveData;
-        MainActions.EventsChartOpened += EventsChartOpened;
+        _builder.EventsGenerationStatus += EventsGenerationStatus;
+        if (_host.FollowsMainWindow)
+        {
+          CombatEvents.ActiveDataCleared += EventsClearedActiveData;
+        }
+
+        if (_host.FollowsMainWindow)
+        {
+          MainActions.EventsChartOpened += EventsChartOpened;
+        }
+
         MainActions.EventsDamageSummaryOptionsChanged += EventsDamageSummaryOptionsChanged;
         RaidRosterStore.EventsRosterUpdated += OnRosterUpdated;
 
-        if (DamageStatsBuilder.Instance.GetLastStats() is { } stats)
+        if (_builder.GetLastStats() is { } stats)
         {
           EventsGenerationStatus(stats);
         }
@@ -1022,7 +1046,7 @@ namespace EQLogParser
     public void HideContent()
     {
       _busyState.Cancel();   // a hidden pane must not wake to "Calculating DPS..." on nobody's screen
-      DamageStatsBuilder.Instance.EventsGenerationStatus -= EventsGenerationStatus;
+      _builder.EventsGenerationStatus -= EventsGenerationStatus;
       CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
       MainActions.EventsDamageSummaryOptionsChanged -= EventsDamageSummaryOptionsChanged;
       MainActions.EventsChartOpened -= EventsChartOpened;
@@ -1037,7 +1061,7 @@ namespace EQLogParser
 
       if ((long)minTimeChooser.Value != 0 || (long)maxTimeChooser.Value != (long)maxTimeChooser.MaxValue)
       {
-        DamageStatsBuilder.Instance.RebuildTotalStats(
+        _builder.RebuildTotalStats(
           new GenerateStatsOptions { Source = "damage pane hidden (time window was narrowed)" }, true);
       }
 

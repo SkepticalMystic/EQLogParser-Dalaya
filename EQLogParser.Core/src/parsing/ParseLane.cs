@@ -35,6 +35,19 @@ namespace EQLogParser
       return prior;
     }
 
+    /// <summary>Binds the thread to <paramref name="lane"/> until disposed; a null lane leaves the thread as it is.</summary>
+    internal static LaneScope Enter(ParseLane lane) => lane == null ? default : new LaneScope(BindCurrentThread(lane));
+
+    internal readonly struct LaneScope(ParseLane prior) : IDisposable
+    {
+      private readonly bool _bound = true;
+
+      public void Dispose()
+      {
+        if (_bound) BindCurrentThread(prior);
+      }
+    }
+
     // ---- events of this stream ---------------------------------------------------------------
     // Plain fields, not `event`s: raise sites hoist the field into a local and skip the event object when nobody listens.
     // Mutate them only through Subscribe/Unsubscribe — two captures crossing must not silently drop a handler.

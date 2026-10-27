@@ -17,6 +17,9 @@ namespace EQLogParser
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
 
     internal static HealingStatsBuilder Instance = new();
+
+    // A scoped builder (the Raid Damage window's) reads class and pet knowledge from this lane's registry; null = whatever the calling thread is bound to.
+    internal ParseLane DisplayLane { get; set; }
     internal event Action<DataPointEvent> EventsUpdateDataPoint;
     internal event Action<StatsGenerationEvent> EventsGenerationStatus;
     private readonly object _lock = new();
@@ -43,6 +46,10 @@ namespace EQLogParser
     private TimeRange _allRanges;
     private StatsGenerationEvent _lastStatsEvent;
     private int _captureSessionId;
+
+    // Scoped builders only (DisplayLane set): the explicit heal list the last full build was given. A re-slice of a pane's dials builds again with
+    // no list, and the lane has no record store of its own to fall back on - the merged heals are the only source there is.
+    private List<(double, HealRecord)> _scopedHeals;
     private string _title;
     private bool _isLimited;
 
@@ -83,6 +90,7 @@ namespace EQLogParser
 
     internal void RebuildTotalStats(GenerateStatsOptions options)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       lock (_lock)
       {
         if (_healingGroups.Count != 0)
@@ -97,6 +105,11 @@ namespace EQLogParser
            * Pinned by StatsSessionOwnershipTest.AHealingResliceKeepsItsInputsOriginalCaptureStamp.
            */
           options.SessionId = _captureSessionId;
+          if (DisplayLane != null)
+          {
+            options.Heals ??= _scopedHeals;
+          }
+
           options.Npcs.AddRange(_selected);
           options.AllRanges = _allRanges;
           BuildTotalStats(options);
@@ -114,6 +127,7 @@ namespace EQLogParser
      */
     internal void BuildTotalStats(GenerateStatsOptions options)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       options.BuildFailed = false;
       var trace = StatsBuildTrace.Begin("healing", options.Source, "full", options.BuildGroup);
       try
@@ -138,6 +152,11 @@ namespace EQLogParser
           _captureSessionId = options.SessionId;
           FireNewStatsEvent();
           Reset();
+          if (DisplayLane != null && options.Heals != null)
+          {
+            _scopedHeals = options.Heals;
+          }
+
 
           _lastStatsEvent = null;
           _selected = [.. options.Npcs];
@@ -501,6 +520,7 @@ namespace EQLogParser
 
     internal bool PopulateHealing(CombinedStats combined)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       lock (_lock)
       {
         var raidTotals = combined.RaidStats;

@@ -30,9 +30,26 @@ namespace EQLogParser
     private readonly DeferredBusyState _busyState = new();
     private bool _ready;
 
-    public TankingSummary()
+    private readonly TankingStatsBuilder _builder;
+    private readonly HealingStatsBuilder _healingBuilder;
+    private readonly ISummaryHost _host;
+
+    public TankingSummary() : this(TankingStatsBuilder.Instance, HealingStatsBuilder.Instance, MainActionsSummaryHost.Instance, null)
     {
+    }
+
+    internal TankingSummary(TankingStatsBuilder builder, HealingStatsBuilder healingBuilder, ISummaryHost host, string columnsKey)
+    {
+      _builder = builder;
+      _healingBuilder = healingBuilder;
+      _host = host;
+      Embedded = !host.FollowsMainWindow;
       InitializeComponent();
+      if (columnsKey != null)
+      {
+        selectedColumns.Tag = columnsKey;
+      }
+
       SyncFusionUtil.ConfigureFrozenCellAnimations(dataGrid);
 
       // One builder for the four identity words, shared with the other summaries and the fight list (IdentityVerdictMenu).
@@ -165,8 +182,8 @@ namespace EQLogParser
       });
     }
 
-    private void CopyToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.TankParse);
-    private void CopyReceivedHealingToEqClick(object sender, RoutedEventArgs e) => MainActions.CopyToEqClick(Labels.ReceivedHealParse);
+    private void CopyToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.TankParse);
+    private void CopyReceivedHealingToEqClick(object sender, RoutedEventArgs e) => _host.CopyToEq(Labels.ReceivedHealParse);
     private void DataGridSelectionChanged(object sender, GridSelectionChangedEventArgs e) => DataGridSelectionChanged();
 
     private void CreatePetOwnerMenu()
@@ -293,7 +310,7 @@ namespace EQLogParser
         {
           if (CurrentStats != null)
           {
-            HealingStatsBuilder.Instance.PopulateHealing(CurrentStats);
+            _healingBuilder.PopulateHealing(CurrentStats);
             dataGrid.SelectedItems.Clear();
             dataGrid.View?.RefreshFilter();
 
@@ -340,7 +357,7 @@ namespace EQLogParser
                 minTimeChooser.Value = Convert.ToInt64(CurrentStats.RaidStats.MinTime);
 
                 title.Content = CurrentStats.FullTitle;
-                isHealingLimited = HealingStatsBuilder.Instance.PopulateHealing(CurrentStats);
+                isHealingLimited = _healingBuilder.PopulateHealing(CurrentStats);
                 dataGrid.ItemsSource = CurrentStats.StatsList;
               }
 
@@ -443,7 +460,7 @@ namespace EQLogParser
             MaxSeconds = (long)maxTimeChooser.Value,
             MinSeconds = (long)minTimeChooser.Value
           };
-          _ = Task.Run(() => TankingStatsBuilder.Instance.RebuildTotalStats(tankingOptions)).ContinueWith(t =>
+          _ = Task.Run(() => _builder.RebuildTotalStats(tankingOptions)).ContinueWith(t =>
             Log.Error("Problem building tanking stats", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
         }
       }
@@ -454,7 +471,7 @@ namespace EQLogParser
       if (name == "Tanking")
       {
         var selected = GetSelectedStats();
-        TankingStatsBuilder.Instance.FireChartEvent("UPDATE", DamageType, selected);
+        _builder.FireChartEvent("UPDATE", DamageType, selected);
       }
     }
 
@@ -465,7 +482,7 @@ namespace EQLogParser
         var selectionChanged = new PlayerStatsSelectionChangedEventArgs();
         selectionChanged.Selected.AddRange(selected);
         selectionChanged.CurrentStats = CurrentStats;
-        MainActions.FireTankingSelectionChanged(selectionChanged);
+        _host.FireTankingSelectionChanged(selectionChanged);
       });
     }
 
@@ -487,7 +504,7 @@ namespace EQLogParser
 
       if (statOptions.MinSeconds < statOptions.MaxSeconds || statOptions.MaxSeconds == -1)
       {
-        _ = Task.Run(() => TankingStatsBuilder.Instance.RebuildTotalStats(statOptions)).ContinueWith(t =>
+        _ = Task.Run(() => _builder.RebuildTotalStats(statOptions)).ContinueWith(t =>
           Log.Error("Problem building tanking stats.", t.Exception), TaskContinuationOptions.OnlyOnFaulted);
       }
     }
@@ -496,11 +513,23 @@ namespace EQLogParser
     {
       if (VisualParent != null && !_ready)
       {
-        TankingStatsBuilder.Instance.EventsGenerationStatus += EventsGenerationStatus;
-        HealingStatsBuilder.Instance.EventsGenerationStatus += EventsGenerationStatus;
-        CombatEvents.ActiveDataCleared += EventsClearedActiveData;
-        MainActions.EventsChartOpened += EventsChartOpened;
-        MainActions.EventsTankingSelectionChanged += EventsTankingSelectionChanged;
+        _builder.EventsGenerationStatus += EventsGenerationStatus;
+        _healingBuilder.EventsGenerationStatus += EventsGenerationStatus;
+        if (_host.FollowsMainWindow)
+        {
+          CombatEvents.ActiveDataCleared += EventsClearedActiveData;
+        }
+
+        if (_host.FollowsMainWindow)
+        {
+          MainActions.EventsChartOpened += EventsChartOpened;
+        }
+
+        if (_host.FollowsMainWindow)
+        {
+          MainActions.EventsTankingSelectionChanged += EventsTankingSelectionChanged;
+        }
+
         EventsTankingSummaryOptionsChanged("pane shown");
         _ready = true;
       }
@@ -508,21 +537,21 @@ namespace EQLogParser
 
     private void EventsTankingSelectionChanged(PlayerStatsSelectionChangedEventArgs data)
     {
-      TankingStatsBuilder.Instance.FireChartEvent("SELECT", DamageType, data.Selected);
+      _builder.FireChartEvent("SELECT", DamageType, data.Selected);
     }
 
     public void HideContent()
     {
       _busyState.Cancel();   // a hidden pane must not wake to "Calculating..." on nobody's screen
-      TankingStatsBuilder.Instance.EventsGenerationStatus -= EventsGenerationStatus;
-      HealingStatsBuilder.Instance.EventsGenerationStatus -= EventsGenerationStatus;
+      _builder.EventsGenerationStatus -= EventsGenerationStatus;
+      _healingBuilder.EventsGenerationStatus -= EventsGenerationStatus;
       CombatEvents.ActiveDataCleared -= EventsClearedActiveData;
       MainActions.EventsChartOpened -= EventsChartOpened;
       MainActions.EventsTankingSelectionChanged -= EventsTankingSelectionChanged;
       ClearData();
 
       // window is close so reset
-      TankingStatsBuilder.Instance.FireChartEvent("UPDATE", DamageType, null, true);
+      _builder.FireChartEvent("UPDATE", DamageType, null, true);
       _ready = false;
     }
   }

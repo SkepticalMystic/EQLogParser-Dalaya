@@ -43,6 +43,25 @@ namespace EQLogParser
     // so a source can learn who its pets are without touching the files the live session keeps.
     internal static PlayerRegistry CreateIsolated() => new(isolated: true);
 
+    // Absorbs what another registry knows - roster, pets, mercenaries, saved and per-capture classes - so one display registry can answer for
+    // every Raid Damage source (and the live session). A class window already held wins unless the other has more history for that name.
+    internal void MergeFrom(PlayerRegistry other)
+    {
+      if (other == null || ReferenceEquals(other, this)) return;
+      foreach (var kv in other._verifiedPlayers) _verifiedPlayers[kv.Key] = kv.Value;
+      foreach (var kv in other._verifiedPets) _verifiedPets[kv.Key] = kv.Value;
+      foreach (var kv in other._petToPlayer) _petToPlayer[kv.Key] = kv.Value;
+      foreach (var kv in other._mercs) _mercs[kv.Key] = kv.Value;
+      foreach (var kv in other._defaultPlayerClass) _defaultPlayerClass[kv.Key] = kv.Value;
+      foreach (var kv in other._activePlayerClass)
+      {
+        if (!_activePlayerClass.TryGetValue(kv.Key, out var mine) || kv.Value.Records.Count > mine.Records.Count)
+        {
+          _activePlayerClass[kv.Key] = kv.Value;
+        }
+      }
+    }
+
     private readonly bool _isolated;
 
     // Icon file names — resolved to BitmapImage by the UI layer via GetPlayerIconPath()

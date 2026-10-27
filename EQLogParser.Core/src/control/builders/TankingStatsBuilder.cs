@@ -12,6 +12,9 @@ namespace EQLogParser
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
 
     internal static TankingStatsBuilder Instance = new();
+
+    // A scoped builder (the Raid Damage window's) reads class and pet knowledge from this lane's registry; null = whatever the calling thread is bound to.
+    internal ParseLane DisplayLane { get; set; }
     internal event Action<DataPointEvent> EventsUpdateDataPoint;
     internal event Action<StatsGenerationEvent> EventsGenerationStatus;
     private readonly object _lock = new();
@@ -40,6 +43,7 @@ namespace EQLogParser
     // Traced wrapper (see StatsBuildTrace): re-slicing the groups in hand, which is what this pane's own dials ask for.
     internal void RebuildTotalStats(GenerateStatsOptions options)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       options.BuildFailed = false;
       var trace = StatsBuildTrace.Begin("tanking", options.Source, "re-slice", options.BuildGroup);
       try
@@ -69,6 +73,7 @@ namespace EQLogParser
     // Traced wrapper (see StatsBuildTrace).
     internal void BuildTotalStats(GenerateStatsOptions options)
     {
+      using var lane = ParseLane.Enter(DisplayLane);
       options.BuildFailed = false;
       var trace = StatsBuildTrace.Begin("tanking", options.Source, "full", options.BuildGroup);
       try
