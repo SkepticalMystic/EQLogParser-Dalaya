@@ -50,7 +50,14 @@ namespace EQLogParser
       if (other == null || ReferenceEquals(other, this)) return;
       foreach (var kv in other._verifiedPlayers) _verifiedPlayers[kv.Key] = kv.Value;
       foreach (var kv in other._verifiedPets) _verifiedPets[kv.Key] = kv.Value;
-      foreach (var kv in other._petToPlayer) _petToPlayer[kv.Key] = kv.Value;
+      // Dalaya: a source that only saw a named pet act holds it as "No Owner". That is not knowledge about the owner, so it never
+      // replaces one already held; an owner the user chose in the Identity Table replaces whatever either registry says.
+      foreach (var kv in other._petToPlayer)
+      {
+        var owner = IdentityOverrideStore.Instance.TryGetOwner(kv.Key, out var chosen) ? chosen : kv.Value;
+        if (Labels.IsUnassignedOwner(owner) && _petToPlayer.TryGetValue(kv.Key, out var held) && !Labels.IsUnassignedOwner(held)) continue;
+        _petToPlayer[kv.Key] = owner;
+      }
       foreach (var kv in other._mercs) _mercs[kv.Key] = kv.Value;
       foreach (var kv in other._defaultPlayerClass) _defaultPlayerClass[kv.Key] = kv.Value;
       foreach (var kv in other._activePlayerClass)
