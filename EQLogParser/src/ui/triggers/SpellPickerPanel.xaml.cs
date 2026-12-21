@@ -27,6 +27,7 @@ namespace EQLogParser
   public partial class SpellPickerPanel
   {
     private const string AllClasses    = "All Classes";
+    private const string NoClassSpells = "Item / NPC Spells";
     private const string AllCategories = "All";
     private const string AllTypes      = "All";
     private const string AnyEffect     = "Any Effect";
@@ -37,6 +38,7 @@ namespace EQLogParser
     private static readonly string[] MessageFieldLabels = ["Lands on You", "Lands on Other", "Wear Off"];
 
     private readonly List<SpellData> _allSpells;
+    private readonly List<SpellData> _noClassSpells;
     private SpellPickerMode _mode = SpellPickerMode.InsertOnly;
     private bool _loaded;
     private bool _resetting;
@@ -63,6 +65,7 @@ namespace EQLogParser
     {
       InitializeComponent();
       _allSpells = [.. EQDataStore.Instance.GetSpellsForPicker()];
+      _noClassSpells = [.. EQDataStore.Instance.GetNoClassSpellsForPicker()];
 
       foreach (var label in MessageFieldLabels)
       {
@@ -75,6 +78,7 @@ namespace EQLogParser
       {
         classFilter.Items.Add(className);
       }
+      classFilter.Items.Add(NoClassSpells);
       classFilter.SelectedIndex = 0;
 
       categoryFilter.Items.Add(AllCategories);
@@ -230,7 +234,8 @@ namespace EQLogParser
     private void ApplyFilter()
     {
       var className = classFilter.SelectedItem as string;
-      var classFlag = (string.IsNullOrEmpty(className) || className == AllClasses)
+      var noClassOnly = className == NoClassSpells;
+      var classFlag = (string.IsNullOrEmpty(className) || className == AllClasses || noClassOnly)
         ? (SpellClass?)null
         : EQDataStore.Instance.GetSpellClassByName(className);
 
@@ -253,15 +258,24 @@ namespace EQLogParser
         ? int.Parse(slotStr.Split(' ')[1]) - 1
         : -1;
 
-      var query = SpellPickerFilter.Apply(
-        _allSpells, searchBox.Text, classFlag, category,
-        beneficial,
-        hasMin ? minLevel : null,
-        hasMax ? maxLevel : null).AsEnumerable();
+      dataGrid.ItemsSource = Filter(noClassOnly ? _noClassSpells : _allSpells).ToList();
+      if (catRegexModeRadio?.IsChecked == true)
+        UpdateCatRegexHint();
+      else
+        hintText.Text = GetNoClassHint();
+      return;
 
-      if (spaOption != null || slotIdx >= 0)
+      IEnumerable<SpellData> Filter(List<SpellData> source)
       {
-        query = query.Where(s =>
+        var query = SpellPickerFilter.Apply(
+          source, searchBox.Text, classFlag, category,
+          beneficial,
+          hasMin ? minLevel : null,
+          hasMax ? maxLevel : null);
+
+        if (spaOption == null && slotIdx < 0) return query;
+
+        return query.Where(s =>
         {
           var effects = EQDataStore.Instance.GetSpellEffects(s.Id);
           if (effects?.Slots == null) return false;
@@ -273,11 +287,15 @@ namespace EQLogParser
         });
       }
 
-      dataGrid.ItemsSource = query.ToList();
-      if (catRegexModeRadio?.IsChecked == true)
-        UpdateCatRegexHint();
-      else
-        hintText.Text = string.Empty;
+      // Item clicks aren't in the default list, so a search for one would otherwise just come up empty.
+      string GetNoClassHint()
+      {
+        if (className != AllClasses || string.IsNullOrWhiteSpace(searchBox.Text)) return string.Empty;
+        var count = Filter(_noClassSpells).Count();
+        return count == 0
+          ? string.Empty
+          : $"{count} more under Class: {NoClassSpells}.";
+      }
     }
 
     private void SpellSelectionChanged(object sender, GridSelectionChangedEventArgs e)

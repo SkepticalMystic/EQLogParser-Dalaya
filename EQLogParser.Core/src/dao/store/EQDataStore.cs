@@ -559,6 +559,11 @@ namespace EQLogParser
     // applies search/class/category narrowing. See memory project-trigger-spell-picker.
     internal IEnumerable<SpellData> GetSpellsForPicker() => _spellsAbbrvDb.Values.Where(s => s.ClassMask > 0);
 
+    // Spells no class can cast: item clicks and procs, NPC spells, abilities. spells.txt
+    // carries nothing that tells item spells from NPC ones, so the picker offers them as
+    // a single opt-in group rather than mixing them into the class spells.
+    internal IEnumerable<SpellData> GetNoClassSpellsForPicker() => GetSpellsForBrowser().Where(s => s.ClassMask == 0);
+
     // All spells, deduped by abbreviation (one row per unique name), sorted by name.
     // Unlike GetSpellsForPicker(), includes NPC/ability entries (no ClassMask filter).
     internal IEnumerable<SpellData> GetSpellsForBrowser() =>

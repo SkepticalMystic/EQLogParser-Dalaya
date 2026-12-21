@@ -44,6 +44,22 @@ namespace EQLogParser
       CombatRecordLookup.ClassLabelByEnumName = _originalClassLabels ?? (_ => "");
     }
 
+    [TestMethod]
+    public void NoClassSpellsForPicker_HoldsItemClicks_ApartFromClassSpells()
+    {
+      var store = StoreWithClasses();
+      var classSpells = store.GetSpellsForPicker().ToList();
+      var noClassSpells = store.GetNoClassSpellsForPicker().ToList();
+
+      // Overshadow is the click on the Eclipse chest piece; no class can cast it.
+      Assert.IsFalse(classSpells.Any(s => s.Name == "Overshadow"));
+      var overshadow = noClassSpells.Single(s => s.Name == "Overshadow");
+      Assert.AreEqual("is eclipsed in darkness.", overshadow.LandsOnOther.Trim());
+
+      Assert.IsTrue(classSpells.Count > 0);
+      Assert.AreEqual(0, classSpells.Intersect(noClassSpells).Count());
+    }
+
     private static EQDataStore StoreWithClasses(params (string enumName, string label)[] classes)
     {
       var map = new Dictionary<string, string>(StringComparer.Ordinal);
