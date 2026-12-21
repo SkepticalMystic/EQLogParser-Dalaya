@@ -51,7 +51,7 @@ namespace EQLogParser
       {
         classFilter.Items.Add(className);
       }
-      SelectDefaultClass();
+      classFilter.SelectedIndex = 0;
 
       categoryFilter.Items.Add(AllCategories);
       foreach (var category in EQDataStore.Instance.GetAllCategories())
@@ -78,14 +78,6 @@ namespace EQLogParser
         inSlotFilter.Items.Add($"Slot {i}");
       }
       inSlotFilter.SelectedIndex = 0;
-    }
-
-    private void SelectDefaultClass()
-    {
-      var playerClass = PlayerRegistry.Instance.GetDefaultPlayerClass(ConfigUtil.PlayerName);
-      classFilter.SelectedItem = !string.IsNullOrEmpty(playerClass) && classFilter.Items.Contains(playerClass)
-        ? playerClass
-        : AllClasses;
     }
 
     private void WindowLoaded(object sender, RoutedEventArgs e)
@@ -289,7 +281,7 @@ namespace EQLogParser
       searchBox.Clear();
       levelMin.Clear();
       levelMax.Clear();
-      SelectDefaultClass();
+      classFilter.SelectedIndex = 0;
       categoryFilter.SelectedIndex  = 0;
       typeFilter.SelectedIndex      = 0;
       hasSpaFilter.SelectedIndex    = 0;
