@@ -32,6 +32,7 @@ namespace EQLogParser
       OverlayColor = "#FF123456",
       IdleTimeoutSeconds = 12.5,
       FadeDelay = 7,
+      FadeOutSeconds = 1.5,
       UseStandardTime = true,
       ShowMillis = true,
       IsTimerOverlay = true,

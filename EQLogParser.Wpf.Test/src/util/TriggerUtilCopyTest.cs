@@ -109,6 +109,17 @@ namespace EQLogParser.Wpf.Test
     }
 
     [TestMethod]
+    public async Task Copy_CopiesOverlayFadeSettings()
+    {
+      var dest = new Overlay();
+      await TriggerUtil.Copy(dest, new Overlay { FadeDelay = 7, FadeOutSeconds = 1.5 });
+
+      Assert.AreEqual(7, dest.FadeDelay);
+      Assert.AreEqual(1.5, dest.FadeOutSeconds);
+      Assert.AreEqual(0.0, new Overlay().FadeOutSeconds, "existing overlays must keep disappearing all at once");
+    }
+
+    [TestMethod]
     public async Task Copy_CopiesAllNumericProperties()
     {
       var source = CreateSource();

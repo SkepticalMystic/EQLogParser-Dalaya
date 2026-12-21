@@ -139,6 +139,7 @@ namespace EQLogParser
       AddEditorInstance(new RangeEditor(typeof(double), 0, 300), "PreviousLineWindowSeconds");
       AddEditorInstance(new AdaptiveDurationEditor(), "DurationSeconds");
       AddEditorInstance(new RangeEditor(typeof(long), 1, 99999), "FadeDelay");
+      AddEditorInstance(new RangeEditor(typeof(double), 0, 99999), "FadeOutSeconds");
 
       // don't disconnect these so tree stays in-sync if hidden
       TriggerStateDB.Instance.OverlayImportEvent += OverlayImportEvent;

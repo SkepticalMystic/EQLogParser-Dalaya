@@ -65,6 +65,8 @@ namespace EQLogParser
     public string OverlayColor { get; set; } = "#00000000";
     public double IdleTimeoutSeconds { get; set; }
     public long FadeDelay { get; set; } = 10;
+    // Seconds at the end of FadeDelay spent fading out. 0 (the default) removes text all at once.
+    public double FadeOutSeconds { get; set; }
     public bool UseStandardTime { get; set; }
     public bool ShowMillis { get; set; }
     public bool IsTimerOverlay { get; set; }

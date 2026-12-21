@@ -18,6 +18,7 @@ namespace EQLogParser
   {
     private static readonly ILog Log = LogManager.GetLogger(MethodBase.GetCurrentMethod()?.DeclaringType);
     private static readonly long TopIntervalTimeStamp = MonoTime.SecondsToTicks(2); // 2s in Stopwatch ticks
+    private const int FadeTickMs = 33; // redraw rate while text is fading; the normal 150ms tick looks choppy
     private readonly bool _preview;
     private readonly RingBuffer<TextData> _buffer;
     private readonly Timer _timer;
@@ -88,7 +89,8 @@ namespace EQLogParser
         return;
 
       var fadeTs = now + MonoTime.SecondsToTicks(_node.OverlayData.FadeDelay);
-      var newText = new TextData { Text = text, FadeTimeStamp = fadeTs, FontColor = fontColor };
+      var fadeOutTicks = MonoTime.SecondsToTicks(OverlayFade.GetFadeSeconds(_node.OverlayData.FadeOutSeconds, _node.OverlayData.FadeDelay));
+      var newText = new TextData { Text = text, FadeTimeStamp = fadeTs, FadeOutTicks = fadeOutTicks, FontColor = fontColor };
 
       lock (_bufferLock)
       {
@@ -205,6 +207,8 @@ namespace EQLogParser
           return false;
         }
 
+        var isFading = false;
+        var newestOpacity = 1.0;
         var visibleCount = Math.Min(_buffer.Count, _blockList.Count);
         for (var i = 0; i < visibleCount; i++)
         {
@@ -227,6 +231,20 @@ namespace EQLogParser
             }
             else
             {
+              var opacity = OverlayFade.GetOpacity(now, td.FadeTimeStamp, td.FadeOutTicks);
+              isFading |= opacity < 1.0;
+
+              // The newest message is the last to go, so the whole panel fades with it. That takes the overlay's
+              // background color along instead of leaving it to vanish on its own once the text is gone.
+              if (i == 0)
+              {
+                newestOpacity = opacity;
+                SetOpacity(content, opacity);
+              }
+
+              // panel and block opacity multiply, so divide the panel's share back out
+              SetOpacity(block, newestOpacity > 0 ? Math.Min(1.0, opacity / newestOpacity) : 1.0);
+
               // allow hide to work
               if (_newData)
               {
@@ -266,9 +284,23 @@ namespace EQLogParser
         {
           ClearBlock(i);
         }
+
+        // only the next tick is brought forward, so the normal rate resumes by itself when nothing is fading
+        if (isFading)
+        {
+          _timer?.Change(FadeTickMs, 150);
+        }
       }
 
       return true;
+    }
+
+    private static void SetOpacity(UIElement element, double opacity)
+    {
+      if (!element.Opacity.Equals(opacity))
+      {
+        element.Opacity = opacity;
+      }
     }
 
     private void ClearBlock(int blockIndex)
@@ -564,6 +596,7 @@ namespace EQLogParser
     private class TextData
     {
       public long FadeTimeStamp { get; init; }
+      public long FadeOutTicks { get; init; }
       public string Text { get; init; } = string.Empty;
       public string FontColor { get; init; }
     }

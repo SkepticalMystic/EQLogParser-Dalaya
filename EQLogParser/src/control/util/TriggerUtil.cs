@@ -417,6 +417,7 @@ namespace EQLogParser
         toOverlay.ActiveColor = fromOverlay.ActiveColor;
         toOverlay.BackgroundColor = fromOverlay.BackgroundColor;
         toOverlay.FadeDelay = fromOverlay.FadeDelay;
+        toOverlay.FadeOutSeconds = fromOverlay.FadeOutSeconds;
         toOverlay.FontColor = fromOverlay.FontColor;
         toOverlay.FontFamily = fromOverlay.FontFamily;
         toOverlay.FontSize = fromOverlay.FontSize;
